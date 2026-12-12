@@ -101,7 +101,7 @@ async function saveJson(file: string, value: unknown) {
 }
 
 export function createEvalBudget(llm: LlmClient, maxTokens?: number) {
-  const limit = nonnegativeLimit(maxTokens, "maxTokens", 200_000);
+  const limit = nonnegativeLimit(maxTokens, "maxTokens", 500_000);
   const cost = { reservedTokens: 0, uncachedTokens: 0, cachedTokens: 0, requests: 0, cacheHits: 0 };
   const tokens = (response: LlmResponse, reservation: number) => response.usage?.totalTokens ?? reservation;
   return {
@@ -113,7 +113,7 @@ export function createEvalBudget(llm: LlmClient, maxTokens?: number) {
       const client: LlmClient = {
         async complete(request) {
           const { messages, ...rest } = request;
-          const maxOutput = request.maxTokens ?? (request.role === "writer" ? 4096 : 1600);
+          const maxOutput = request.maxTokens ?? (request.role === "writer" ? 8192 : 4096);
           const payload = {
             ...rest, maxTokens: maxOutput,
             messages: messages.map(({ timestamp: _timestamp, ...message }) => message),

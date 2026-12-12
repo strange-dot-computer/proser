@@ -93,11 +93,11 @@ export async function judgePairwise(options: PairwiseOptions) {
     for (const [first, second] of [[A, B], [B, A]]) {
       const response = await options.llm.complete({
         role: "critic", provider: judge.provider, model: judge.model, reasoning: "medium",
-        systemPrompt, maxTokens: 1600, tools: [],
+        systemPrompt, maxTokens: 8192, tools: [],
         messages: [{ role: "user", content: JSON.stringify({ brief: options.brief, criteria, A: first, B: second }) }],
       });
       if (response.stopReason !== "stop" || response.toolCalls.length) {
-        throw new Error(`Incomplete judge response from ${judge.provider}/${judge.model}.`);
+        throw new Error(`Incomplete judge response from ${judge.provider}/${judge.model} (stopReason=${response.stopReason}, toolCalls=${response.toolCalls.length}).`);
       }
       const pass = verdictSchema.parse(extractJsonBlock<unknown>(response.text));
       for (const criterion of criteria) margin.parse(pass.criteria[criterion.id]);
