@@ -46,6 +46,7 @@ export interface PiGuardContextLike {
   signal?: AbortSignal;
   modelRegistry?: {
     find(provider: string, modelId: string): PiGuardModelLike | undefined;
+    hasConfiguredAuth?: (model: PiGuardModelLike) => boolean;
     getAvailable?: () => PiGuardModelLike[];
     findOfType?: (
       type: "classifier",

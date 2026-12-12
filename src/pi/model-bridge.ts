@@ -8,9 +8,15 @@ export function createPiAwareLlmClient(ctx: PiGuardContextLike, fallback?: LlmCl
     async complete(request) {
       const registry = ctx.modelRegistry;
       const model = registry?.find(request.provider, request.model);
-      if (!registry || !model) {
+      const hasAuth = model
+        ? (registry?.hasConfiguredAuth?.(model)
+            ?? (registry?.getAvailable
+              ? registry.getAvailable().some((candidate) => candidate.provider === model.provider && candidate.id === model.id)
+              : true))
+        : false;
+      if (!registry || !model || !hasAuth) {
         if (fallback) return fallback.complete(request);
-        throw new Error(`Model "${request.provider}/${request.model}" is unavailable in Pi's model registry.`);
+        throw new Error(`Model "${request.provider}/${request.model}" is unavailable or unauthenticated in Pi's model registry.`);
       }
       return completePiRequest(request, model, (context, options) =>
         registry.streamSimple(model, context, { ...options, signal: ctx.signal }).result());

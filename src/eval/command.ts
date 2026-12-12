@@ -153,7 +153,7 @@ export async function handleEval(
   const adapterPath = flag("adapters");
   const executors = adapterPath ? (await import(pathToFileURL(resolve(adapterPath)).href)).executors as RunEvalOptions["executors"] : undefined;
   if (adapterPath && !executors) throw new Error("The eval adapter module must export an executors map.");
-  const explicitProviders = [...judges, ...generatorModels].map(({ provider }) => provider);
+  const explicitProviders = (command === "calibrate" ? judges : [...judges, ...generatorModels]).map(({ provider }) => provider);
   const roles = command === "run" ? new Set((variants ?? DEFAULT_EVAL_VARIANTS).flatMap((variant) =>
     executors?.[variant] ? [] : builtinEvalRoles(variant, track))) : new Set<never>();
   const configProviders = [...roles].map((role) => resolveRoleConfig(config, role).provider);

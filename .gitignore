@@ -10,4 +10,5 @@ coverage/
 .proser/facts/
 .proser/verdicts/
 .proser/locks/
+.proser/evals/
 .proser/state.json

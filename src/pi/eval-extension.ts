@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { handleEval, PI_EVAL_FLAG } from "../eval/command.js";
 import type { PiEvalRuntime } from "../eval/command.js";
+import { PiAiClient } from "../llm/pi-ai-client.js";
 import type { PiGuardContextLike } from "./intent-guard.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 
@@ -18,7 +19,7 @@ const requestSchema = z.object({
 export function createPiEvalRuntime(ctx: PiGuardContextLike): PiEvalRuntime {
   const cacheKey = "pi-registry-v1";
   return {
-    llm: createPiAwareLlmClient(ctx),
+    llm: createPiAwareLlmClient(ctx, new PiAiClient()),
     cacheKey,
     forConfig(config) {
       return {

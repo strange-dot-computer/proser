@@ -180,3 +180,32 @@ it("runs calibration in the Pi extension using only the injected registry and br
     log.mockRestore();
   }
 });
+
+it("falls back to the standalone LLM client when Pi catalog contains a model without Pi auth", async () => {
+  const { createPiAwareLlmClient } = await import("../src/pi/model-bridge.js");
+  const codex = { id: "gpt-6.2-sol", provider: "openai-codex", api: "openai-codex-responses" as const };
+  const streamSimple = vi.fn();
+  const fallbackComplete = vi.fn(async () => done("fallback-ok"));
+  const client = createPiAwareLlmClient(
+    {
+      cwd: await workspace(),
+      modelRegistry: {
+        find: (provider, id) => (provider === codex.provider && id === codex.id ? codex : undefined),
+        hasConfiguredAuth: () => false,
+        streamSimple,
+      },
+    },
+    { complete: fallbackComplete },
+  );
+  const res = await client.complete({
+    role: "critic",
+    provider: codex.provider,
+    model: codex.id,
+    reasoning: "medium",
+    systemPrompt: "Judge.",
+    messages: [{ role: "user", content: "Compare." }],
+  });
+  expect(res.text).toBe("fallback-ok");
+  expect(fallbackComplete).toHaveBeenCalledTimes(1);
+  expect(streamSimple).not.toHaveBeenCalled();
+});
