@@ -214,7 +214,10 @@ async function main(): Promise<void> {
     const extPath = path.join(thisDir, "pi", "extension.js");
     const sessionDir = path.join(repoRoot, ".proser", "pi-sessions");
     const piArgs = [
-      "--no-builtin-tools",
+      "--tools",
+      "+grep,+find,+ls",
+      "--exclude-tools",
+      "edit,write",
       "--no-extensions",
       "--no-skills",
       "--no-context-files",

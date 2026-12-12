@@ -21,6 +21,12 @@ import {
   type PaseoDelegationAccess,
 } from "../roles/investigator.js";
 import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
+import {
+  createToolCallIntentGuard,
+  type PiClassifierModelLike,
+  type PiClassifierResultLike,
+  type ToolCallEventLike,
+} from "./intent-guard.js";
 import { runZeroContextWriter } from "../roles/writer.js";
 import { listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
@@ -84,6 +90,30 @@ export interface PiModelLike {
 export interface PiModelRegistryLike {
   find(provider: string, modelId: string): PiModelLike | undefined;
   getAvailable?: () => PiModelLike[];
+  findOfType?: (
+    type: "classifier",
+    provider: string,
+    modelId: string,
+  ) => PiClassifierModelLike | undefined;
+  getAvailableOfType?: (
+    type: "classifier",
+    provider?: string,
+  ) => Promise<readonly PiClassifierModelLike[]>;
+  classify?: (
+    model: PiClassifierModelLike,
+    context: {
+      state: Record<string, unknown>;
+      questions: Record<
+        string,
+        {
+          type: "choice";
+          instructions: string;
+          criteria: Record<string, string>;
+        }
+      >;
+    },
+    options?: { signal?: AbortSignal },
+  ) => Promise<PiClassifierResultLike>;
   streamSimple(
     model: PiModelLike,
     context: Context,
@@ -93,6 +123,7 @@ export interface PiModelRegistryLike {
 
 export interface PiExtensionContextLike {
   cwd: string;
+  signal?: AbortSignal;
   model?: PiModelLike;
   modelRegistry?: PiModelRegistryLike;
   ui?: {
@@ -130,6 +161,8 @@ const defaultGitExec: CommandExecutor = async (command, args, options) => {
     stderr: res.stderr ?? "",
   };
 };
+
+const NATIVE_DISCOVERY_TOOLS = new Set(["read", "grep", "find", "ls", "bash"]);
 
 const CORE_PROSER_TOOLS = [
   "proser_list_docs",
@@ -571,15 +604,30 @@ export function registerProserPiExtension(
     return paseoEnabled ? `${base} (+paseo)` : base;
   };
 
+  const intentGuard = createToolCallIntentGuard();
+  const discoveredNativeTools = new Set<string>();
+
   const syncActiveTools = (paseoEnabled: boolean) => {
-    const tools = paseoEnabled
-      ? [...CORE_PROSER_TOOLS, "proser_delegate_paseo"]
-      : [...CORE_PROSER_TOOLS];
+    for (const name of pi.getActiveTools()) {
+      if (NATIVE_DISCOVERY_TOOLS.has(name)) {
+        discoveredNativeTools.add(name);
+      }
+    }
+    const tools = [
+      ...discoveredNativeTools,
+      ...CORE_PROSER_TOOLS,
+      ...(paseoEnabled ? ["proser_delegate_paseo"] : []),
+    ];
     pi.setActiveTools(tools);
   };
 
   const getLlm = (ctx: PiExtensionContextLike): LlmClient =>
     options?.llmOverride ?? createPiAwareLlmClient(ctx, fallbackClient);
+
+  pi.on("tool_call", async (event: ToolCallEventLike, ctx) => {
+    const { config } = await resolveWorkspace(ctx);
+    return intentGuard.evaluate(event, config, ctx);
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     const { config, paseoEnabled } = await resolveWorkspace(ctx);

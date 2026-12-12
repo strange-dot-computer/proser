@@ -107,8 +107,11 @@ describe("Proser interactive Pi extension", () => {
       await fn({}, ctx);
     }
 
-    expect(h.getActiveTools()).not.toContain("bash");
+    // Native discovery/navigation tools remain active; edit and write stay stripped
+    expect(h.getActiveTools()).toContain("read");
+    expect(h.getActiveTools()).toContain("bash");
     expect(h.getActiveTools()).not.toContain("edit");
+    expect(h.getActiveTools()).not.toContain("write");
     expect(h.getActiveTools()).toContain("proser_list_docs");
     expect(h.getActiveTools()).toContain("proser_read_doc");
     expect(h.getActiveTools()).toContain("proser_git_diff");
@@ -116,6 +119,16 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("proser_dispatch_writer");
     expect(h.getActiveTools()).toContain("proser_critique_doc");
     expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
+
+    // tool_call hook intercepts direct markdown shell writes
+    const toolCallHandlers = h.handlers.get("tool_call") ?? [];
+    expect(toolCallHandlers.length).toBeGreaterThan(0);
+    const blockedProse = await toolCallHandlers[0](
+      { toolName: "bash", input: { command: "echo hi > README.md" } },
+      ctx,
+    );
+    expect(blockedProse?.block).toBe(true);
+    expect(blockedProse?.reason).toContain("proser_dispatch_writer");
 
     const beforeHandlers = h.handlers.get("before_agent_start") ?? [];
     expect(beforeHandlers.length).toBeGreaterThan(0);

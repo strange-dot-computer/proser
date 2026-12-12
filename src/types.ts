@@ -103,6 +103,17 @@ export interface DocConfig {
   peerDocs?: string[];
 }
 
+export interface ProserIntentGuardConfig {
+  /** Enable semantic intent classification on native bash and non-doc read calls (default: true). */
+  enabled?: boolean;
+  /** Optional classifier or fast chat provider (e.g. "opencode", "vercel-ai-gateway", "typesafe", "google-ai-ultra"). */
+  provider?: string;
+  /** Optional classifier or fast chat model ID (e.g. "jev-1.14", "jev-1.13-free", "typesafe-ai/jev", "gemini-3.5-flash-lite"). */
+  model?: string;
+  /** Minimum probability/confidence to enforce a non-safe classification (default: 0.55). */
+  minConfidence?: number;
+}
+
 export interface ProserConfig {
   defaults: {
     provider?: string;
@@ -113,6 +124,7 @@ export interface ProserConfig {
   researchMode?: ResearchMode;
   investigator?: ProserInvestigatorConfig;
   paseo?: ProserPaseoConfig;
+  intentGuard?: ProserIntentGuardConfig;
   review?: ProserReviewConfig;
   writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;

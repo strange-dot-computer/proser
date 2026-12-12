@@ -155,6 +155,14 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
+  const mergedIntentGuard =
+    base.intentGuard || override.intentGuard
+      ? {
+          ...(base.intentGuard ?? {}),
+          ...(override.intentGuard ?? {}),
+        }
+      : undefined;
+
   const mergedInvestigator =
     base.investigator || override.investigator
       ? {
@@ -186,6 +194,7 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
     ...(researchMode ? { researchMode } : {}),
     ...(mergedInvestigator ? { investigator: mergedInvestigator } : {}),
     ...(mergedPaseo ? { paseo: mergedPaseo } : {}),
+    ...(mergedIntentGuard ? { intentGuard: mergedIntentGuard } : {}),
     ...(mergedReview ? { review: mergedReview } : {}),
     ...(mergedWriter ? { writer: mergedWriter } : {}),
     ...(mergedGuides ? { guides: mergedGuides } : {}),
