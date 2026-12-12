@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { LlmMessage } from "../types.js";
 import { getProserDir } from "./config.js";
@@ -7,7 +7,7 @@ import { readTextIfExists } from "./fs.js";
 
 /**
  * Pi-compatible JSONL session entry format so interactive `pi` extensions
- * in v0.2 can attach to `.proser/sessions/<doc-slug>.jsonl` and use /tree & /fork.
+ * can attach to `.proser/sessions/<name>.jsonl` and use /tree & /fork.
  */
 export interface SessionHeaderEntry {
   type: "session";
@@ -28,29 +28,40 @@ export interface SessionMessageEntry {
 
 export type SessionEntry = SessionHeaderEntry | SessionMessageEntry;
 
-export function getSessionPath(repoRoot: string, docSlug: string): string {
-  return path.join(getProserDir(repoRoot), "sessions", `${docSlug}.jsonl`);
+export function getSessionPath(repoRoot: string, sessionName: string): string {
+  return path.join(getProserDir(repoRoot), "sessions", `${sessionName}.jsonl`);
+}
+
+export function getWriterSessionName(docSlug: string): string {
+  return `${docSlug}.writer`;
+}
+
+export async function resetSession(repoRoot: string, sessionName: string): Promise<void> {
+  await rm(getSessionPath(repoRoot, sessionName), { force: true });
 }
 
 export async function loadSessionMessages(
   repoRoot: string,
-  docSlug: string,
+  sessionName: string,
   maxMessages = 24,
-): Promise<{ messages: LlmMessage[]; leafId: string | null }> {
-  const sessionPath = getSessionPath(repoRoot, docSlug);
+): Promise<{ messages: LlmMessage[]; leafId: string | null; sessionId: string | null }> {
+  const sessionPath = getSessionPath(repoRoot, sessionName);
   const raw = await readTextIfExists(sessionPath);
   if (!raw) {
-    return { messages: [], leafId: null };
+    return { messages: [], leafId: null, sessionId: null };
   }
 
   const messages: LlmMessage[] = [];
   let leafId: string | null = null;
+  let sessionId: string | null = null;
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const entry = JSON.parse(trimmed) as SessionEntry;
-      if (entry.type === "message") {
+      if (entry.type === "session") {
+        sessionId = entry.id;
+      } else if (entry.type === "message") {
         messages.push(entry.message);
         leafId = entry.id;
       }
@@ -60,32 +71,46 @@ export async function loadSessionMessages(
   }
 
   if (messages.length > maxMessages) {
-    return { messages: messages.slice(-maxMessages), leafId };
+    return { messages: messages.slice(-maxMessages), leafId, sessionId };
   }
-  return { messages, leafId };
+  return { messages, leafId, sessionId };
 }
 
 export async function appendSessionMessages(
   repoRoot: string,
-  docSlug: string,
+  sessionName: string,
   newMessages: LlmMessage[],
   parentId: string | null,
-): Promise<string | null> {
-  const sessionPath = getSessionPath(repoRoot, docSlug);
+): Promise<{ leafId: string | null; sessionId: string }> {
+  const sessionPath = getSessionPath(repoRoot, sessionName);
   await mkdir(path.dirname(sessionPath), { recursive: true });
 
   const existing = await readTextIfExists(sessionPath);
   const lines: string[] = [];
+  let sessionId: string = randomUUID();
+
   if (!existing) {
     const header: SessionHeaderEntry = {
       type: "session",
       version: 1,
-      id: randomUUID(),
+      id: sessionId,
       timestamp: new Date().toISOString(),
       cwd: repoRoot,
-      docSlug,
+      docSlug: sessionName,
     };
     lines.push(JSON.stringify(header));
+  } else {
+    const firstLine = existing.split("\n")[0]?.trim();
+    if (firstLine) {
+      try {
+        const parsed = JSON.parse(firstLine) as Partial<SessionHeaderEntry>;
+        if (parsed.type === "session" && typeof parsed.id === "string") {
+          sessionId = parsed.id;
+        }
+      } catch {
+        // Keep generated sessionId
+      }
+    }
   }
 
   let currentParent = parentId;
@@ -104,5 +129,5 @@ export async function appendSessionMessages(
   if (lines.length > 0) {
     await appendFile(sessionPath, `${lines.join("\n")}\n`, "utf8");
   }
-  return currentParent;
+  return { leafId: currentParent, sessionId };
 }

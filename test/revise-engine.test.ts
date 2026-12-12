@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,18 +6,19 @@ import { reviseDocument } from "../src/engine/revise.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import { initWorkspace, MissingModelConfigError } from "../src/workspace/config.js";
 import { DocLockError, withDocLock } from "../src/workspace/fs.js";
+import { loadState } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
 
 async function makeTempRepo(options?: { withDefaults?: boolean }): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "proser-engine-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "proser-v2-engine-"));
   tempDirs.push(dir);
   await initWorkspace(dir, {
     targetDoc: "README.md",
     surface: "readme",
     ...(options?.withDefaults === false
       ? {}
-      : { provider: "openai-codex", model: "gpt-6.1-sol" }),
+      : { provider: "vercel-ai-gateway", model: "google/gemini-4-neon" }),
   });
   return dir;
 }
@@ -29,76 +30,60 @@ afterEach(async () => {
   }
 });
 
-const SAMPLE_PLAN = `---
-doc: README.md
-surface: readme
-target_length: concise
----
-
-# Demo Tool (Plan)
-
-## Reader and job
-- **Target reader:** Engineer evaluating Demo Tool.
-- **Assumed baseline (internal scoping only):** Comfortable with CLI tools.
-- **Page job:** Explain what Demo Tool does in under a minute.
-
-## Opening beat
-- **Lead capability or problem:** Fast local validation without cloud setup.
-- **Primary payoff:** Runs in milliseconds from one command.
-
-## Narrative arc and Core Takeaways
-
-### Local validation
-- **Reader question:** How does it fit my workflow?
-- **Core takeaways:**
-  - Single CLI command checks the workspace.
-  - Zero network calls keep runs deterministic.
-- **Proof artifact:** \`demo check\`
-- **Boundary / handoff:** Link to docs/reference.md
-
-## Explicit Deferrals (do not include on this page)
-- CI integration -> docs/ci.md
-
-## Preserved anchors
-- Keep the Apache-2.0 license line verbatim.
-
-## Voice and register notes
-- Peer engineer: calm, direct, concrete.
-
-## Verified facts and snippets
-- CLI command is \`demo check\` (package.json).
-`;
-
-describe("reviseDocument engine invariants", () => {
-  it("enforces strict Writer amnesia: zero tools, single message, no raw user feedback", async () => {
+describe("Proser v0.2 writing harness engine", () => {
+  it("supports Curator steering (steerPrompt, background, peerDocs, anchored existingDoc) and Writer continue vs. fresh rotation", async () => {
     const repo = await makeTempRepo();
-    const rawFeedback = "UNIQUE_RAW_FEEDBACK_TOKEN_99123 make it punchier";
-    const capturedRequests: LlmRequest[] = [];
+    await mkdir(path.join(repo, "docs"), { recursive: true });
+    await writeFile(
+      path.join(repo, "docs", "getting-started.md"),
+      "# Getting started\n\nRun locally with Docker.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, "README.md"),
+      "# Demo Tool\n\nOriginal intro.\n\n## Usage\n\nRun `demo`.\n",
+      "utf8",
+    );
 
-    let plannerTurn = 0;
+    const writerRequests: LlmRequest[] = [];
+    const plannerRequests: LlmRequest[] = [];
+    let round = 0;
+
     const fakeLlm: LlmClient = {
       async complete(req: LlmRequest): Promise<LlmResponse> {
-        capturedRequests.push(req);
-
         if (req.role === "planner") {
-          plannerTurn += 1;
-          if (plannerTurn === 1) {
+          plannerRequests.push(req);
+          round += 1;
+          if (round === 1) {
             return {
-              text: "",
-              toolCalls: [
-                {
-                  id: "tc-1",
-                  name: "write_plan",
-                  arguments: { content: SAMPLE_PLAN },
-                },
-              ],
-              stopReason: "toolUse",
+              text: JSON.stringify({
+                mode: "fresh_doc",
+                anchored: true,
+                steerPrompt: "Lead with capability payoff while keeping existing structure.",
+                background: "CLI supports `demo check --fast`.",
+                peerDocs: ["docs/getting-started.md"],
+                summary: "Anchored fresh pass with peer doc.",
+              }),
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          if (round === 2) {
+            return {
+              text: JSON.stringify({
+                mode: "continue",
+                steerPrompt: "Tighten the opening sentence.",
+                summary: "Follow-up polish on active Writer session.",
+              }),
+              toolCalls: [],
+              stopReason: "stop",
             };
           }
           return {
             text: JSON.stringify({
-              mode: "full",
-              summary: "Created initial README plan.",
+              mode: "continue",
+              steerPrompt: "Rewrite intro cleanly.",
+              summary: "Will be overridden to fresh by caller.",
             }),
             toolCalls: [],
             stopReason: "stop",
@@ -106,359 +91,10 @@ describe("reviseDocument engine invariants", () => {
         }
 
         if (req.role === "writer") {
+          writerRequests.push(req);
+          const n = writerRequests.length;
           return {
-            text: "# Demo Tool\n\nFast local validation without cloud setup.\n\n## Local validation\n\nRun `demo check` to validate your workspace deterministically.\n",
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-
-        if (req.role === "verifier") {
-          return {
-            text: JSON.stringify([
-              {
-                claim: "demo check",
-                status: "verified",
-                detail: "Matches package.json",
-              },
-            ]),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-
-        if (req.role === "coldReader") {
-          return {
-            text: JSON.stringify([
-              {
-                status: "ok",
-                detail: "Clear opening and concrete command.",
-              },
-            ]),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-
-        throw new Error(`Unexpected role: ${req.role}`);
-      },
-    };
-
-    const result = await reviseDocument({
-      repoRoot: repo,
-      doc: "README.md",
-      rawUserFeedback: rawFeedback,
-      llm: fakeLlm,
-    });
-
-    const writerReq = capturedRequests.find((r) => r.role === "writer");
-    expect(writerReq).toBeDefined();
-    expect(writerReq!.tools ?? []).toHaveLength(0);
-    expect(writerReq!.messages).toHaveLength(1);
-    expect(writerReq!.messages[0].role).toBe("user");
-    expect(writerReq!.messages[0].content).not.toContain(rawFeedback);
-    expect(writerReq!.messages[0].content).toContain("# Demo Tool (Plan)");
-    expect(writerReq!.reasoning).toBe("low");
-
-    const coldReaderReq = capturedRequests.find((r) => r.role === "coldReader");
-    expect(coldReaderReq).toBeDefined();
-    expect(coldReaderReq!.tools ?? []).toHaveLength(0);
-    expect(coldReaderReq!.messages[0].content).not.toContain("# Demo Tool (Plan)");
-
-    expect(result.autoRepairRan).toBe(false);
-    expect(result.manualEditDetected).toBe(false);
-    expect(result.initMode).toBe("fresh");
-    const written = await readFile(path.join(repo, "README.md"), "utf8");
-    expect(written).toContain("demo check");
-  });
-
-  it("auto-selects adopt mode when <doc>.md exists without a plan and requires explicit model/provider when unconfigured", async () => {
-    const repo = await makeTempRepo({ withDefaults: false });
-    await writeFile(
-      path.join(repo, "README.md"),
-      "# Existing Tool\n\nExisting carefully authored prose.\n",
-      "utf8",
-    );
-
-    const noopLlm: LlmClient = {
-      async complete(): Promise<LlmResponse> {
-        return { text: "{}", toolCalls: [], stopReason: "stop" };
-      },
-    };
-
-    await expect(
-      reviseDocument({
-        repoRoot: repo,
-        doc: "README.md",
-        rawUserFeedback: "Tighten the intro",
-        skipVerify: true,
-        llm: noopLlm,
-      }),
-    ).rejects.toThrow(MissingModelConfigError);
-
-    let plannerPrompt = "";
-    let wrote = false;
-    const adoptLlm: LlmClient = {
-      async complete(req: LlmRequest): Promise<LlmResponse> {
-        if (req.role === "planner") {
-          plannerPrompt = req.messages[0].content;
-          if (!wrote) {
-            wrote = true;
-            return {
-              text: "",
-              toolCalls: [
-                { id: "tc-a", name: "write_plan", arguments: { content: SAMPLE_PLAN } },
-              ],
-              stopReason: "toolUse",
-            };
-          }
-          return {
-            text: JSON.stringify({ mode: "full", summary: "Adopted existing README." }),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-        return { text: "# Existing Tool\n\nTighter prose.\n", toolCalls: [], stopReason: "stop" };
-      },
-    };
-
-    const result = await reviseDocument({
-      repoRoot: repo,
-      doc: "README.md",
-      rawUserFeedback: "Tighten the intro",
-      provider: "openai-codex",
-      model: "gpt-6.1-sol",
-      skipVerify: true,
-      llm: adoptLlm,
-    });
-
-    expect(result.initMode).toBe("adopt");
-    expect(plannerPrompt).toContain("ADOPT EXISTING DOCUMENT");
-  });
-
-  it("caps factual auto-repair at 1 cycle even when verifier stays stale", async () => {
-    const repo = await makeTempRepo();
-    let writerCalls = 0;
-    let verifierCalls = 0;
-    let plannerNeedsWrite = true;
-
-    const fakeLlm: LlmClient = {
-      async complete(req: LlmRequest): Promise<LlmResponse> {
-        if (req.role === "planner") {
-          if (plannerNeedsWrite) {
-            plannerNeedsWrite = false;
-            return {
-              text: "",
-              toolCalls: [
-                {
-                  id: `tc-${Math.random()}`,
-                  name: "write_plan",
-                  arguments: { content: SAMPLE_PLAN },
-                },
-              ],
-              stopReason: "toolUse",
-            };
-          }
-          plannerNeedsWrite = true;
-          return {
-            text: JSON.stringify({ mode: "full", summary: "Updated plan." }),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-        if (req.role === "writer") {
-          writerCalls += 1;
-          return {
-            text: `# Demo Tool\n\nDraft ${writerCalls}.\n`,
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-        if (req.role === "verifier") {
-          verifierCalls += 1;
-          return {
-            text: JSON.stringify([
-              {
-                claim: "demo --bad-flag",
-                status: "stale",
-                detail: "Flag does not exist.",
-              },
-            ]),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-        return {
-          text: JSON.stringify([{ status: "ok", detail: "Readable." }]),
-          toolCalls: [],
-          stopReason: "stop",
-        };
-      },
-    };
-
-    const result = await reviseDocument({
-      repoRoot: repo,
-      doc: "README.md",
-      rawUserFeedback: "Write README",
-      llm: fakeLlm,
-    });
-
-    expect(result.autoRepairRan).toBe(true);
-    expect(writerCalls).toBe(2);
-    expect(verifierCalls).toBe(2);
-    expect(result.verdicts?.factual[0].status).toBe("stale");
-  });
-
-  it("detects manual edits to <doc>.md and rejects concurrent locks", async () => {
-    const repo = await makeTempRepo();
-    let sawDriftNotice = false;
-
-    const makeFakeLlm = (): LlmClient => {
-      let wrote = false;
-      return {
-        async complete(req: LlmRequest): Promise<LlmResponse> {
-          if (req.role === "planner") {
-            if (
-              req.messages.some(
-                (m) => m.role === "user" && m.content.includes("Manual edit detected"),
-              )
-            ) {
-              sawDriftNotice = true;
-            }
-            if (!wrote) {
-              wrote = true;
-              return {
-                text: "",
-                toolCalls: [
-                  { id: "tc-w", name: "write_plan", arguments: { content: SAMPLE_PLAN } },
-                ],
-                stopReason: "toolUse",
-              };
-            }
-            return {
-              text: JSON.stringify({ mode: "full", summary: "Done." }),
-              toolCalls: [],
-              stopReason: "stop",
-            };
-          }
-          if (req.role === "writer") {
-            return { text: "# Demo Tool\n\nCompiled prose.\n", toolCalls: [], stopReason: "stop" };
-          }
-          return { text: "[]", toolCalls: [], stopReason: "stop" };
-        },
-      };
-    };
-
-    await reviseDocument({
-      repoRoot: repo,
-      doc: "README.md",
-      rawUserFeedback: "Initial draft",
-      skipVerify: true,
-      llm: makeFakeLlm(),
-    });
-
-    await writeFile(path.join(repo, "README.md"), "# Demo Tool\n\nHuman edited line.\n", "utf8");
-
-    const second = await reviseDocument({
-      repoRoot: repo,
-      doc: "README.md",
-      rawUserFeedback: "Polish intro",
-      skipVerify: true,
-      llm: makeFakeLlm(),
-    });
-
-    expect(second.manualEditDetected).toBe(true);
-    expect(sawDriftNotice).toBe(true);
-
-    await withDocLock(repo, "readme", async () => {
-      await expect(
-        reviseDocument({
-          repoRoot: repo,
-          doc: "README.md",
-          rawUserFeedback: "Concurrent call",
-          skipVerify: true,
-          llm: makeFakeLlm(),
-        }),
-      ).rejects.toThrow(DocLockError);
-    });
-  });
-
-  it("loads custom PLANS.md and surface style guides and resolves Writer needs_info gaps via Planner", async () => {
-    const repo = await makeTempRepo();
-    await writeFile(
-      path.join(repo, "PLANS.md"),
-      "# Custom Plan Skill\nUse custom sections tailored to this repo.\n",
-      "utf8",
-    );
-    await writeFile(
-      path.join(repo, "README-STYLE.md"),
-      "# Custom Readme Style\nWrite in crisp architectural prose.\n",
-      "utf8",
-    );
-
-    const cfgPath = path.join(repo, ".proser", "config.json");
-    const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
-    cfg.guides = {
-      plan: "PLANS.md",
-      surfaces: { readme: "README-STYLE.md" },
-    };
-    await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
-
-    const captured: LlmRequest[] = [];
-    let plannerCalls = 0;
-    let writerCalls = 0;
-
-    const fakeLlm: LlmClient = {
-      async complete(req: LlmRequest): Promise<LlmResponse> {
-        captured.push(req);
-        if (req.role === "planner") {
-          plannerCalls += 1;
-          if (plannerCalls === 1 || plannerCalls === 3) {
-            return {
-              text: "",
-              toolCalls: [
-                {
-                  id: `tc-p-${plannerCalls}`,
-                  name: "write_plan",
-                  arguments: {
-                    content:
-                      "---\ndoc: README.md\nsurface: readme\n---\n\n# Custom Plan\n\n## Overview\n- Fact: Puddle links to https://puddledb.dev\n",
-                  },
-                },
-              ],
-              stopReason: "toolUse",
-            };
-          }
-          return {
-            text: JSON.stringify({ mode: "full", summary: "Plan ready." }),
-            toolCalls: [],
-            stopReason: "stop",
-          };
-        }
-
-        if (req.role === "writer") {
-          writerCalls += 1;
-          if (writerCalls === 1) {
-            return {
-              text: [
-                "```proser-needs-info",
-                JSON.stringify({
-                  gaps: [
-                    {
-                      section: "Storage",
-                      question: "What is Puddle and what URL should it link to?",
-                      blocking: true,
-                    },
-                  ],
-                }),
-                "```",
-              ].join("\n"),
-              toolCalls: [],
-              stopReason: "stop",
-            };
-          }
-          return {
-            text: "# Demo Tool\n\nUses [Puddle](https://puddledb.dev) for SQLite on S3.\n<!-- proser:gaps [{\"section\":\"Overview\",\"question\":\"A CLI snippet could help\",\"blocking\":false}] -->",
+            text: `# Demo Tool\n\nDraft ${n} with \`demo check --fast\`.\n\n## Usage\n\nSee [Getting started](./docs/getting-started.md).\n`,
             toolCalls: [],
             stopReason: "stop",
           };
@@ -468,26 +104,369 @@ describe("reviseDocument engine invariants", () => {
       },
     };
 
-    const result = await reviseDocument({
+    // Round 1: anchored fresh_doc without requiring a persisted .plan.md
+    const r1 = await reviseDocument({
       repoRoot: repo,
       doc: "README.md",
-      rawUserFeedback: "Draft README",
-      skipVerify: true,
+      rawUserFeedback: "Improve the intro for a cold reader",
       llm: fakeLlm,
     });
 
-    const firstPlanner = captured.find((r) => r.role === "planner");
-    const firstWriter = captured.find((r) => r.role === "writer");
-    expect(firstPlanner?.systemPrompt).toContain("Custom Plan Skill");
-    expect(firstWriter?.systemPrompt).toContain("Custom Readme Style");
+    expect(r1.writerLifecycle).toBe("fresh_doc");
+    expect(r1.writerTurnCount).toBe(1);
+    expect(writerRequests[0].messages).toHaveLength(1);
+    expect(writerRequests[0].messages[0].content).toContain("Original intro.");
+    expect(writerRequests[0].messages[0].content).toContain("Lead with capability payoff");
+    expect(writerRequests[0].messages[0].content).toContain("demo check --fast");
+    expect(writerRequests[0].messages[0].content).toContain("Run locally with Docker.");
 
+    // Round 2: continue reuses Writer session (3 messages: user, assistant, follow-up user)
+    const r2 = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Tighten the opening sentence",
+      llm: fakeLlm,
+    });
+
+    expect(r2.writerLifecycle).toBe("continue");
+    expect(r2.writerTurnCount).toBe(2);
+    expect(writerRequests[1].messages).toHaveLength(3);
+    expect(writerRequests[1].messages[2].content).toContain("Tighten the opening sentence.");
+    expect(plannerRequests[1].messages.at(-1)?.content).toContain("writerTurnCount: 1");
+
+    // Round 3: caller override forces fresh Writer rotation even though Curator chose continue
+    const r3 = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Fresh pass on the intro",
+      lifecycleOverride: "fresh",
+      llm: fakeLlm,
+    });
+
+    expect(r3.writerLifecycle).toBe("fresh_doc");
+    expect(r3.writerTurnCount).toBe(1);
+    expect(writerRequests[2].messages).toHaveLength(1);
+
+    const state = await loadState(repo);
+    expect(state.docs.readme.writerTurnCount).toBe(1);
+  });
+
+  it("supports host-yield researchMode: withholds local research_code tool and returns researchQuestions without modifying <doc>.md", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(path.join(repo, "README.md"), "# Original\n\nUntouched.\n", "utf8");
+
+    let plannerToolNames: string[] = [];
+    let writerCalled = false;
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          plannerToolNames = (req.tools ?? []).map((t) => t.name);
+          return {
+            text: JSON.stringify({
+              mode: "needs_research",
+              researchQuestions: [
+                "Does AUTH_MODE=none start the container without TOKENS?",
+              ],
+              summary: "Need host coding agent to verify AUTH_MODE=none.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "writer") {
+          writerCalled = true;
+        }
+        return { text: "", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const res = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Can we show a no-auth docker run example?",
+      researchMode: "host",
+      llm: fakeLlm,
+    });
+
+    expect(plannerToolNames).not.toContain("research_code");
+    expect(writerCalled).toBe(false);
+    expect(res.directive.mode).toBe("needs_research");
+    expect(res.researchQuestions).toEqual([
+      "Does AUTH_MODE=none start the container without TOKENS?",
+    ]);
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(
+      "# Original\n\nUntouched.\n",
+    );
+  });
+
+  it("supports clean-slate fresh_doc (anchored: false) and fresh_section splicing with leading ## headings", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, "README.md"),
+      "# Demo\n\n## Intro\n\nKeep me.\n\n## Storage\n\nOld storage text.\n\n## License\n\nApache-2.0.\n",
+      "utf8",
+    );
+
+    const writerRequests: LlmRequest[] = [];
+    let step = 0;
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          step += 1;
+          if (step === 1) {
+            return {
+              text: JSON.stringify({
+                mode: "fresh_section",
+                targetSection: "## Storage",
+                steerPrompt: "Rewrite Storage concisely.",
+                summary: "Reset Storage section.",
+              }),
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          return {
+            text: JSON.stringify({
+              mode: "fresh_doc",
+              anchored: false,
+              steerPrompt: "Write a clean-slate README from scratch.",
+              background: "Demo is a zero-config CLI.",
+              summary: "Clean-slate rewrite.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "writer") {
+          writerRequests.push(req);
+          if (writerRequests.length === 1) {
+            return {
+              text: "## Storage\n\nNew storage text.\n",
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          return {
+            text: "# Demo\n\nBrand new clean-slate README.\n",
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return { text: "[]", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const secRes = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Rewrite Storage",
+      llm: fakeLlm,
+    });
+
+    expect(secRes.writerLifecycle).toBe("fresh_section");
+    const afterSection = await readFile(path.join(repo, "README.md"), "utf8");
+    expect((afterSection.match(/^## Storage$/gm) ?? [])).toHaveLength(1);
+    expect(afterSection).toContain("New storage text.");
+    expect(afterSection).toContain("Keep me.");
+    expect(afterSection).toContain("Apache-2.0.");
+
+    await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Start over clean",
+      llm: fakeLlm,
+    });
+
+    expect(writerRequests[1].messages[0].content).not.toContain("New storage text.");
+    expect(writerRequests[1].messages[0].content).toContain("Demo is a zero-config CLI.");
+  });
+
+  it("keeps post-write review non-blocking by default and caps opt-in autoRepair at 1 cycle", async () => {
+    const repo = await makeTempRepo();
+    let writerCalls = 0;
+    let verifierCalls = 0;
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          return {
+            text: JSON.stringify({
+              mode: "fresh_doc",
+              steerPrompt: "Draft README.",
+              summary: "Draft.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "writer") {
+          writerCalls += 1;
+          return {
+            text: `# Demo\n\nDraft ${writerCalls}.\n`,
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "verifier") {
+          verifierCalls += 1;
+          return {
+            text: JSON.stringify([
+              { claim: "demo --bad", status: "stale", detail: "Unknown flag." },
+            ]),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: JSON.stringify([{ status: "ok", detail: "Clear." }]),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const nonBlocking = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Draft README",
+      runVerify: true,
+      llm: fakeLlm,
+    });
+
+    expect(nonBlocking.autoRepairRan).toBe(false);
+    expect(writerCalls).toBe(1);
+    expect(verifierCalls).toBe(1);
+    expect(nonBlocking.verdicts?.factual[0].status).toBe("stale");
+
+    writerCalls = 0;
+    verifierCalls = 0;
+    const withRepair = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Draft README",
+      runVerify: true,
+      autoRepair: true,
+      llm: fakeLlm,
+    });
+
+    expect(withRepair.autoRepairRan).toBe(true);
     expect(writerCalls).toBe(2);
-    expect(result.writerGapResolutionRan).toBe(true);
-    expect(result.writerGaps).toHaveLength(1);
-    expect(result.writerGaps[0].blocking).toBe(false);
+    expect(verifierCalls).toBe(2);
+  });
 
-    const written = await readFile(path.join(repo, "README.md"), "utf8");
-    expect(written).toContain("https://puddledb.dev");
-    expect(written).not.toContain("proser:gaps");
+  it("forces fresh anchored Writer rotation after manual edits, handles Writer needs_info, checks missing config, and enforces doc locks", async () => {
+    const repoNoDefaults = await makeTempRepo({ withDefaults: false });
+    await expect(
+      reviseDocument({
+        repoRoot: repoNoDefaults,
+        doc: "README.md",
+        rawUserFeedback: "Draft",
+        llm: { async complete() { return { text: "{}", toolCalls: [], stopReason: "stop" }; } },
+      }),
+    ).rejects.toThrow(MissingModelConfigError);
+
+    const repo = await makeTempRepo();
+    const writerRequests: LlmRequest[] = [];
+    let plannerCount = 0;
+    let writerCount = 0;
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          plannerCount += 1;
+          if (plannerCount === 1) {
+            return {
+              text: JSON.stringify({
+                mode: "fresh_doc",
+                steerPrompt: "Initial draft.",
+                summary: "Init.",
+              }),
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          if (plannerCount === 2) {
+            // Even if Curator asks to continue after a manual edit, harness upgrades to fresh_doc anchored
+            return {
+              text: JSON.stringify({
+                mode: "continue",
+                steerPrompt: "Polish human edited section.",
+                summary: "Polish.",
+              }),
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          return {
+            text: JSON.stringify({
+              mode: "fresh_doc",
+              anchored: true,
+              steerPrompt: "Include Puddle link.",
+              background: "Puddle URL is https://puddledb.dev",
+              summary: "Resolved gap.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "writer") {
+          writerCount += 1;
+          writerRequests.push(req);
+          if (writerCount === 2) {
+            return {
+              text: '```proser-needs-info\n{"gaps":[{"section":"Storage","question":"What is Puddle URL?","blocking":true}]}\n```',
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          return {
+            text: `# Demo\n\nWrite ${writerCount} with [Puddle](https://puddledb.dev).\n`,
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return { text: "[]", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Initial draft",
+      llm: fakeLlm,
+    });
+
+    await writeFile(
+      path.join(repo, "README.md"),
+      "# Demo\n\nHuman carefully crafted line.\n",
+      "utf8",
+    );
+
+    const second = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Polish my edit",
+      llm: fakeLlm,
+    });
+
+    expect(second.manualEditDetected).toBe(true);
+    expect(second.writerLifecycle).toBe("fresh_doc");
+    expect(second.writerGapResolutionRan).toBe(true);
+    expect(writerRequests[1].messages).toHaveLength(1);
+    expect(writerRequests[1].messages[0].content).toContain("Human carefully crafted line.");
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toContain("https://puddledb.dev");
+
+    await withDocLock(repo, "readme", async () => {
+      await expect(
+        reviseDocument({
+          repoRoot: repo,
+          doc: "README.md",
+          rawUserFeedback: "Concurrent call",
+          llm: fakeLlm,
+        }),
+      ).rejects.toThrow(DocLockError);
+    });
   });
 });

@@ -61,4 +61,30 @@ describe("runStaticScan", () => {
     expect(snapshot.lintIssues.filter((i) => i.kind === "em-dash")).toHaveLength(1);
     expect(snapshot.lintIssues.filter((i) => i.kind === "duplicate-heading")).toHaveLength(1);
   });
+
+  it("flags configured bannedPatterns in prose outside fenced code blocks", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, "README.md"),
+      [
+        "# Demo Tool",
+        "",
+        "This example disables authentication for a trusted network.",
+        "",
+        "```sh",
+        "# for a trusted network inside a code block is ignored",
+        "demo start",
+        "```",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const snapshot = await runStaticScan(repo, "README.md", {
+      bannedPatterns: ["for a trusted network", "/this example disables/i"],
+    });
+
+    const banned = snapshot.lintIssues.filter((i) => i.kind === "banned-pattern");
+    expect(banned).toHaveLength(2);
+    expect(banned.every((i) => i.line === 3)).toBe(true);
+  });
 });

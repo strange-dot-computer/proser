@@ -17,6 +17,12 @@ export type KnownDocSurface =
 
 export type DocSurface = KnownDocSurface | (string & {});
 
+export type ResearchMode = "host" | "local" | "auto";
+
+export type WriterLifecycleMode = "continue" | "fresh_doc" | "fresh_section";
+
+export type LifecycleOverride = "continue" | "fresh" | "clean_slate" | "section";
+
 export interface ProserGuidesConfig {
   plan?: string;
   planner?: string;
@@ -32,6 +38,18 @@ export interface ProserLintConfig {
   maxTakeawaysPerSection?: number;
   forbidEmDash?: boolean;
   maxPlanLines?: number;
+  bannedPatterns?: string[];
+}
+
+export interface ProserReviewConfig {
+  coldReader?: boolean;
+  verifier?: boolean;
+  autoRepair?: boolean;
+}
+
+export interface ProserWriterConfig {
+  allowCodeRead?: boolean;
+  maxSessionTurns?: number;
 }
 
 export interface RoleModelConfig {
@@ -49,8 +67,9 @@ export interface ResolvedRoleModelConfig {
 export interface DocConfig {
   target: string;
   surface: DocSurface;
-  plan: string;
+  plan?: string;
   exemplar?: string;
+  peerDocs?: string[];
 }
 
 export interface ProserConfig {
@@ -60,6 +79,9 @@ export interface ProserConfig {
   };
   roles: Record<RoleName, RoleModelConfig>;
   docs: Record<string, DocConfig>;
+  researchMode?: ResearchMode;
+  review?: ProserReviewConfig;
+  writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;
   lint?: ProserLintConfig;
 }
@@ -82,6 +104,10 @@ export interface DocStateEntry {
   lastCompiledHash: string;
   lastCompiledAt: string;
   lastPlanHash?: string;
+  writerSessionId?: string;
+  writerTurnCount?: number;
+  consecutiveTonalRevisions?: number;
+  lastReviewFlags?: string[];
 }
 
 export interface ProserState {
@@ -89,7 +115,7 @@ export interface ProserState {
 }
 
 export interface ScanLintIssue {
-  kind: "broken-link" | "em-dash" | "duplicate-heading";
+  kind: "broken-link" | "em-dash" | "duplicate-heading" | "banned-pattern";
   line: number;
   message: string;
   detail?: string;
@@ -164,11 +190,26 @@ export interface VerdictRecord {
   coldRead: ColdReadVerdict[];
 }
 
+export type CompileDirectiveMode =
+  | "continue"
+  | "fresh_doc"
+  | "fresh_section"
+  | "full"
+  | "section"
+  | "none"
+  | "needs_research";
+
 export interface CompileDirective {
-  mode: "full" | "section" | "none";
+  mode: CompileDirectiveMode;
+  anchored?: boolean;
   targetSection?: string;
+  steerPrompt?: string;
+  background?: string;
+  peerDocs?: string[];
+  researchQuestions?: string[];
   questions?: string[];
   summary?: string;
+  tonalCorrection?: boolean;
 }
 
 export interface LlmToolDefinition {
@@ -237,8 +278,13 @@ export interface ReviseOptions extends ModelOverrideOptions {
   rawUserFeedback: string;
   verifiedFacts?: string;
   initMode?: InitMode;
+  researchMode?: ResearchMode;
+  lifecycleOverride?: LifecycleOverride;
   modeOverride?: "full" | "section";
   targetSectionOverride?: string;
+  runVerify?: boolean;
+  runColdRead?: boolean;
+  autoRepair?: boolean;
   skipVerify?: boolean;
   llm: LlmClient;
 }
@@ -246,15 +292,19 @@ export interface ReviseOptions extends ModelOverrideOptions {
 export interface ReviseResult {
   docSlug: string;
   targetPath: string;
-  planPath: string;
+  planPath: string | null;
   initMode: InitMode | null;
   directive: CompileDirective;
+  writerLifecycle: WriterLifecycleMode | null;
+  writerTurnCount: number;
   manualEditDetected: boolean;
   writerGapResolutionRan: boolean;
   writerGaps: WriterGap[];
   autoRepairRan: boolean;
   planDiff: string;
   docDiff: string;
+  postScan: ScanSnapshot | null;
   verdicts: VerdictRecord | null;
+  researchQuestions: string[];
   openQuestions: string[];
 }

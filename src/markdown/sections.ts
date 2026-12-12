@@ -18,8 +18,12 @@ export interface SectionContext {
   after: string;
 }
 
+export function stripHeadingPrefix(text: string): string {
+  return text.trim().replace(/^#{1,6}\s+/, "").trim();
+}
+
 export function normalizeHeading(text: string): string {
-  return text.trim().toLowerCase().replace(/\s+/g, " ");
+  return stripHeadingPrefix(text).toLowerCase().replace(/\s+/g, " ");
 }
 
 export function parseMarkdownSections(markdown: string): ParsedMarkdownDoc {
@@ -68,11 +72,12 @@ export function extractSectionContext(
 ): SectionContext {
   const parsed = parseMarkdownSections(markdown);
   const normTarget = normalizeHeading(targetHeading);
+  const cleanTarget = stripHeadingPrefix(targetHeading);
   const idx = parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
 
   if (idx === -1) {
     return {
-      targetHeading,
+      targetHeading: cleanTarget,
       found: false,
       before: markdown.trimEnd(),
       after: "",
@@ -104,12 +109,13 @@ export function spliceSection(
 ): string {
   const parsed = parseMarkdownSections(markdown);
   const normTarget = normalizeHeading(targetHeading);
+  const cleanTarget = stripHeadingPrefix(targetHeading);
   const idx = parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
 
   const cleanReplacement = replacementSection.trim();
   const normalizedReplacement = cleanReplacement.startsWith("## ")
     ? cleanReplacement
-    : `## ${targetHeading}\n\n${cleanReplacement}`;
+    : `## ${cleanTarget}\n\n${cleanReplacement}`;
 
   if (idx === -1) {
     const base = markdown.trimEnd();

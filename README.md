@@ -1,46 +1,48 @@
 # Proser
 
-A writing harness for technical product documentation, READMEs, and developer guides. Proser separates document planning, codebase verification, and zero-context prose drafting so iterative feedback improves a document instead of degrading it.
+A lightweight writing harness for technical product documentation, READMEs, guides, blog posts, and landing pages. Proser runs outside heavyweight coding-agent prompts, separating editorial curation from clean-room prose writing while letting a driving coding agent handle mechanical repository research.
 
 ```text
-  Host agent (agy / Claude Code / Codex) or interactive pi session
-                           │
-                           ▼  verbatim user feedback + optional facts
-             ┌───────────────────────────┐
-             │  Editorial Planner        │◄──── Read-only Code Researcher
-             │  (moderates .plan.md)     │◄──── Static Repo Scanner (0 tokens)
-             └─────────────┬─────────────┘
-                           │  clean <doc>.plan.md
-                           ▼  (no chat history, no src/ tools)
-             ┌───────────────────────────┐
-             │  Zero-Context Writer      │────► <doc>.md
-             │  (low-reasoning compiler) │
-             └─────────────┬─────────────┘
-                           │
-                           ▼  structured verdicts back to Planner
-               Factual Verifier + Blind Cold-Reader
+  Host coding agent (agy / Claude Code / Codex) or human CLI
+         ▲                      │
+         │ needs_research /     │ verbatim user feedback +
+         │ review findings      │ host-verified facts
+         │                      ▼
+   ┌────────────────────────────────────────────────────────────┐
+   │ 1. Editorial Curator (stateful per doc)                    │
+   │    Owns reader, altitude, arc, optional brief, and         │
+   │    decides whether to continue or rotate the Writer        │
+   └────────────────────────────┬───────────────────────────────┘
+                                │ brief + delta steer + background
+                                │ + peer docs + current draft
+                                ▼
+   ┌────────────────────────────────────────────────────────────┐
+   │ 2. Writing Agent (managed short-lived session, Taste.md)   │
+   │    Clean room with no coding prompt or STE rules; takes    │
+   │    short follow-ups and rotates fresh before patch rot     │
+   └────────────────────────────┬───────────────────────────────┘
+                                ▼
+        Updated <doc>.md + non-blocking lint & review passes
 ```
 
 ## Why a dedicated writing harness
 
-Coding agents accumulate conversation history, implementation internals, and reactive patches as you iterate on a document. Over several rounds, feedback stacks into contradictory micro-rules and the prose turns defensive, literal, and staccato.
+General-purpose coding agents are primed to audit implementation details, enforce strict compliance checklists, and patch code incrementally. When you iterate on a README or guide in that environment, feedback piles up into overlapping negative rules and strong writing models collapse into defensive disclaimers and stiff sentences.
 
-Proser breaks that loop with three structural boundaries:
+Proser strips away coding-agent scaffolding while keeping you in direct control of the prose:
 
-- **Plan as source of truth:** Feedback updates a compact, file-backed document plan (`<doc>.plan.md`) that tracks reader persona, assumed baseline, section Core Takeaways, Preserved anchors, and explicit Deferrals. The Planner reconciles feedback in place rather than appending patch rules.
-- **Zero-context compilation:** The Writer compiles `<doc>.md` in a fresh run from `<doc>.plan.md` and a lean positive style guide. It has no chat history, no source-code tools, and no coding-agent system prompt.
-- **Pluggable backends with per-role reasoning budgets:** Built on `pi-ai`, Proser supports ChatGPT/Codex OAuth subscriptions (`openai-codex`), standard provider API keys, and local endpoints. Code research runs at higher reasoning; prose drafting and cold-reading run at low or zero reasoning so models stop over-hedging and write clearly.
+- **Two agents with distinct lifecycles:** A stateful **Curator** holds editorial memory, audience altitude, and an optional freeform brief (`<doc>.plan.md`), while a **Writer** runs with your `Taste.md` / surface style guide in a clean room. The Writer accepts short follow-up turns (`continue`) for surgical polishes and rotates to a fresh session (`fresh_section` or `fresh_doc`) whenever feedback turns structural, tonal, or circular.
+- **Host-yieldable research:** When driven by a coding agent (`researchMode: "host"`), Proser yields mechanical codebase questions (`needs_research`) back up to the host agent on its existing subscription quota instead of duplicating repo search on separate API calls.
+- **Non-blocking review passes:** Deterministic checks (broken relative links, duplicate headings, optional em-dash and `bannedPatterns` rules) plus optional Cold-Reader and Factual Verifier passes surface issues cleanly instead of silently rewriting prose behind your back.
+- **Pluggable backends:** Built on `@earendil-works/pi-ai`, Proser works with any user-configured provider and model (`vercel-ai-gateway`, `openai-codex` OAuth, API keys, or local endpoints) with per-role reasoning effort.
 
 ## Surfaces
 
-Proser exposes the same file-backed `.proser/` workspace through three surfaces:
-
-- **MCP server:** Lets any host coding agent (`agy`, Claude Code, Codex, Paseo agents) forward raw user feedback into `proser_revise` without leaving the development session.
-- **CLI:** Runs `proser scan`, `proser plan`, `proser compile`, `proser verify`, and `proser cold-read` locally or in CI.
-- **Interactive `pi` session:** Attaches directly to a document's Planner session tree (`/tree`, `/fork`) for hands-on editorial collaboration.
+- **MCP server (`proser mcp`):** Lets host coding agents drive `proser_revise`, answer `needs_research` yields, and override Writer lifecycle (`continue`, `fresh`, `clean_slate`, `section`).
+- **CLI (`proser`):** Runs `proser init`, `proser scan`, `proser plan`, `proser compile`, `proser revise`, `proser verify`, and `proser cold-read`.
 
 ## Architecture and specifications
 
-- [Architecture specification](./docs/specs/architecture.md): Domain boundaries, `.proser/` state model, execution envelope, invariants, backend routing, and host integration surfaces.
-- [Plan format and role contracts](./docs/specs/plan-format-and-prompts.md): `<doc>.plan.md` schema, anti-leakage rules, and input/tool/output contracts for each role.
-- [Agent guidance](./AGENTS.md): Repository conventions and invariants for contributors and coding agents.
+- [Architecture specification](./docs/specs/architecture.md): Two-agent boundaries, Writer lifecycle decision framework, `.proser/` state model, execution envelope, and invariants.
+- [Plan format and role contracts](./docs/specs/plan-format-and-prompts.md): Optional brief conventions, configurable `Taste.md` / surface guides, role contracts, and host integration.
+- [Agent guidance](./AGENTS.md): Repository conventions and boundaries for contributors and coding agents.

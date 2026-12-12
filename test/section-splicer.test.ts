@@ -46,12 +46,33 @@ describe("markdown section parser and splicer", () => {
   });
 
   it("splices a newly synthesized H2 section while preserving untouched sections byte-for-byte", () => {
-    const replacement = "## Quickstart\n\nInitialize with `proser init README.md` and run `proser revise`.\n";
+    const replacement =
+      "## Quickstart\n\nInitialize with `proser init README.md` and run `proser revise`.\n";
     const updated = spliceSection(SAMPLE_DOC, "Quickstart", replacement);
 
-    expect(updated).toContain("## Installation\n\nInstall with pnpm:\n\n```bash\npnpm add -g proser\n```\n");
-    expect(updated).toContain("## Architecture\n\nProser separates planning from prose compilation.\n");
+    expect(updated).toContain(
+      "## Installation\n\nInstall with pnpm:\n\n```bash\npnpm add -g proser\n```\n",
+    );
+    expect(updated).toContain(
+      "## Architecture\n\nProser separates planning from prose compilation.\n",
+    );
     expect(updated).toContain("Initialize with `proser init README.md`");
+    expect(updated).not.toContain("Run `proser init` to create `.proser/`.");
+  });
+
+  it("normalizes leading markdown heading hashes in targetSection without duplicating the section", () => {
+    const ctx = extractSectionContext(SAMPLE_DOC, "## Quickstart");
+    expect(ctx.found).toBe(true);
+    expect(ctx.targetHeading).toBe("Quickstart");
+
+    const updated = spliceSection(
+      SAMPLE_DOC,
+      "## Quickstart",
+      "## Quickstart\n\nUpdated quickstart body.\n",
+    );
+    const matches = updated.match(/^## Quickstart$/gm) ?? [];
+    expect(matches).toHaveLength(1);
+    expect(updated).toContain("Updated quickstart body.");
     expect(updated).not.toContain("Run `proser init` to create `.proser/`.");
   });
 });

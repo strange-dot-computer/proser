@@ -104,10 +104,10 @@ function isImperativeHeading(headingText: string): boolean {
 }
 
 export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLintResult {
-  const requireFrontmatter = options?.requireFrontmatter ?? true;
-  const requireDefaultSections = options?.requireDefaultSections ?? true;
-  const forbidImperativeHeadings = options?.forbidImperativeHeadings ?? true;
-  const requireCoreTakeaways = options?.requireCoreTakeaways ?? true;
+  const requireFrontmatter = options?.requireFrontmatter ?? false;
+  const requireDefaultSections = options?.requireDefaultSections ?? false;
+  const forbidImperativeHeadings = options?.forbidImperativeHeadings ?? false;
+  const requireCoreTakeaways = options?.requireCoreTakeaways ?? false;
   const maxTakeawaysPerSection = options?.maxTakeawaysPerSection ?? 4;
   const forbidEmDash = options?.forbidEmDash ?? false;
   const maxLines = options?.maxPlanLines ?? 140;
@@ -143,7 +143,7 @@ export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLint
           line: currentH3.line,
           message: `Section "${currentH3.title}" must include a "- **Core takeaways:**" list with 1 to ${maxTakeawaysPerSection} takeaways.`,
         });
-      } else if (currentH3.takeawayCount > maxTakeawaysPerSection) {
+      } else if (requireCoreTakeaways && currentH3.takeawayCount > maxTakeawaysPerSection) {
         issues.push({
           code: "core-takeaway-overflow",
           severity: "error",

@@ -3,18 +3,20 @@ name: proser-coordinator
 description: >
   Drive Proser-managed product documentation from a host coding agent without
   degrading prose. TRIGGER when editing or iterating on a document registered in
-  `.proser/config.json` (READMEs, guides, quickstarts, tutorials, landing pages).
-  SKIP for specifications, API/CLI references, or repositories without Proser.
+  `.proser/config.json` (READMEs, guides, quickstarts, tutorials, landing pages,
+  blog posts). SKIP for specifications, API/CLI references, or repositories
+  without Proser.
 ---
 
 # Proser Host Coordinator
 
-When a document is managed by Proser (`.proser/config.json`), treat Proser as the prose writer and keep your coding-agent context out of `<doc>.md`.
+When a document is managed by Proser (`.proser/config.json`), keep your coding-agent context out of `<doc>.md` and act as the repository research partner for Proser's clean-room writing harness.
 
 ## Core rules
 
 1. **Never patch `<doc>.md` prose directly:** Route editorial and content changes through `proser_revise` (MCP) or `proser revise` (CLI).
-2. **Forward user feedback verbatim:** Pass the user's exact words into `raw_user_feedback`. Use `[...]` only to omit unrelated git, build, or harness chatter. Never rewrite user tone or pacing notes into imperative rule checklists before the Editorial Planner sees them.
-3. **Supply factual deltas separately:** When your coding session changed public behavior, CLI flags, env vars, or defaults, pass a concise factual summary in `verified_facts` so the Planner updates the plan cleanly.
-4. **Relay scope questions directly:** If `proser_revise` returns `directive.mode === "none"` with `openQuestions`, ask the user those questions verbatim and pass their reply back to `proser_revise`.
-5. **Surface remaining verdicts honestly:** If `verdicts.factual` still contains `stale`, `unshipped`, or `broken-link` after Proser's single bounded auto-repair cycle, report the exact discrepancy to the user instead of manually bolting disclaimers onto `<doc>.md`.
+2. **Default to `research_mode: "host"`:** Pass `research_mode: "host"` so Proser yields mechanical codebase questions back to you (on your coding subscription) instead of duplicating repository exploration on separate API quota.
+3. **Answer `needs_research` yields cleanly:** When `proser_revise` returns `directive.mode === "needs_research"` with `researchQuestions`, inspect the repo directly, answer each question concisely with observable public behavior (no low-level caveats or disclaimers), and re-call `proser_revise` with the answers in `verified_facts`.
+4. **Forward user feedback verbatim:** Pass the user's exact words into `raw_user_feedback` (using `[...]` only to omit unrelated git/build chatter). Never convert tone or pacing notes into imperative rule checklists before the Curator sees them.
+5. **Respect Writer lifecycle controls:** Let Proser's Curator choose `continue` vs. `fresh_doc`/`fresh_section`, or pass `writer_lifecycle` (`continue`, `fresh`, `clean_slate`, `section`) when the user asks to polish in place or start fresh.
+6. **Surface review findings honestly:** Report `postScan.lintIssues`, `verdicts`, `writerGaps`, and `openQuestions` directly instead of manually bolting disclaimers onto `<doc>.md`.

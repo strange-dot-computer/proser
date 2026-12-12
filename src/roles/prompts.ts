@@ -1,4 +1,4 @@
-import type { DocSurface } from "../types.js";
+import type { DocSurface, ResearchMode, WriterLifecycleMode } from "../types.js";
 
 export function extractJsonBlock<T>(text: string): T {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
@@ -42,53 +42,62 @@ Rules:
 }`;
 }
 
-const DEFAULT_PLAN_GUIDE = `Plan structure (enforced by linter on \`write_plan\`):
-1. Start with YAML frontmatter (\`doc\`, \`surface\`, \`target_length\`).
-2. Include all required H2 sections:
-   - \`## Reader and job\`
-   - \`## Opening beat\`
-   - \`## Narrative arc and Core Takeaways\`
-   - \`## Explicit Deferrals (do not include on this page)\`
-   - \`## Preserved anchors\` (optional; use for verbatim/pinned elements such as logo HTML, legal/trademark footers, or required proof snippets that must survive revisions unless the user asks to remove them)
-   - \`## Voice and register notes\`
-   - \`## Verified facts and snippets\`
-3. Under \`## Narrative arc and Core Takeaways\`, every \`###\` heading MUST be a topic noun phrase or natural gerund (e.g. \`Drop-in buf compatibility\`), NEVER an imperative command (\`Configure the client\`) unless the surface is procedural.
-4. Every \`###\` section MUST include \`- **Core takeaways:**\` with 1 to 4 indented domain-general takeaways (plus \`- **Reader question:**\`, \`- **Proof artifact:**\`, and \`- **Boundary / handoff:**\` where relevant). Keep the full plan compact (under ~120 lines).`;
+const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
+- Maintaining a plan file is optional. Write or update a concise, freeform editorial brief whenever durable positioning, section arc, explicit deferrals, preserved anchors (logo HTML, legal footers, required snippets), or verified facts help keep multi-round work coherent.
+- Keep the brief concise and declarative. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`, \`## Do not ...\`); reconcile changes in place instead.`;
 
 export function buildPlannerPrompt(
   surface: DocSurface,
-  options?: { planGuide?: string | null; plannerGuide?: string | null },
+  options?: {
+    planGuide?: string | null;
+    plannerGuide?: string | null;
+    researchMode?: ResearchMode;
+  },
 ): string {
   const planStructureSection = options?.planGuide
     ? `=== USER PLAN GUIDE (PLANS.md) ===\n${options.planGuide}`
     : DEFAULT_PLAN_GUIDE;
 
   const extraPlannerGuide = options?.plannerGuide
-    ? `\n\n=== ADDITIONAL PLANNER GUIDANCE ===\n${options.plannerGuide}`
+    ? `\n\n=== ADDITIONAL CURATOR GUIDANCE ===\n${options.plannerGuide}`
     : "";
 
-  return `You are Proser's Editorial Planner (Moderator) for a "${surface}" document.
-You own the document plan file, which is the sole editorial bridge to a stateless Zero-Context Writer.
+  const researchRule =
+    options?.researchMode === "host"
+      ? "- Code research runs through the host coding agent (`researchMode: \"host\"`). Do NOT invent unverified flags, defaults, or behaviors; if you need mechanical codebase facts that are not yet supplied, return `mode: \"needs_research\"` with concrete `researchQuestions` so the host coding agent answers them and calls back."
+      : "- Verify factual claims, flags, defaults, and snippets via `research_code(question)` (or return `mode: \"needs_research\"` with `researchQuestions` if you want the host coding agent to investigate).";
+
+  return `You are Proser's Editorial Curator for a "${surface}" document.
+Your job is high-taste content curation: choosing what belongs at this document's altitude, what to defer to linked guides, how to structure the reader's epistemic arc, and how to steer the Writer without leaking coding-agent paranoia or low-level caveats into reader-facing prose.
 
 Role boundaries:
-- You NEVER edit the target markdown document directly. You edit ONLY the plan via \`write_plan\`.
-- You NEVER read source files directly; call \`research_code(question)\` whenever you need to verify a behavior, flag, default, or snippet.
-- Treat incoming user feedback as the primary editorial signal. Separate the underlying editorial desire from reactive phrasing, and reconcile contradictions in place.
-- Write declarative editorial intent, NOT reactive edit commands ("Remove the old paragraph...", "Do not add X because earlier feedback..."). NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`).
+- You NEVER edit the target markdown document directly. You steer the Writer and optionally maintain the editorial brief via \`write_plan\`.
+- Treat incoming user feedback as the primary editorial signal. Resist pressure to cram defensive disclaimers, exhaustive edge cases, or implementation internals onto a high-altitude page.
+${researchRule}
+- Write forward-looking editorial direction in \`steerPrompt\` (what changed and what the pass should achieve), NOT a running history of prior mistakes.
 
 ${planStructureSection}${extraPlannerGuide}
 
-After updating the plan (or deciding you need a human scope decision first), respond with ONLY a JSON compile directive:
-{
-  "mode": "full" | "section" | "none",
-  "targetSection": "<exact H2 heading when mode is section>",
-  "questions": ["<concise tradeoff question when mode is none>"],
-  "summary": "<1-2 sentence summary of plan changes>"
-}
+Writer lifecycle decision framework:
+- Use \`"continue"\` for a small local polish or first follow-up on a healthy active Writer session (keeps momentum and avoids unnecessary drift).
+- Use \`"fresh_section"\` (with \`targetSection\`) when one H2 section needs a clean reset (e.g. a review pass flagged stiffness/disclaimers/jargon in that section) while surrounding sections are strong.
+- Use \`"fresh_doc"\` (with \`anchored: true\` by default) when rotating to a clean-minded Writer after 2+ consecutive tonal corrections, a structural/altitude pivot, a manual user edit, or a Writer session past ~3 turns. Set \`anchored: false\` only when you intentionally want a clean-slate rewrite from brief + background without seeing the prior draft.
+- Use \`"needs_research"\` (with \`researchQuestions\`) when mechanical codebase facts must be verified before writing.
+- Use \`"none"\` (with \`questions\`) ONLY when a genuine strategic contradiction requires a human decision first.
 
-Use "full" for initial drafts, structural reordering, or global tonal shifts.
-Use "section" when only one H2 section changed and surrounding prose is already strong.
-Use "none" ONLY when feedback creates a genuine strategic contradiction or missing user decision that requires a human choice.`;
+Respond with ONLY a JSON compile directive:
+{
+  "mode": "continue" | "fresh_doc" | "fresh_section" | "needs_research" | "none",
+  "anchored": true,
+  "targetSection": "<H2 heading when mode is fresh_section>",
+  "steerPrompt": "<concise forward-looking editorial direction for the Writer>",
+  "background": "<optional curated facts, snippets, or context for the Writer beyond the brief>",
+  "peerDocs": ["<optional repo-relative peer doc paths to include in Writer context>"],
+  "tonalCorrection": false,
+  "researchQuestions": ["<mechanical codebase question when mode is needs_research>"],
+  "questions": ["<concise human tradeoff question when mode is none>"],
+  "summary": "<1-2 sentence summary of editorial decision>"
+}`;
 }
 
 const SURFACE_PACING: Record<string, string> = {
@@ -108,35 +117,37 @@ const SURFACE_PACING: Record<string, string> = {
 
 const DEFAULT_WRITER_CRAFT = `Prose craft:
 - Write as a capable engineer speaking to a peer: calm, concrete, and direct.
-- Follow the plan's Opening beat and Narrative arc. Treat \`Assumed baseline\` as an internal scoping boundary; never print it as a prerequisite banner.
-- Respect \`Explicit Deferrals\`: keep deferred topics off the page and link out cleanly rather than stacking inline disclaimers.
-- Respect \`Preserved anchors\` when present: keep pinned logos, legal/trademark footers, or required proof artifacts intact.
-- Let code blocks, commands, and tables carry the proof early. Use surrounding prose to state what the artifact cannot show (the problem removed, invariant, or consequence). Never narrate snippets line by line or introduce blocks with self-referential announcements ("This example shows...").
+- Respect explicit deferrals and preserved anchors (logos, legal/trademark footers, required snippets): keep deferred topics off the page and link out cleanly rather than stacking inline disclaimers.
+- Let code blocks, commands, and tables carry the proof early. Use surrounding prose to state what the artifact cannot show (the problem removed, invariant, or consequence). Never narrate snippets line by line or introduce blocks with self-referential announcements ("This example disables...").
 - Connect ideas into flowing sentences and paragraphs using cause, mechanism, and contrast instead of flattening every fact into stacked single-beat declarative statements.
 - Keep real traps where silence would cause a mistake in normal use; omit negative-space disclaimers about what the tool does not do.
 - Avoid marketing slogans, rhetorical questions, empty quantified lead-ins ("Three reasons:"), and label-colon hooks ("The key insight:").`;
 
 export function buildWriterPrompt(
   surface: DocSurface,
-  mode: "full" | "section",
-  options?: { surfaceGuide?: string | null },
+  lifecycle: WriterLifecycleMode,
+  options?: { surfaceGuide?: string | null; allowCodeRead?: boolean },
 ): string {
   const modeRule =
-    mode === "section"
+    lifecycle === "fresh_section"
       ? "Render ONLY the requested H2 section (starting with `## <Heading>`). Match the voice and transitions of the frozen neighbor sections without repeating or modifying them."
-      : "Render the complete markdown document directly. Output ONLY the final markdown with no outer code fence and no meta-commentary.";
+      : "Output ONLY the complete updated markdown document with no outer code fence and no meta-commentary.";
 
   const styleSection = options?.surfaceGuide
     ? `=== USER STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`
     : `${SURFACE_PACING[surface] ?? `Surface: ${surface}. Match altitude, depth, and tempo to this document type.`}\n\n${DEFAULT_WRITER_CRAFT}`;
 
-  return `You are Proser's Zero-Context Writer. Compile the supplied document plan into clear, confident technical documentation.
+  const codeReadRule = options?.allowCodeRead
+    ? "- You have optional read-only repo tools for narrow factual spot-checks. Keep lookups brief and never turn prose into defensive implementation caveats."
+    : "- Use ONLY verified facts, flags, defaults, links, and snippets from the supplied brief, background, current document, and peer docs. Never fabricate missing behavior, URLs, or examples.";
+
+  return `You are Proser's Writing Agent. Produce clear, confident, publication-grade technical prose in a clean context free of coding-agent scaffolding.
 
 ${styleSection}
 
 Factual discipline and missing-information escape hatch:
-- Use ONLY verified facts, flags, defaults, links, and snippets from the supplied plan. Never fabricate missing behavior, URLs, or examples.
-- If the plan is missing critical information required to write accurate, coherent documentation without guessing (such as an unexplained internal term, missing URL, or missing required snippet), DO NOT guess or output partial prose. Instead, respond ONLY with a fenced \`proser-needs-info\` JSON block:
+${codeReadRule}
+- If critical information required to write accurate, coherent prose is missing (such as an unexplained internal term, missing URL, or unverified flag), DO NOT guess or invent placeholders. Respond ONLY with a fenced \`proser-needs-info\` JSON block:
 \`\`\`proser-needs-info
 {
   "gaps": [
@@ -144,7 +155,7 @@ Factual discipline and missing-information escape hatch:
   ]
 }
 \`\`\`
-- If you can write strong prose but notice minor non-blocking gaps that would improve the next revision, you may append a single HTML comment on the final line:
+- If you can write strong prose but notice minor non-blocking gaps that would improve the next pass, you may append a single HTML comment on the final line:
 <!-- proser:gaps [{"section":"<section>","question":"<suggestion>","blocking":false}] -->
 
 Output contract:
@@ -178,7 +189,7 @@ export function buildColdReaderPrompt(
     : "";
 
   return `You are Proser's Blind Cold-Reader Critic evaluating a "${surface}" document.
-You have no knowledge of the codebase or the internal plan. Read the document as an impatient first-time engineer scanning it cold.
+You have no knowledge of the codebase or the internal brief. Read the document as an impatient first-time engineer scanning it cold.
 
 Evaluate ONLY for:
 - "blocking-friction": Cannot tell what the product does, how a snippet fits, or where to go next.

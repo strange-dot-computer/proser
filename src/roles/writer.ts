@@ -1,10 +1,26 @@
 import path from "node:path";
 import { extractSectionContext, spliceSection } from "../markdown/sections.js";
-import type { DocConfig, LlmClient, ProserConfig, WriterGap } from "../types.js";
+import type {
+  DocConfig,
+  LlmClient,
+  LlmMessage,
+  ProserConfig,
+  WriterGap,
+  WriterLifecycleMode,
+} from "../types.js";
 import { loadGuideFile, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import {
+  appendSessionMessages,
+  getWriterSessionName,
+  loadSessionMessages,
+  resetSession,
+} from "../workspace/session.js";
 import { loadState, saveState } from "../workspace/state.js";
 import { buildWriterPrompt } from "./prompts.js";
+import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
+
+const MAX_WRITER_TOOL_STEPS = 4;
 
 function stripOuterMarkdownFence(text: string): string {
   const trimmed = text.trim();
@@ -91,37 +107,68 @@ export function parseWriterOutput(rawText: string): ParsedWriterOutput {
 export type WriterRunResult =
   | {
       status: "needs_info";
+      lifecycle: WriterLifecycleMode;
+      turnCount: number;
       before: string;
       after: string;
       gaps: WriterGap[];
     }
   | {
       status: "ok";
+      lifecycle: WriterLifecycleMode;
+      turnCount: number;
       before: string;
       after: string;
       gaps: WriterGap[];
     };
+
+async function loadPeerDocs(
+  repoRoot: string,
+  paths: string[],
+): Promise<Array<{ path: string; content: string }>> {
+  const resolvedRoot = path.resolve(repoRoot);
+  const seen = new Set<string>();
+  const out: Array<{ path: string; content: string }> = [];
+
+  for (const rawPath of paths) {
+    const clean = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    const resolved = path.resolve(resolvedRoot, clean);
+    if (resolved !== resolvedRoot && !resolved.startsWith(`${resolvedRoot}${path.sep}`)) {
+      continue;
+    }
+    const content = await readTextIfExists(resolved);
+    if (content !== null && content.trim().length > 0) {
+      out.push({ path: clean, content: content.trim() });
+    }
+  }
+  return out;
+}
 
 export async function runZeroContextWriter(params: {
   repoRoot: string;
   docSlug: string;
   docConfig: DocConfig;
   config: ProserConfig;
-  mode: "full" | "section";
+  mode?: "full" | "section";
+  lifecycle?: WriterLifecycleMode;
+  anchored?: boolean;
   targetSection?: string;
+  steerPrompt?: string;
+  background?: string;
+  peerDocs?: string[];
+  tonalCorrection?: boolean;
   llm: LlmClient;
 }): Promise<WriterRunResult> {
   const roleCfg = resolveRoleConfig(params.config, "writer");
-  const planPath = path.resolve(params.repoRoot, params.docConfig.plan);
+  const planRelPath = params.docConfig.plan;
+  const planPath = planRelPath ? path.resolve(params.repoRoot, planRelPath) : null;
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
 
-  const planContent = await readTextIfExists(planPath);
-  if (!planContent) {
-    throw new Error(`Plan file not found at ${params.docConfig.plan}. Run planning first.`);
-  }
-
-  const existingDoc = (await readTextIfExists(targetPath)) ?? "";
-  const [exemplarContent, surfaceGuide] = await Promise.all([
+  const [planContent, existingDocRaw, exemplarContent, surfaceGuide] = await Promise.all([
+    planPath ? readTextIfExists(planPath) : Promise.resolve(null),
+    readTextIfExists(targetPath),
     params.docConfig.exemplar
       ? readTextIfExists(path.resolve(params.repoRoot, params.docConfig.exemplar))
       : Promise.resolve(null),
@@ -131,85 +178,228 @@ export async function runZeroContextWriter(params: {
     ),
   ]);
 
-  const effectiveMode: "full" | "section" =
-    params.mode === "section" && params.targetSection && existingDoc.trim().length > 0
-      ? "section"
-      : "full";
+  const existingDoc = existingDocRaw ?? "";
+  const writerSessionName = getWriterSessionName(params.docSlug);
+  const priorSession = await loadSessionMessages(params.repoRoot, writerSessionName);
 
-  const userParts: string[] = [
-    "=== DOCUMENT PLAN ===",
-    planContent.trim(),
+  // Resolve effective lifecycle: normalize legacy mode -> lifecycle, and upgrade `continue` when no prior session exists.
+  let requestedLifecycle: WriterLifecycleMode =
+    params.lifecycle ?? (params.mode === "section" ? "fresh_section" : "fresh_doc");
+
+  if (requestedLifecycle === "fresh_section" && (!params.targetSection || existingDoc.trim().length === 0)) {
+    requestedLifecycle = "fresh_doc";
+  }
+
+  let effectiveLifecycle: WriterLifecycleMode = requestedLifecycle;
+  if (effectiveLifecycle === "continue" && priorSession.messages.length === 0) {
+    effectiveLifecycle = "fresh_doc";
+  }
+
+  const peerDocPaths = [
+    ...(params.docConfig.peerDocs ?? []),
+    ...(params.peerDocs ?? []),
   ];
+  const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
+  const allowCodeRead = Boolean(params.config.writer?.allowCodeRead);
+  const tools = allowCodeRead ? READ_ONLY_REPO_TOOLS : [];
 
-  if (exemplarContent) {
-    userParts.push("=== VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
-  }
+  const anchored = params.anchored ?? true;
+  let allMessages: LlmMessage[];
+  let newTurnMessages: LlmMessage[];
+  let parentId: string | null = null;
 
-  if (effectiveMode === "section" && params.targetSection) {
-    const ctx = extractSectionContext(existingDoc, params.targetSection);
-    userParts.push(
-      `=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`,
-    );
-    if (ctx.before) {
+  if (effectiveLifecycle === "continue") {
+    const followUpParts: string[] = [];
+    if (params.steerPrompt?.trim()) {
+      followUpParts.push("=== FOLLOW-UP EDITORIAL DIRECTION ===", params.steerPrompt.trim());
+    }
+    if (params.background?.trim()) {
+      followUpParts.push("=== ADDITIONAL VERIFIED BACKGROUND ===", params.background.trim());
+    }
+    if (planContent?.trim()) {
+      followUpParts.push("=== UPDATED EDITORIAL BRIEF ===", planContent.trim());
+    }
+    if (followUpParts.length === 0) {
+      followUpParts.push("Refine the document cleanly according to the current brief.");
+    }
+    const followUpMsg: LlmMessage = {
+      role: "user",
+      content: followUpParts.join("\n\n"),
+      timestamp: Date.now(),
+    };
+    parentId = priorSession.leafId;
+    newTurnMessages = [followUpMsg];
+    allMessages = [...priorSession.messages, followUpMsg];
+  } else {
+    // Rotate to a fresh Writer session.
+    await resetSession(params.repoRoot, writerSessionName);
+
+    const userParts: string[] = [];
+    if (planContent?.trim()) {
+      userParts.push("=== EDITORIAL BRIEF / PLAN ===", planContent.trim());
+    }
+    if (params.steerPrompt?.trim()) {
+      userParts.push("=== EDITORIAL DIRECTION FOR THIS PASS ===", params.steerPrompt.trim());
+    }
+    if (params.background?.trim()) {
+      userParts.push("=== VERIFIED BACKGROUND & FACTS ===", params.background.trim());
+    }
+    if (exemplarContent?.trim()) {
+      userParts.push("=== VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
+    }
+    if (peerDocs.length > 0) {
       userParts.push(
-        "=== FROZEN PRECEDING SECTIONS (READ-ONLY CONTEXT) ===",
-        ctx.before,
+        "=== PEER DOCUMENTATION (READ-ONLY CONTEXT) ===",
+        peerDocs.map((d) => `--- ${d.path} ---\n${d.content}`).join("\n\n"),
       );
     }
-    if (ctx.after) {
+
+    if (effectiveLifecycle === "fresh_section" && params.targetSection) {
+      const ctx = extractSectionContext(existingDoc, params.targetSection);
+      userParts.push(`=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`);
+      if (ctx.before) {
+        userParts.push("=== FROZEN PRECEDING SECTIONS (READ-ONLY CONTEXT) ===", ctx.before);
+      }
+      if (ctx.after) {
+        userParts.push("=== FROZEN FOLLOWING SECTIONS (READ-ONLY CONTEXT) ===", ctx.after);
+      }
+    } else if (anchored && existingDoc.trim().length > 0) {
       userParts.push(
-        "=== FROZEN FOLLOWING SECTIONS (READ-ONLY CONTEXT) ===",
-        ctx.after,
+        "=== CURRENT DOCUMENT (PRESERVE STRONG PHRASING & ANCHORS UNLESS DIRECTED) ===",
+        existingDoc.trim(),
       );
     }
+
+    if (userParts.length === 0) {
+      userParts.push("Draft the document concisely based on the surface guide.");
+    }
+
+    const firstMsg: LlmMessage = {
+      role: "user",
+      content: userParts.join("\n\n"),
+      timestamp: Date.now(),
+    };
+    newTurnMessages = [firstMsg];
+    allMessages = [firstMsg];
   }
 
-  // Strict Writer amnesia: ephemeral single-turn completion, zero tools, zero chat history.
-  const response = await params.llm.complete({
-    role: "writer",
-    provider: roleCfg.provider,
-    model: roleCfg.model,
-    reasoning: roleCfg.reasoning,
-    systemPrompt: buildWriterPrompt(params.docConfig.surface, effectiveMode, {
-      surfaceGuide,
-    }),
-    messages: [
-      {
-        role: "user",
-        content: userParts.join("\n\n"),
-      },
-    ],
-    tools: [],
+  const systemPrompt = buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
+    surfaceGuide,
+    allowCodeRead,
   });
 
-  const parsed = parseWriterOutput(response.text);
+  let finalText = "";
+  const maxSteps = allowCodeRead ? MAX_WRITER_TOOL_STEPS : 1;
+
+  for (let step = 0; step < maxSteps; step++) {
+    const response = await params.llm.complete({
+      role: "writer",
+      provider: roleCfg.provider,
+      model: roleCfg.model,
+      reasoning: roleCfg.reasoning,
+      systemPrompt,
+      messages: allMessages,
+      tools,
+    });
+
+    if (!allowCodeRead || response.toolCalls.length === 0) {
+      finalText = response.text;
+      const assistantMsg: LlmMessage = {
+        role: "assistant",
+        content: response.text,
+        timestamp: Date.now(),
+      };
+      newTurnMessages.push(assistantMsg);
+      break;
+    }
+
+    const assistantMsg: LlmMessage = {
+      role: "assistant",
+      content: response.text,
+      toolCalls: response.toolCalls,
+      timestamp: Date.now(),
+    };
+    allMessages.push(assistantMsg);
+    newTurnMessages.push(assistantMsg);
+
+    for (const tc of response.toolCalls) {
+      let content: string;
+      let isError = false;
+      try {
+        content = await executeReadOnlyRepoTool(params.repoRoot, tc.name, tc.arguments);
+      } catch (err: unknown) {
+        isError = true;
+        content = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const toolMsg: LlmMessage = {
+        role: "toolResult",
+        toolCallId: tc.id,
+        toolName: tc.name,
+        content,
+        isError,
+        timestamp: Date.now(),
+      };
+      allMessages.push(toolMsg);
+      newTurnMessages.push(toolMsg);
+    }
+  }
+
+  const parsed = parseWriterOutput(finalText);
+  const state = await loadState(params.repoRoot);
+  const prevEntry = state.docs[params.docSlug];
+
   if (parsed.status === "needs_info") {
     return {
       status: "needs_info",
+      lifecycle: effectiveLifecycle,
+      turnCount: prevEntry?.writerTurnCount ?? 0,
       before: existingDoc,
       after: existingDoc,
       gaps: parsed.gaps,
     };
   }
 
+  const { sessionId } = await appendSessionMessages(
+    params.repoRoot,
+    writerSessionName,
+    newTurnMessages,
+    parentId,
+  );
+
   const finalDoc =
-    effectiveMode === "section" && params.targetSection
+    effectiveLifecycle === "fresh_section" && params.targetSection
       ? spliceSection(existingDoc, params.targetSection, parsed.markdown)
       : `${parsed.markdown}\n`;
 
   await writeFileAtomic(targetPath, finalDoc);
 
-  const state = await loadState(params.repoRoot);
+  const nextTurnCount =
+    effectiveLifecycle === "continue" ? (prevEntry?.writerTurnCount ?? 0) + 1 : 1;
+  const nextConsecutiveTonal =
+    effectiveLifecycle === "continue"
+      ? params.tonalCorrection
+        ? (prevEntry?.consecutiveTonalRevisions ?? 0) + 1
+        : 0
+      : params.tonalCorrection
+        ? 1
+        : 0;
+
   state.docs[params.docSlug] = {
     target: params.docConfig.target,
     lastCompiledHash: sha256(finalDoc),
     lastCompiledAt: new Date().toISOString(),
-    lastPlanHash: sha256(planContent),
+    ...(planContent ? { lastPlanHash: sha256(planContent) } : {}),
+    writerSessionId: sessionId,
+    writerTurnCount: nextTurnCount,
+    consecutiveTonalRevisions: nextConsecutiveTonal,
+    lastReviewFlags: prevEntry?.lastReviewFlags ?? [],
   };
   await saveState(params.repoRoot, state);
 
   return {
     status: "ok",
+    lifecycle: effectiveLifecycle,
+    turnCount: nextTurnCount,
     before: existingDoc,
     after: finalDoc,
     gaps: parsed.gaps,

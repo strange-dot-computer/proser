@@ -10,17 +10,18 @@ import {
   verifyDocument,
 } from "../engine/revise.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
+import type { WriterLifecycleMode } from "../types.js";
 
 export function createProserMcpServer(defaultRepoRoot: string): McpServer {
   const server = new McpServer({
     name: "proser",
-    version: "0.1.0",
+    version: "0.2.0",
   });
   const llm = new PiAiClient();
 
   server.tool(
     "proser_status",
-    "List Proser-managed documents, plan status, last compile timestamps, manual-edit drift, and latest verdicts.",
+    "List Proser-managed documents, optional brief status, Writer session telemetry, manual-edit drift, and latest review verdicts.",
     {
       doc: z.string().optional().describe("Optional document slug or repo-relative path."),
       cwd: z.string().optional().describe("Optional repository root directory."),
@@ -35,43 +36,68 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_revise",
-    "Run the full Proser revision loop: update the document plan from verbatim user feedback, compile prose in a zero-context Writer pass, and run Factual Verifier + Blind Cold-Reader.",
+    "Run the Proser two-agent writing loop: stateful Curator steers a managed-lifecycle Writer in a clean room and returns deterministic output lint + optional review verdicts. In research_mode='host', yields researchQuestions back to the driving coding agent instead of running local code search.",
     {
       doc: z.string().describe("Document slug or repo-relative path (e.g. README.md)."),
       raw_user_feedback: z
         .string()
-        .describe("Verbatim user editorial feedback. Do not rewrite user tone/pacing notes into checklists."),
+        .describe(
+          "Verbatim user editorial feedback. Do not rewrite user tone/pacing notes into checklists.",
+        ),
       verified_facts: z
         .string()
         .optional()
-        .describe("Optional high-level verified behavioral changes from recent code work."),
-      init_mode: z
-        .enum(["adopt", "fresh"])
+        .describe("Verified behavioral facts or answers to prior researchQuestions from the host coding agent."),
+      research_mode: z
+        .enum(["host", "local", "auto"])
         .optional()
-        .describe("When no plan exists yet: adopt preserves an existing doc's structure/anchors; fresh drafts from scratch."),
-      mode: z
-        .enum(["full", "section"])
+        .describe("Use 'host' to yield mechanical codebase questions back to the driving coding agent."),
+      writer_lifecycle: z
+        .enum(["continue", "fresh", "clean_slate", "section"])
         .optional()
-        .describe("Optional compile mode override."),
+        .describe("Optional override forcing Writer session continuation or fresh rotation."),
       target_section: z
         .string()
         .optional()
-        .describe("Exact H2 heading to synthesize when mode is section."),
-      skip_verify: z.boolean().optional().describe("Skip post-compile Verifier and Cold-Reader."),
+        .describe("H2 heading to synthesize fresh when resetting a single section."),
+      init_mode: z
+        .enum(["adopt", "fresh"])
+        .optional()
+        .describe("Initial posture when no brief exists yet."),
+      run_verify: z.boolean().optional().describe("Run Factual Verifier after writing (non-blocking by default)."),
+      run_cold_read: z.boolean().optional().describe("Run Blind Cold-Reader after writing (non-blocking by default)."),
+      auto_repair: z.boolean().optional().describe("Opt in to 1 bounded factual auto-repair cycle when run_verify is enabled."),
       provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
       model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, raw_user_feedback, verified_facts, init_mode, mode, target_section, skip_verify, provider, model, cwd }) => {
+    async ({
+      doc,
+      raw_user_feedback,
+      verified_facts,
+      research_mode,
+      writer_lifecycle,
+      target_section,
+      init_mode,
+      run_verify,
+      run_cold_read,
+      auto_repair,
+      provider,
+      model,
+      cwd,
+    }) => {
       const result = await reviseDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         rawUserFeedback: raw_user_feedback,
         verifiedFacts: verified_facts,
-        initMode: init_mode,
-        modeOverride: mode,
+        researchMode: research_mode,
+        lifecycleOverride: writer_lifecycle,
         targetSectionOverride: target_section,
-        skipVerify: skip_verify,
+        initMode: init_mode,
+        runVerify: run_verify,
+        runColdRead: run_cold_read,
+        autoRepair: auto_repair,
         provider,
         model,
         llm,
@@ -84,22 +110,33 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_plan",
-    "Update <doc>.plan.md via the stateful Editorial Planner without compiling <doc>.md yet.",
+    "Run the stateful Editorial Curator without invoking the Writer yet.",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
       raw_user_feedback: z.string().describe("Verbatim user editorial feedback."),
-      verified_facts: z.string().optional().describe("Optional verified behavioral deltas."),
-      init_mode: z.enum(["adopt", "fresh"]).optional().describe("Initial plan mode when no plan exists yet."),
-      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
-      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
-      cwd: z.string().optional().describe("Optional repository root directory."),
+      verified_facts: z.string().optional().describe("Optional verified behavioral facts."),
+      research_mode: z.enum(["host", "local", "auto"]).optional(),
+      init_mode: z.enum(["adopt", "fresh"]).optional(),
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      cwd: z.string().optional(),
     },
-    async ({ doc, raw_user_feedback, verified_facts, init_mode, provider, model, cwd }) => {
+    async ({
+      doc,
+      raw_user_feedback,
+      verified_facts,
+      research_mode,
+      init_mode,
+      provider,
+      model,
+      cwd,
+    }) => {
       const result = await planDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         rawUserFeedback: raw_user_feedback,
         verifiedFacts: verified_facts,
+        researchMode: research_mode,
         initMode: init_mode,
         provider,
         model,
@@ -113,21 +150,50 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_compile",
-    "Compile <doc>.md from its current <doc>.plan.md using the stateless Zero-Context Writer.",
+    "Invoke the clean-room Writing Agent directly (continuing its active session or rotating fresh).",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
-      mode: z.enum(["full", "section"]).optional().describe("Compile mode (default: full)."),
-      target_section: z.string().optional().describe("Exact H2 heading when mode is section."),
-      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
-      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
-      cwd: z.string().optional().describe("Optional repository root directory."),
+      writer_lifecycle: z
+        .enum(["continue", "fresh", "clean_slate", "section"])
+        .optional()
+        .describe("Writer lifecycle mode (default: fresh anchored)."),
+      target_section: z.string().optional().describe("H2 heading when writer_lifecycle is section."),
+      steer_prompt: z.string().optional().describe("Forward-looking editorial direction for this pass."),
+      background: z.string().optional().describe("Verified background facts for the Writer."),
+      peer_docs: z.array(z.string()).optional().describe("Repo-relative peer doc paths to include."),
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      cwd: z.string().optional(),
     },
-    async ({ doc, mode, target_section, provider, model, cwd }) => {
+    async ({
+      doc,
+      writer_lifecycle,
+      target_section,
+      steer_prompt,
+      background,
+      peer_docs,
+      provider,
+      model,
+      cwd,
+    }) => {
+      let lifecycle: WriterLifecycleMode = target_section ? "fresh_section" : "fresh_doc";
+      let anchored = true;
+      if (writer_lifecycle === "continue") lifecycle = "continue";
+      if (writer_lifecycle === "clean_slate") {
+        lifecycle = "fresh_doc";
+        anchored = false;
+      }
+      if (writer_lifecycle === "section") lifecycle = "fresh_section";
+
       const result = await compileDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
-        mode,
+        lifecycle,
+        anchored,
         targetSection: target_section,
+        steerPrompt: steer_prompt,
+        background,
+        peerDocs: peer_docs,
         provider,
         model,
         llm,
@@ -143,9 +209,9 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
     "Run the read-only Factual Verifier against <doc>.md and the repository.",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
-      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
-      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
-      cwd: z.string().optional().describe("Optional repository root directory."),
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      cwd: z.string().optional(),
     },
     async ({ doc, provider, model, cwd }) => {
       const result = await verifyDocument({
@@ -163,12 +229,12 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_cold_read",
-    "Run the Blind Cold-Reader Critic on <doc>.md (plan-blind and code-blind).",
+    "Run the Blind Cold-Reader Critic on <doc>.md (brief-blind and code-blind).",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
-      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
-      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
-      cwd: z.string().optional().describe("Optional repository root directory."),
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      cwd: z.string().optional(),
     },
     async ({ doc, provider, model, cwd }) => {
       const result = await coldReadDocument({

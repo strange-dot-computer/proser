@@ -2,159 +2,92 @@
 
 Status: `draft`.
 
-This specification defines the `<doc>.plan.md` contract and the exact input, tool, and output boundaries for Proser's five roles. It complements [Architecture specification](./architecture.md).
+This specification defines the optional `<doc>.plan.md` brief conventions, role input/output contracts, Writer lifecycle protocol, and host-agent yield contract for Proser v0.2. It complements [Architecture specification](./architecture.md).
 
-## 1. The `<doc>.plan.md` contract
+## 1. Optional editorial brief (`<doc>.plan.md`)
 
-`<doc>.plan.md` is the sole editorial bridge between the stateful Editorial Planner and the stateless Zero-Context Writer. Its structure must preserve editorial precision while preventing plan artifacts from leaking verbatim into public prose.
+A document plan is an optional, human-editable editorial brief owned by the Curator. Documents may keep a plan beside the doc, in `.proser/plans/`, in a gitignored ephemeral folder, or omit a plan file altogether and rely on Curator session memory plus `steerPrompt` and `background`.
 
-### Required schema
+### Recommended freeform brief shape (non-binding by default)
 
-```markdown
----
-doc: README.md
-surface: readme | guide | quickstart | tutorial | landing | release
-target_length: concise | standard | deep
----
+When the Curator writes a brief and no custom `guides.plan` (`PLANS.md`) is configured, Proser recommends a lightweight structure:
 
-# <Document Title> (Plan)
+- **Reader and goal:** Who is arriving cold and what decision or task this page serves.
+- **Arc / sections:** High-level beat sequence, key takeaways, and proof artifacts (snippets, commands, tables).
+- **Explicit deferrals:** Topics intentionally kept off this page and where they link out.
+- **Preserved anchors:** Verbatim elements (logo HTML, legal/trademark footers, pinned snippets) that survive revisions unless explicitly removed.
+- **Voice notes & verified facts:** Concise register cues and user-facing verified behavior.
 
-## Reader and job
-- **Target reader:** <who is arriving cold and what decision or task they have>
-- **Assumed baseline (internal scoping only):** <what the author can assume without explaining; never printed as a prerequisite banner>
-- **Page job:** <the single primary outcome this page owns>
+### Plan hygiene rules (freeform by default, strict opt-in)
 
-## Opening beat
-- **Lead capability or problem:** <what the reader cares about first, before implementation or deployment mechanics>
-- **Primary payoff:** <why this approach is simpler, faster, or cleaner than alternatives>
+- **Always-on invariant:** Negative-constraint graveyard headings (`## Feedback history`, `## Adjustments`, `## Rules to avoid`, `## Do not ...`) are rejected deterministically on `write_plan`. Reconcile feedback in place instead.
+- **Opt-in strict checks (`lint` in `.proser/config.json`):** `requireFrontmatter`, `requireDefaultSections`, `forbidImperativeHeadings`, `requireCoreTakeaways`, `maxTakeawaysPerSection`, `forbidEmDash`, and `maxPlanLines` default to relaxed values so freeform briefs pass without ceremony, and can be enabled per repository when a stricter schema is desired.
+- **Output-prose checks (`lint.forbidEmDash`, `lint.bannedPatterns`):** Applied deterministically by the Static Scanner to the rendered `<doc>.md` (outside fenced code blocks) on every run.
 
-## Narrative arc and Core Takeaways
+### Configurable guides (`Taste.md` and surface guides)
 
-### <Topic noun phrase, not an imperative command>
-- **Reader question:** <what the reader asks at this point in the page>
-- **Core takeaways:**
-  - <Domain-general insight, capability, or mental model>
-  - <1 to 4 points max per section; split or defer if crowded>
-- **Proof artifact:** <verified minimal snippet, command, or table reference from facts>
-- **Boundary / handoff:** <where deeper setup or edge cases link out>
+Repositories and users customize editorial and writing taste via markdown files in `.proser/config.json` (or `~/.config/proser/config.json`):
 
-## Explicit Deferrals (do not include on this page)
-- <Topic or edge case> -> <target doc link or "out of scope">
-
-## Preserved anchors (optional)
-- <Verbatim/pinned elements such as logo HTML, legal/trademark footers, or required proof snippets that survive revisions unless explicitly removed>
-
-## Voice and register notes
-- <1 to 3 positive descriptors of target voice, e.g., "Peer engineer: calm, concrete, trusting self-evident flags">
-
-## Verified facts and snippets
-- <Concise user-facing facts and exact runnable snippets with source provenance, e.g. `src/server.ts`, `package.json`>
-```
-
-### Configurable guides and lint rules
-
-The schema above is Proser's built-in default plan guide. Repositories or users can customize editorial methodology without changing engine code via `.proser/config.json` (or `~/.config/proser/config.json`):
-
-- `guides.plan`: Path to a custom `PLANS.md` (skill-style markdown) replacing the built-in plan structure guide for the Editorial Planner. When set, default section-schema lint checks relax automatically unless explicitly enabled under `lint`.
-- `guides.surfaces.<surface>`: Path to a markdown style guide for any built-in or custom surface (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `release`, or custom types such as `adr` or `blog`), injected into the Zero-Context Writer.
-- `guides.planner` and `guides.coldReader`: Optional markdown guidance files for moderation or cold-reading rubrics.
-- `lint`: Optional deterministic lint overrides (`requireFrontmatter`, `requireDefaultSections`, `forbidImperativeHeadings`, `requireCoreTakeaways`, `maxTakeawaysPerSection`, `forbidEmDash`, `maxPlanLines`). Negative-constraint feedback graveyards remain forbidden as an always-on harness invariant.
-
-### Plan hygiene invariants (enforced by Planner and deterministic lint)
-
-1. **No imperative section headings:** Headings under `## Narrative arc and Core Takeaways` must be topic noun phrases or natural gerunds (`Drop-in buf compatibility`, `One container, one bucket`), never imperative commands (`Configure the container`, `Derive new statements`). This prevents writers (especially lower-reasoning models) from copying plan headings verbatim into bossy public H2s.
-2. **Core Takeaways are insights, not sentences or example plots:** Record domain-general takeaways rather than pre-baked prose sentences or character narrations (`Alice`, `Bob`).
-3. **No negative-constraint graveyards:** Never create sections such as `## Feedback history`, `## Adjustments`, or `## Rules to avoid`. Absorb reactive user feedback by editing `## Explicit Deferrals`, `## Opening beat`, or `## Voice and register notes` in place.
-4. **Core-Takeaway budget:** Target 1 to 4 Core Takeaways per section and keep the full plan compact (under ~120 lines for a README or single guide). When a section overflows, split the section or move secondary details to `## Explicit Deferrals`.
-5. **User-facing facts only:** Translate source-code findings into observable behavior and exact public identifiers. Never paste compiler internals, internal file layouts, or implementation-detail checklists into `## Verified facts and snippets`.
+- `guides.surfaces.<surface>`: Primary style guide / `Taste.md` injected into the Writer system prompt for any built-in (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `release`) or custom (`blog`, `adr`, `launch`) surface.
+- `guides.plan`: Optional custom planning structure guide (`PLANS.md`) for the Curator.
+- `guides.planner`: Optional Curator editorial taste guide (altitude, curation criteria, deferral policy).
+- `guides.coldReader`: Optional rubric for the Blind Cold-Reader review pass.
 
 ## 2. Role contracts
 
-### Role 0: Static Scanner (deterministic, 0 LLM tokens)
+### Role 0: Static Output Scanner (deterministic, 0 LLM tokens)
 
-- **Inputs:** Target repo root, `.proser/config.json`, target `<doc>.md` (if it exists).
-- **Outputs:** `.proser/facts/<doc-slug>.scan.json` containing:
-  - Current git HEAD SHA and dirty status.
-  - Package metadata (`package.json` name, description, exports, bin commands, engines) where present.
-  - Inventory of existing markdown docs (`docs/**/*.md`, `README.md`) and heading anchors for link validation.
-  - Deterministic lint results on current `<doc>.md` (broken relative links, Unicode `U+2014` em dashes, duplicate headings).
+- **Inputs:** Repo root, `.proser/config.json` (`lint.forbidEmDash`, `lint.bannedPatterns`), target `<doc>.md`.
+- **Outputs:** `.proser/facts/<doc-slug>.scan.json` containing git HEAD/dirty state, `package.json` summary, markdown doc + anchor inventory, and deterministic `lintIssues` on `<doc>.md`:
+  - `broken-link`: Missing relative file or heading anchor.
+  - `duplicate-heading`: Repeated heading slug in the document.
+  - `em-dash`: Unicode `U+2014` outside code fences (when `lint.forbidEmDash` is enabled, or reported as advisory).
+  - `banned-pattern`: Matches any configured string or regex in `lint.bannedPatterns` outside code fences.
 
-### Role 1: Code Researcher (read-only repo agent)
+### Role 1: Curator / Editorial Planner (stateful per document)
 
-- **Trigger:** Invoked on demand by the Editorial Planner via `research_code(question)` or during `proser init`.
-- **Allowed tools:** Read-only file inspection (`read`, `glob`, `grep`), optional safe read-only CLI inspection (e.g. `--help`).
-- **Forbidden tools:** File writes, git mutations, builds, network calls.
-- **Output contract:** Structured JSON fact card appended/updated in `.proser/facts/<doc-slug>.facts.json`:
+- **Session lifecycle:** Persistent JSONL session (`.proser/sessions/<doc-slug>.jsonl`) per document.
+- **Allowed tools:** `read_plan`, `write_plan`, `read_doc`, `read_peer_doc(path)`, `read_facts`, `read_verdicts`, and (only when `researchMode !== "host"`) `research_code(question)`.
+- **Forbidden tools:** Any write tool targeting `<doc>.md`.
+- **Inputs per turn:** Verbatim user feedback, optional `verified_facts` supplied by the host, Writer session telemetry (`writerTurnCount`, `consecutiveTonalRevisions`, `lastReviewFlags`, `manualEditDetected`), and current static scan lint issues.
+- **Output contract (JSON compile directive):**
   ```json
   {
-    "id": "auth-mode-none",
-    "question": "Does the container start cleanly with AUTH_MODE=none?",
-    "answer": "Setting AUTH_MODE=none starts the server without TOKENS. Default AUTH_MODE is static, which requires TOKENS.",
-    "userFacingSnippet": "docker run -p 8080:8080 -e AUTH_MODE=none ...",
-    "provenance": ["src/server.ts", "src/auth.ts"],
-    "commitSha": "<head-sha>"
+    "mode": "continue | fresh_doc | fresh_section | none | needs_research",
+    "anchored": true,
+    "targetSection": "One container, one bucket",
+    "steerPrompt": "Swap docker run to AUTH_MODE=none and lead directly into Getting started without mentioning buf HTTPS mechanics.",
+    "background": "AUTH_MODE defaults to static; AUTH_MODE=none disables token checks.",
+    "peerDocs": ["docs/getting-started.md"],
+    "researchQuestions": ["Does AUTH_MODE=none work without TOKENS?"],
+    "questions": ["Optional human editorial decision when mode is none"],
+    "summary": "1-2 sentence summary of editorial decision."
   }
   ```
-- **Prompt rule:** Report observable public behavior, exact flag/env names, defaults, and minimal runnable snippets. Strip internal architecture or compiler terminology unless explicitly requested.
+- **Steering discipline:** `steerPrompt` carries only the current forward-looking delta and editorial intent, never a cumulative log of past mistakes. When Writer telemetry shows 2+ consecutive tonal fixes, a review regression, a manual edit, or a structural pivot, the Curator selects `fresh_section` or `fresh_doc` instead of `continue`.
 
-### Role 2: Editorial Planner (stateful moderator)
+### Role 2: Managed-Lifecycle Writer
 
-- **Session lifecycle:** One persistent JSONL session per document (`.proser/sessions/<doc-slug>.jsonl`), resumable across turns and rebuildable from `<doc>.plan.md`.
-- **Allowed tools:** `read_plan`, `write_plan` (restricted to `.proser/plans/<doc-slug>.plan.md`), `read_doc` (read-only view of `<doc>.md`), `read_facts`, `read_verdicts`, `research_code(question)`.
-- **Forbidden tools:** Any write tool targeting `<doc>.md`, direct `src/` reads (must go through `research_code` to keep Planner context clean).
-- **Core moderation duties:**
-  1. Treat incoming user words as the primary editorial signal; separate the underlying editorial desire from reactive symptom phrasing.
-  2. Reconcile contradictions against existing `<doc>.plan.md` in place.
-  3. Push back (return `mode: "none"` with a concise tradeoff question) only when feedback creates a real strategic contradiction (for example, demanding both a 30-second README scan and an exhaustive local-TLS tutorial on the front page).
-  4. Select the compile directive:
-     - `mode: "full"` for initial drafts, structural re-ordering, or global tonal drift.
-     - `mode: "section"` with `targetSection` when feedback affects one section and surrounding prose is already strong.
-     - `mode: "none"` when awaiting a human scope decision.
+- **Session lifecycle:** Persisted in `.proser/sessions/<doc-slug>.writer.jsonl` with counters in `.proser/state.json`.
+  - **`continue`:** Appends a focused follow-up user turn (`steerPrompt`, updated facts/brief delta) to the active Writer session. Automatically upgrades to `fresh_doc` (`anchored: true`) if no Writer session exists or if a manual edit occurred on disk.
+  - **`fresh_doc`:** Starts a brand-new Writer session with the style guide, optional brief, `steerPrompt`, `background`, `exemplar`, `peerDocs`, and (when `anchored !== false`) the current `<doc>.md`. Setting `anchored: false` (`--clean-slate`) omits `<doc>.md` for a full re-synthesis.
+  - **`fresh_section`:** Starts a brand-new Writer session for `targetSection`, providing frozen preceding and following sections for voice continuity and splicing the result in place.
+- **Allowed tools:** None by default. When `writer.allowCodeRead: true` is opted in, grants bounded read-only repo tools (`read_file`, `glob_files`, `grep_files`).
+- **Forbidden inputs:** Coding-agent system prompts, STE reference rules, and Curator multi-turn debug history.
+- **Missing-information escape hatch:** If critical facts, links, or snippets are missing, the Writer outputs a fenced `proser-needs-info` JSON block without modifying `<doc>.md`. Trailing advisory `<!-- proser:gaps [...] -->` comments are stripped before writing and surfaced in the result.
 
-### Role 3: Zero-Context Writer (stateless prose compiler)
+### Role 3: Optional Review Passes (non-blocking by default)
 
-- **Session lifecycle:** Ephemeral single-turn completion. Destroyed immediately after writing `<doc>.md`.
-- **Allowed tools:** None (pure text/structured output written by the harness to `<doc>.md`).
-- **Inputs:**
-  1. Lean positive prose-craft system prompt (~35 to 50 lines derived from `writing-product-docs`, tailored to the document's `surface`).
-  2. Current `<doc>.plan.md`.
-  3. Optional single voice exemplar (short excerpt establishing tone, never a catalog of Poor/Fixed templates).
-  4. In `section` mode only: frozen surrounding sections of `<doc>.md` marked read-only for transition and voice continuity, plus the target section heading to synthesize fresh.
-- **Forbidden inputs:** Planner conversation transcript, raw user feedback history, previous failed drafts of the target section, repository source files, coding-agent instructions, STE reference rules.
-- **Missing-information escape hatch:** If the plan lacks critical facts, links, or snippets needed to write accurate prose without guessing, the Writer outputs a fenced `proser-needs-info` JSON block instead of writing `<doc>.md`. The harness routes those blocking gaps back to the Editorial Planner for 1 bounded resolution cycle (calling `research_code` or surfacing `openQuestions` to the user) before retrying. Non-blocking suggestions may be appended in a trailing `<!-- proser:gaps [...] -->` comment, which the harness strips before writing `<doc>.md`.
-- **Reasoning effort:** Default `low` (or `none` where supported) so the model renders fluid, connected prose without over-hedging.
-
-### Role 4a: Factual Verifier (code-grounded revalidator)
-
-- **Trigger:** Runs after compilation (stateless fresh context).
-- **Inputs:** Rendered `<doc>.md`, `.proser/facts/<doc-slug>.scan.json`, `.proser/facts/<doc-slug>.facts.json`, read-only repo tools.
-- **Output contract:** JSON array of categorical verdicts written to `.proser/verdicts/<doc-slug>.json`:
-  - `verified`: Claim, command, or link confirmed against repo.
-  - `stale`: Contradicts current code, exports, defaults, or paths (includes exact discrepancy and source anchor).
-  - `unshipped`: Implies behavior not present in the codebase.
-  - `broken-link`: Relative link or anchor does not resolve.
-  - `uncertain`: Cannot confirm statically; needs human check.
-- **Constraint:** Never critique style, tone, or omitted edge cases that are intentionally absent from `<doc>.md`. Check only whether what is *stated* is truthful.
-
-### Role 4b: Blind Cold-Reader Critic (plan-blind, code-blind)
-
-- **Trigger:** Runs after compilation or via `proser cold-read <doc>` (stateless fresh context).
-- **Inputs:** Rendered `<doc>.md` ONLY.
-- **Reasoning effort:** Default `low` so the critic does not silently infer missing context the way a high-reasoning model does.
-- **Output contract:** Compact JSON findings appended to `.proser/verdicts/<doc-slug>.json`:
-  - `blocking-friction`: A cold reader cannot tell what the product does, how a snippet fits, or where to go next.
-  - `unearned-jargon`: Internal or undefined terminology introduced before its payoff.
-  - `cadence-drop`: Robotic single-beat axiom stacking, code-line-by-line narration, or stacked disclaimers.
-  - `ok`: Passes cold-reader scan.
+- **Blind Cold-Reader (`coldReader`):** Receives `<doc>.md` only (blind to brief, code, and chat history). Flags `blocking-friction`, `unearned-jargon`, `cadence-drop`, or `ok`.
+- **Factual Verifier (`verifier`):** Receives `<doc>.md`, `.scan.json`, `.facts.json`, and read-only repo tools. Checks stated claims, commands, flags, defaults, and links (`verified`, `stale`, `unshipped`, `broken-link`, `uncertain`) without critiquing voice.
+- **Non-blocking default:** `reviseDocument` records review verdicts in `.proser/verdicts/<doc-slug>.json` and returns them alongside `postScan.lintIssues` without auto-mutating `<doc>.md`. Setting `review.autoRepair: true` enables a single bounded factual repair cycle.
 
 ## 3. Host integration contract (MCP and Coordinator Skill)
 
-To allow a host coding agent (`agy`, Claude Code, Codex) to drive Proser without degrading prose:
+When a host coding agent drives Proser:
 
-- **MCP tools:**
-  - `proser_status(doc?)`: Returns active plans, compile hashes, and latest verdicts.
-  - `proser_revise(doc, raw_user_feedback, verified_facts?, mode?)`: Runs the full `revise` envelope and returns `{ planDiff, docDiff, verdicts, openQuestions }`.
-  - `proser_plan(doc, raw_user_feedback, verified_facts?)`: Updates `<doc>.plan.md` without compiling yet.
-  - `proser_compile(doc, mode?, targetSection?)`: Runs the Zero-Context Writer from the current `<doc>.plan.md`.
-  - `proser_verify(doc)` and `proser_cold_read(doc)`: Runs independent revalidation passes on demand.
-- **Host Coordinator Skill rule:** When the user gives feedback on a Proser-managed document, the host agent passes the user's verbatim words in `raw_user_feedback` (using `[...]` only to omit unrelated harness/git chatter), supplies verified high-level behavioral changes in `verified_facts` when code changed, and lets Proser write `<doc>.md`.
+1. **Forward user feedback verbatim** in `raw_user_feedback` without rewriting tone or pacing notes into checklists.
+2. **Supply known behavioral facts** in `verified_facts` when recent code changes affect the document.
+3. **Answer `needs_research` yields economically:** If `proser_revise` returns `directive.mode === "needs_research"` with `researchQuestions`, the host coding agent answers those concrete mechanical questions using its own repo tools and re-calls `proser_revise` with the answers in `verified_facts`.
+4. **Expose lifecycle control:** Both CLI (`--continue`, `--fresh`, `--clean-slate`, `--section`, `--research-mode`) and MCP (`writer_lifecycle`, `target_section`, `research_mode`) let the caller override Writer lifecycle and research mode directly.
+5. **Surface review findings honestly:** Report `postScan.lintIssues`, `verdicts`, and `writerGaps` without manually patching disclaimers into `<doc>.md`.

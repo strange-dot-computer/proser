@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { StaticScanOptions } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
   DocSurface,
@@ -8,6 +9,7 @@ import type {
   ProserConfig,
   ProserLintConfig,
   ReasoningEffort,
+  ResearchMode,
   ResolvedRoleModelConfig,
   RoleName,
 } from "../types.js";
@@ -54,10 +56,12 @@ export function slugifyDoc(targetPath: string): string {
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")
     .replace(/\.md$/i, "");
-  return normalized
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "doc";
+  return (
+    normalized
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "doc"
+  );
 }
 
 export function inferSurface(targetPath: string): DocSurface {
@@ -116,6 +120,24 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
+  const mergedReview =
+    base.review || override.review
+      ? {
+          ...(base.review ?? {}),
+          ...(override.review ?? {}),
+        }
+      : undefined;
+
+  const mergedWriter =
+    base.writer || override.writer
+      ? {
+          ...(base.writer ?? {}),
+          ...(override.writer ?? {}),
+        }
+      : undefined;
+
+  const researchMode = override.researchMode ?? base.researchMode;
+
   return {
     defaults: {
       ...base.defaults,
@@ -126,6 +148,9 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
       ...base.docs,
       ...(override.docs ?? {}),
     },
+    ...(researchMode ? { researchMode } : {}),
+    ...(mergedReview ? { review: mergedReview } : {}),
+    ...(mergedWriter ? { writer: mergedWriter } : {}),
     ...(mergedGuides ? { guides: mergedGuides } : {}),
     ...(mergedLint ? { lint: mergedLint } : {}),
   };
@@ -151,21 +176,33 @@ export async function loadGuideFile(
 
 export function resolvePlanLintOptions(
   config: ProserConfig,
-  surface: DocSurface,
-): Required<ProserLintConfig> {
-  const hasCustomPlanGuide = Boolean(config.guides?.plan);
-  const isProceduralSurface = surface === "quickstart" || surface === "tutorial";
+  _surface?: DocSurface,
+): ProserLintConfig {
   const lint = config.lint ?? {};
   return {
-    requireFrontmatter: lint.requireFrontmatter ?? true,
-    requireDefaultSections: lint.requireDefaultSections ?? !hasCustomPlanGuide,
-    forbidImperativeHeadings:
-      lint.forbidImperativeHeadings ?? (!hasCustomPlanGuide && !isProceduralSurface),
-    requireCoreTakeaways: lint.requireCoreTakeaways ?? !hasCustomPlanGuide,
+    requireFrontmatter: lint.requireFrontmatter ?? false,
+    requireDefaultSections: lint.requireDefaultSections ?? false,
+    forbidImperativeHeadings: lint.forbidImperativeHeadings ?? false,
+    requireCoreTakeaways: lint.requireCoreTakeaways ?? false,
     maxTakeawaysPerSection: lint.maxTakeawaysPerSection ?? 4,
     forbidEmDash: lint.forbidEmDash ?? false,
     maxPlanLines: lint.maxPlanLines ?? 140,
+    ...(lint.bannedPatterns ? { bannedPatterns: lint.bannedPatterns } : {}),
   };
+}
+
+export function resolveStaticScanOptions(config: ProserConfig): StaticScanOptions {
+  return {
+    forbidEmDash: config.lint?.forbidEmDash ?? true,
+    ...(config.lint?.bannedPatterns ? { bannedPatterns: config.lint.bannedPatterns } : {}),
+  };
+}
+
+export function resolveResearchMode(
+  config: ProserConfig,
+  override?: ResearchMode,
+): ResearchMode {
+  return override ?? config.researchMode ?? "auto";
 }
 
 export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
@@ -263,6 +300,8 @@ export async function initWorkspace(
   options?: {
     targetDoc?: string;
     surface?: DocSurface;
+    plan?: string;
+    researchMode?: ResearchMode;
     provider?: string;
     model?: string;
   },
@@ -285,6 +324,9 @@ export async function initWorkspace(
   if (options?.model) {
     config.defaults.model = options.model;
   }
+  if (options?.researchMode) {
+    config.researchMode = options.researchMode;
+  }
 
   let docSlug: string | undefined;
   if (options?.targetDoc) {
@@ -293,7 +335,7 @@ export async function initWorkspace(
     config.docs[docSlug] = {
       target: normalized,
       surface: options.surface ?? inferSurface(normalized),
-      plan: `.proser/plans/${docSlug}.plan.md`,
+      plan: options.plan ?? `.proser/plans/${docSlug}.plan.md`,
     };
   }
 

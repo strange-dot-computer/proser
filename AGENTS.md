@@ -1,6 +1,6 @@
 # Proser agent guidance
 
-Proser is a writing harness built on `pi-ai` and `pi` primitives that separates codebase research, document-plan moderation, zero-context prose compilation, and independent verification.
+Proser is a lightweight writing harness built on `pi-ai` that separates editorial curation (a stateful Curator with clean taste and host-yieldable code verification) from prose drafting (a managed-lifecycle Writer running in a clean room without coding-agent scaffolding) and non-blocking post-write review passes.
 
 ## Architecture references
 
@@ -11,11 +11,11 @@ Read these specifications before designing or modifying core behavior:
 
 ## Core boundaries
 
-- Preserve the role firewalls defined in [Architecture specification](./docs/specs/architecture.md): the Editorial Planner never edits target prose directly, the Zero-Context Writer has zero conversation history and zero source-code read tools, and the Verifier and Cold-Reader return structured verdicts to the Planner without mutating `<doc>.md`.
-- Keep `.proser/` file state authoritative and resumable across CLI, MCP, and interactive `pi` invocations. Never store authoritative plan state exclusively inside an opaque chat transcript.
-- Strip coding-agent scaffolding, coding tools, and Simplified Technical English (STE) reference rules from the Zero-Context Writer context.
-- Support all `pi-ai` providers (including `openai-codex` subscription OAuth, API keys, and local endpoints) with per-role model and reasoning-effort configuration. Do not hardcode a single model vendor or force high reasoning effort on the Writer or Cold-Reader roles.
-- Forward user feedback verbatim from host coordinator prompts to the Editorial Planner. Do not convert user tone or pacing notes into prescriptive rule checklists before the Planner sees them.
+- Preserve the clean-room boundaries defined in [Architecture specification](./docs/specs/architecture.md): neither the Curator nor the Writer loads coding-agent system prompts or Simplified Technical English (STE) reference rules, the Curator never edits target `<doc>.md` directly, and post-write review passes return structured findings without mutating `<doc>.md` unless `autoRepair` is explicitly opted in.
+- Keep `.proser/` file state inspectable and resumable across CLI, MCP, and interactive `pi` invocations. Plans (`<doc>.plan.md`) are optional and freeform by default; only negative-constraint feedback graveyards are rejected unconditionally.
+- Respect the Writer lifecycle framework: allow short follow-up turns (`continue`) for surgical polishes while rotating to a fresh Writer session (`fresh_section` / `fresh_doc`) on manual edits, structural pivots, stacked tonal corrections, or explicit `--fresh` overrides.
+- Support all `pi-ai` providers (including `openai-codex` OAuth, `vercel-ai-gateway`, API keys, and local endpoints) with user-configured per-role model and reasoning-effort routing. Do not hardcode a single model vendor or default model.
+- Forward user feedback verbatim from host coordinator prompts to the Curator, and support yielding mechanical repo lookups (`needs_research`) back up to the driving coding agent.
 
 ## Documentation register
 

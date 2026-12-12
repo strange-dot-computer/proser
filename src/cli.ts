@@ -14,7 +14,13 @@ import {
 } from "./engine/revise.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
 import { startMcpStdioServer } from "./mcp/server.js";
-import type { DocSurface, InitMode } from "./types.js";
+import type {
+  DocSurface,
+  InitMode,
+  LifecycleOverride,
+  ResearchMode,
+  WriterLifecycleMode,
+} from "./types.js";
 import { initWorkspace } from "./workspace/config.js";
 
 function parseArgs(argv: string[]): {
@@ -56,16 +62,26 @@ function getStringFlag(
   return typeof val === "string" ? val : undefined;
 }
 
+function resolveLifecycleFlag(
+  flags: Record<string, string | boolean>,
+): LifecycleOverride | undefined {
+  if (flags.continue) return "continue";
+  if (flags["clean-slate"]) return "clean_slate";
+  if (flags.fresh) return "fresh";
+  const explicit = getStringFlag(flags, "lifecycle") as LifecycleOverride | undefined;
+  return explicit;
+}
+
 function printHelp(): void {
-  console.log(`proser v0.1.0 - Writing harness for technical product documentation
+  console.log(`proser v0.2.0 - Clean-room writing harness for technical product documentation
 
 Usage:
-  proser init [doc] [--surface readme|guide|quickstart|tutorial|landing|release] [--provider <id>] [--model <id>]
+  proser init [doc] [--surface <surface>] [--plan <path>] [--research-mode host|local|auto] [--provider <id>] [--model <id>]
   proser status [doc]
   proser scan <doc>
-  proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
-  proser compile <doc> [--mode full|section] [--section "<H2 heading>"] [--provider <id>] [--model <id>]
-  proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--init-mode adopt|fresh] [--mode full|section] [--section "<H2 heading>"] [--skip-verify] [--provider <id>] [--model <id>]
+  proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--research-mode host|local|auto] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
+  proser compile <doc> [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--steer "<note>"] [--facts "<background>"] [--provider <id>] [--model <id>]
+  proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--research-mode host|local|auto] [--verify] [--cold-read] [--auto-repair] [--provider <id>] [--model <id>]
   proser verify <doc> [--provider <id>] [--model <id>]
   proser cold-read <doc> [--provider <id>] [--model <id>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
@@ -97,7 +113,9 @@ async function handleAuth(
     if (flags.json) {
       console.log(JSON.stringify(configured, null, 2));
     } else if (configured.length === 0) {
-      console.log("No configured providers found. Run `proser auth login openai-codex` or set a provider API key env var.");
+      console.log(
+        "No configured providers found. Run `proser auth login openai-codex` or set a provider API key env var.",
+      );
     } else {
       for (const item of configured) {
         console.log(`- ${item.provider} (${item.type}${item.source ? `, ${item.source}` : ""})`);
@@ -188,15 +206,26 @@ async function main(): Promise<void> {
   if (command === "init") {
     const targetDoc = positionals[1];
     const surface = getStringFlag(flags, "surface") as DocSurface | undefined;
+    const plan = getStringFlag(flags, "plan");
+    const researchMode = getStringFlag(flags, "research-mode") as ResearchMode | undefined;
     const provider = getStringFlag(flags, "provider");
     const model = getStringFlag(flags, "model");
-    const result = await initWorkspace(repoRoot, { targetDoc, surface, provider, model });
+    const result = await initWorkspace(repoRoot, {
+      targetDoc,
+      surface,
+      plan,
+      researchMode,
+      provider,
+      model,
+    });
     if (flags.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(`Initialized .proser/ in ${repoRoot}`);
       if (result.docSlug) {
-        console.log(`Registered document "${result.docSlug}" -> ${result.config.docs[result.docSlug].target}`);
+        console.log(
+          `Registered document "${result.docSlug}" -> ${result.config.docs[result.docSlug].target}`,
+        );
       }
     }
     return;
@@ -220,6 +249,7 @@ async function main(): Promise<void> {
   const provider = getStringFlag(flags, "provider");
   const model = getStringFlag(flags, "model");
   const initMode = getStringFlag(flags, "init-mode") as InitMode | undefined;
+  const researchMode = getStringFlag(flags, "research-mode") as ResearchMode | undefined;
 
   if (command === "plan") {
     const doc = positionals[1];
@@ -233,6 +263,7 @@ async function main(): Promise<void> {
       rawUserFeedback: feedback,
       verifiedFacts: getStringFlag(flags, "facts"),
       initMode,
+      researchMode,
       provider,
       model,
       llm,
@@ -243,13 +274,30 @@ async function main(): Promise<void> {
 
   if (command === "compile") {
     const doc = positionals[1];
-    if (!doc) throw new Error("Usage: proser compile <doc> [--mode full|section] [--section <H2>]");
+    if (!doc) {
+      throw new Error(
+        "Usage: proser compile <doc> [--continue|--fresh|--clean-slate] [--section <H2>]",
+      );
+    }
+    const targetSection = getStringFlag(flags, "section");
+    const lifecycleFlag = resolveLifecycleFlag(flags);
+    let lifecycle: WriterLifecycleMode = targetSection ? "fresh_section" : "fresh_doc";
+    let anchored = true;
+    if (lifecycleFlag === "continue") lifecycle = "continue";
+    if (lifecycleFlag === "clean_slate") {
+      lifecycle = "fresh_doc";
+      anchored = false;
+    }
     const mode = getStringFlag(flags, "mode") as "full" | "section" | undefined;
     const result = await compileDocument({
       repoRoot,
       doc,
       mode,
-      targetSection: getStringFlag(flags, "section"),
+      lifecycle,
+      anchored,
+      targetSection,
+      steerPrompt: getStringFlag(flags, "steer"),
+      background: getStringFlag(flags, "facts"),
       provider,
       model,
       llm,
@@ -271,8 +319,13 @@ async function main(): Promise<void> {
       rawUserFeedback: feedback,
       verifiedFacts: getStringFlag(flags, "facts"),
       initMode,
+      researchMode,
+      lifecycleOverride: resolveLifecycleFlag(flags),
       modeOverride: mode,
       targetSectionOverride: getStringFlag(flags, "section"),
+      runVerify: flags.verify ? true : undefined,
+      runColdRead: flags["cold-read"] ? true : undefined,
+      autoRepair: flags["auto-repair"] ? true : undefined,
       skipVerify: Boolean(flags["skip-verify"]),
       provider,
       model,
