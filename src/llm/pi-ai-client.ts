@@ -46,6 +46,7 @@ function toPiMessages(
             id: tc.id,
             name: tc.name,
             arguments: tc.arguments as Record<string, never>,
+            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
           });
         }
       }
@@ -161,6 +162,7 @@ export class PiAiClient implements LlmClient {
           id: block.id,
           name: block.name,
           arguments: (block.arguments ?? {}) as Record<string, unknown>,
+          ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
         });
       }
     }
