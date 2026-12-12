@@ -187,7 +187,9 @@ async function collectMarkdownFiles(
   out: string[],
   includePatterns: CompiledPathPattern[],
   excludePatterns: CompiledPathPattern[],
+  options?: { limit?: number; skipDotDirs?: boolean },
 ): Promise<void> {
+  if (options?.limit !== undefined && out.length >= options.limit) return;
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -196,16 +198,18 @@ async function collectMarkdownFiles(
   }
 
   for (const entry of entries) {
+    if (options?.limit !== undefined && out.length >= options.limit) break;
     const fullPath = path.join(dir, entry.name);
     const relPath = path.relative(repoRoot, fullPath).replace(/\\/g, "/");
 
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
+      if (options?.skipDotDirs && entry.name.startsWith(".")) continue;
       if (excludePatterns.some((p) => p.matches(relPath))) continue;
       if (includePatterns.length > 0 && !includePatterns.some((p) => p.couldMatchInsideDir(relPath))) {
         continue;
       }
-      await collectMarkdownFiles(repoRoot, fullPath, out, includePatterns, excludePatterns);
+      await collectMarkdownFiles(repoRoot, fullPath, out, includePatterns, excludePatterns, options);
     } else if (entry.isFile() && /\.mdx?$/i.test(entry.name)) {
       if (excludePatterns.some((p) => p.matches(relPath))) continue;
       if (includePatterns.length > 0 && !includePatterns.some((p) => p.matches(relPath))) {
@@ -214,6 +218,31 @@ async function collectMarkdownFiles(
       out.push(relPath);
     }
   }
+}
+
+export async function listMarkdownFiles(
+  repoRoot: string,
+  options?: {
+    startDir?: string;
+    include?: string[];
+    exclude?: string[];
+    limit?: number;
+    skipDotDirs?: boolean;
+  },
+): Promise<string[]> {
+  const includePatterns = compilePathPatterns(options?.include);
+  const excludePatterns = compilePathPatterns(options?.exclude);
+  const out: string[] = [];
+  await collectMarkdownFiles(
+    repoRoot,
+    options?.startDir ?? repoRoot,
+    out,
+    includePatterns,
+    excludePatterns,
+    { limit: options?.limit, skipDotDirs: options?.skipDotDirs },
+  );
+  out.sort();
+  return out;
 }
 
 async function readGitInfo(

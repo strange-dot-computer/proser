@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -22,7 +21,7 @@ import {
 } from "../roles/investigator.js";
 import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
 import { runZeroContextWriter } from "../roles/writer.js";
-import { runStaticScan } from "../scanner/static-scanner.js";
+import { listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
   DocSurface,
@@ -139,17 +138,6 @@ const CORE_PROSER_TOOLS = [
   "proser_dispatch_writer",
   "proser_critique_doc",
 ];
-
-const IGNORED_DOC_DIRS = new Set([
-  ".git",
-  ".proser",
-  ".claude",
-  "node_modules",
-  "dist",
-  "build",
-  "coverage",
-  ".next",
-]);
 
 const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "taste.md",
@@ -337,31 +325,6 @@ function resolveSafeRepoFile(repoRoot: string, relPath: string): string {
   return absTarget;
 }
 
-async function walkMarkdownFiles(
-  repoRoot: string,
-  dir: string,
-  out: string[],
-  limit = 200,
-): Promise<void> {
-  if (out.length >= limit) return;
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (out.length >= limit) break;
-    if (entry.isDirectory()) {
-      if (entry.name.startsWith(".") || IGNORED_DOC_DIRS.has(entry.name)) continue;
-      await walkMarkdownFiles(repoRoot, path.join(dir, entry.name), out, limit);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-      const rel = path.relative(repoRoot, path.join(dir, entry.name)).replace(/\\/g, "/");
-      out.push(rel);
-    }
-  }
-}
-
 async function discoverWorkspaceDocs(
   repoRoot: string,
   config: ProserConfig,
@@ -371,8 +334,13 @@ async function discoverWorkspaceDocs(
   const startDir = directoryFilter
     ? resolveSafeRepoFile(repoRoot, directoryFilter)
     : repoRoot;
-  const discoveredPaths: string[] = [];
-  await walkMarkdownFiles(repoRoot, startDir, discoveredPaths, 200);
+  const discoveredPaths = await listMarkdownFiles(repoRoot, {
+    startDir,
+    include: config.scan?.include,
+    exclude: config.scan?.exclude,
+    limit: 200,
+    skipDotDirs: true,
+  });
 
   const byPath = new Map<string, { slug: string; entry: DocConfig; registered: boolean }>();
 
@@ -682,7 +650,7 @@ export function registerProserPiExtension(
       const exec = options?.execOverride ?? defaultGitExec;
       const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : "";
 
-      let diffPathspec = "*.md";
+      let diffPathspecs = ["*.md", "*.mdx"];
       if (explicitDoc) {
         const resolved = resolveDocEntry(config, explicitDoc);
         const relTarget = resolved.entry.target.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -698,7 +666,7 @@ export function registerProserPiExtension(
             details: { error: "non_markdown_path", path: relTarget },
           };
         }
-        diffPathspec = relTarget;
+        diffPathspecs = [relTarget];
       }
 
       const staged = params.staged === true;
@@ -720,7 +688,7 @@ export function registerProserPiExtension(
       }
 
       const status = (await safeRun(["status", "--short"])) ?? "";
-      const diffArgs = ["diff", ...(staged ? ["--cached"] : []), "--", diffPathspec];
+      const diffArgs = ["diff", ...(staged ? ["--cached"] : []), "--", ...diffPathspecs];
       const rawDiff = (await safeRun(diffArgs)) ?? "";
       const maxDiffChars = 16_000;
       const diffText =
@@ -728,15 +696,16 @@ export function registerProserPiExtension(
           ? `${rawDiff.slice(0, maxDiffChars)}\n... (diff truncated at ${maxDiffChars} chars)`
           : rawDiff;
 
+      const diffPathspecLabel = diffPathspecs.join(", ");
       const sections = [
         `Branch: ${branch}`,
         `Status:\n${status || "(clean working tree)"}`,
-        `Markdown diff (${staged ? "staged" : "working tree"}, pathspec=${diffPathspec}):\n${diffText || "(no markdown diff)"}`,
+        `Markdown diff (${staged ? "staged" : "working tree"}, pathspec=${diffPathspecLabel}):\n${diffText || "(no markdown diff)"}`,
       ];
 
       return {
         content: [{ type: "text", text: sections.join("\n\n") }],
-        details: { branch, status, diffPathspec, staged },
+        details: { branch, status, diffPathspec: diffPathspecLabel, staged },
       };
     },
   });

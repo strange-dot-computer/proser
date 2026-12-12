@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerProserPiExtension, type PiExtensionApiLike } from "../src/pi/extension.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
-import { initWorkspace } from "../src/workspace/config.js";
+import { initWorkspace, loadConfig, saveConfig } from "../src/workspace/config.js";
 import { loadState } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
@@ -389,5 +389,56 @@ describe("Proser interactive Pi extension", () => {
     expect(writeCall?.args).not.toContain("--output-schema");
     expect(writeCall?.args.at(-1)).toContain("Commit README.md on the current branch");
     expect(writeCall?.args.at(-1)).not.toContain("DO NOT edit");
+  });
+
+  it("respects scan.include/exclude and .mdx files in proser_list_docs, before_agent_start, and proser_git_diff", async () => {
+    const repo = await makeTempRepo({ registerReadme: false });
+    await mkdir(path.join(repo, "site", "docs"), { recursive: true });
+    await mkdir(path.join(repo, "docs", "internal"), { recursive: true });
+    await writeFile(path.join(repo, "site", "docs", "intro.md"), "# Intro\n", "utf8");
+    await writeFile(path.join(repo, "site", "docs", "mapping.mdx"), "# Mapping\n", "utf8");
+    await writeFile(path.join(repo, "site", "docs", "AGENTS.md"), "# Agents\n", "utf8");
+    await writeFile(path.join(repo, "docs", "internal", "secret.md"), "# Secret\n", "utf8");
+
+    const cfg = await loadConfig(repo);
+    cfg.scan = {
+      include: ["site/docs"],
+      exclude: ["**/AGENTS.md"],
+    };
+    await saveConfig(repo, cfg);
+
+    const diffCalls: string[][] = [];
+    const fakeExec = async (command: string, args: string[]) => {
+      if (command === "git" && args[0] === "rev-parse") return { stdout: "main\n", stderr: "" };
+      if (command === "git" && args[0] === "status") return { stdout: "", stderr: "" };
+      if (command === "git" && args[0] === "diff") {
+        diffCalls.push(args);
+        return { stdout: "", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, execOverride: fakeExec });
+    const ctx = h.makeCtx(repo);
+
+    const beforeOut = await (h.handlers.get("before_agent_start") ?? [])[0](
+      { systemPrompt: "" },
+      ctx,
+    );
+    expect(beforeOut.systemPrompt).toContain("site/docs/intro.md");
+    expect(beforeOut.systemPrompt).toContain("site/docs/mapping.mdx");
+    expect(beforeOut.systemPrompt).not.toContain("docs/internal/secret.md");
+    expect(beforeOut.systemPrompt).not.toContain("site/docs/AGENTS.md");
+
+    const listRes = await h.tools
+      .get("proser_list_docs")
+      .execute("tc-list", {}, undefined, undefined, ctx);
+    const listedDocs = listRes.details?.docs as Array<{ path: string }>;
+    expect(listedDocs.map((d) => d.path)).toEqual(["site/docs/intro.md", "site/docs/mapping.mdx"]);
+
+    await h.tools.get("proser_git_diff").execute("tc-diff", {}, undefined, undefined, ctx);
+    expect(diffCalls[0]).toContain("*.md");
+    expect(diffCalls[0]).toContain("*.mdx");
   });
 });
