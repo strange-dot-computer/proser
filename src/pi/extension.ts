@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { lstat, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
   clampThinkingLevel,
+  getCurrentSystemMessage,
   type AssistantMessage,
   type Context,
   type Message,
@@ -11,9 +12,23 @@ import {
   type Tool,
 } from "@earendil-works/pi-ai";
 import { PiAiClient } from "../llm/pi-ai-client.js";
+import { isLeadSection, extractSectionContext } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
-import { runEditorialCritic } from "../roles/critic.js";
+import {
+  classifyDraftSlop,
+  renderShadowRubricForReviewer,
+  runEditorialCritic,
+  runPairwiseReviewer,
+} from "../roles/critic.js";
+import {
+  assembleForkDraft,
+  DRAFT_STRATEGIES,
+  draftsCollapsed,
+  routeDraftStrategy,
+  runForkDrafter,
+  type DraftClassifier,
+} from "../roles/fork-drafter.js";
 import {
   runInvestigator,
   runPaseoDelegation,
@@ -27,11 +42,12 @@ import {
   type PiClassifierResultLike,
   type ToolCallEventLike,
 } from "./intent-guard.js";
-import { runZeroContextWriter } from "../roles/writer.js";
-import { listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
+import { isShadowRubricPath, publishWriterDraft, runZeroContextWriter, type WriterRunResult } from "../roles/writer.js";
+import { analyzeProse, listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
   DocSurface,
+  DraftDispatchStrategy,
   LlmClient,
   LlmMessage,
   LlmRequest,
@@ -47,12 +63,13 @@ import {
   inferSurface,
   loadConfig,
   resolveDocEntry,
+  resolveCrossFamilyRoleConfig,
   resolveLayeredGuides,
   resolvePlanLintOptions,
   resolveStaticScanOptions,
   slugifyDoc,
 } from "../workspace/config.js";
-import { fileExists, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import { fileExists, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
 export interface PiToolResult {
@@ -164,7 +181,9 @@ function readWorkspaceSession(entries: readonly PiSessionEntryLike[]): Partial<W
 
 export interface PiExtensionContextLike {
   cwd: string;
-  sessionManager?: { getBranch(): readonly PiSessionEntryLike[] };
+  sessionManager?: { getBranch(): readonly PiSessionEntryLike[]; getSessionId?(): string };
+  getSystemPrompt?: () => string;
+  thinkingLevel?: ThinkingLevel;
   signal?: AbortSignal;
   model?: PiModelLike;
   modelRegistry?: PiModelRegistryLike;
@@ -217,6 +236,7 @@ const CORE_PROSER_TOOLS = [
   "proser_update_guide",
   "proser_investigate_code",
   "proser_dispatch_writer",
+  "proser_draft_variants",
   "proser_critique_doc",
 ];
 
@@ -578,6 +598,52 @@ function applyPerCallRoleOverride(
   return { ...config, roles: nextRoles };
 }
 
+function createDraftClassifier(ctx: PiExtensionContextLike, signal?: AbortSignal): DraftClassifier | undefined {
+  const registry = ctx.modelRegistry;
+  if (!registry?.classify || !registry.getAvailableOfType) return undefined;
+  const model = registry.getAvailableOfType("classifier").then((models) =>
+    models.find((candidate) => candidate.id === "jev-1.14") ?? models[0],
+  ).catch(() => undefined);
+  return async (state, questions) => {
+    try {
+      const selected = await model;
+      if (!selected) return undefined;
+      const result = await registry.classify!(selected, { state, questions }, { signal });
+      if (result.stopReason !== "stop") return undefined;
+      return Object.fromEntries(Object.entries(result.answers).filter(
+        ([, answer]) => answer.type === "choice",
+      )) as Awaited<ReturnType<DraftClassifier>>;
+    } catch {
+      signal?.throwIfAborted();
+      return undefined;
+    }
+  };
+}
+
+function latestUserText(messages: Message[]): string {
+  const message = messages.findLast((item) => item.role === "user");
+  return typeof message?.content === "string" ? message.content
+    : message?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n") ?? "";
+}
+
+function withCrossFamilyRole(
+  config: ProserConfig,
+  role: "writer" | "critic",
+  ctx: PiExtensionContextLike,
+  avoid: string | string[] | undefined,
+  surface: DocSurface,
+): ProserConfig {
+  const models = ctx.modelRegistry?.getAvailable?.() ?? [];
+  return {
+    ...config,
+    roles: {
+      ...config.roles,
+      [role]: resolveCrossFamilyRoleConfig(config, role, avoid,
+        ctx.model ? [ctx.model, ...models] : models, surface),
+    },
+  };
+}
+
 export function registerProserPiExtension(
   pi: PiExtensionApiLike,
   options?: ProserPiExtensionOptions,
@@ -705,7 +771,47 @@ export function registerProserPiExtension(
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
   });
 
+  let curatorPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
+  let latestUserTurn = "";
+  pi.on("context_with_system", (event: { messages: Array<{ role: string }> }, ctx) => {
+    const messages = event.messages as Message[];
+    latestUserTurn = latestUserText(messages);
+    curatorPrefix = undefined;
+    const systemPrompt = ctx.getSystemPrompt?.();
+    if (!ctx.model || !systemPrompt || messages.some(
+      (message) => !["system", "user", "assistant", "toolResult"].includes(message.role),
+    )) return;
+
+    // Pi projects the forced Curator prompt after the context event, retaining the tool declarations.
+    const system = getCurrentSystemMessage(messages);
+    const head: Message = { role: "system", content: systemPrompt, timestamp: system?.timestamp ?? 0,
+      ...(system?.toolsAdded ? { toolsAdded: system.toolsAdded } : {}) };
+    curatorPrefix = {
+      context: { messages: structuredClone([head, ...messages.filter((message) => message.role !== "system")]) },
+      model: ctx.model,
+      sessionId: ctx.sessionManager?.getSessionId?.(),
+    };
+  });
+
+  function getFork(ctx: PiExtensionContextLike, signal?: AbortSignal) {
+    const prefix = curatorPrefix;
+    const registry = ctx.modelRegistry;
+    if (!prefix || !registry || prefix.sessionId !== ctx.sessionManager?.getSessionId?.()) return undefined;
+    return {
+      prefix: prefix.context,
+      complete: (context: Context) => registry.streamSimple(prefix.model, context, {
+        sessionId: prefix.sessionId,
+        ...(ctx.thinkingLevel ? { reasoning: ctx.thinkingLevel } : {}),
+        toolChoice: "none",
+        signal,
+      }).result(),
+      provider: prefix.model.provider,
+    };
+  }
+
   pi.on("before_agent_start", async (_event, ctx) => {
+    curatorPrefix = undefined;
+    latestUserTurn = "";
     const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
 
@@ -1320,13 +1426,22 @@ export function registerProserPiExtension(
     name: "proser_dispatch_writer",
     label: "Dispatch Writer",
     description:
-      "Invoke Proser's clean-room Writing Agent to draft or revise a target document. Each document gets its own surface guide and Writer session. Only call after aligning with the user or when explicitly asked to write.",
+      "Draft or revise a document from the agreed editorial direction. Automatic routing can use a Curator fork, a fresh Writer, or both.",
     parameters: {
       type: "object",
       properties: {
         doc: {
           type: "string",
           description: "Repo-relative markdown path or doc slug to write (required unless a focus doc is pinned).",
+        },
+        strategy: {
+          type: "string",
+          enum: ["auto", ...DRAFT_STRATEGIES],
+          description: "Choose automatic routing, a Curator fork, parallel drafts, or a fresh Writer.",
+        },
+        tonal_correction: {
+          type: "boolean",
+          description: "Set for a correction to the previous draft’s tone or voice.",
         },
         lifecycle: {
           type: "string",
@@ -1372,7 +1487,7 @@ export function registerProserPiExtension(
       },
       required: ["lifecycle", "steer_prompt"],
     },
-    async execute(_id, params, _sig, _upd, ctx) {
+    async execute(_id, params, signal, _upd, ctx) {
       const target = await resolveTargetDoc(
         ctx,
         typeof params.doc === "string" ? params.doc : undefined,
@@ -1384,80 +1499,280 @@ export function registerProserPiExtension(
         };
       }
       const { repoRoot, slug, entry } = target;
-      const config = applyPerCallRoleOverride(target.config, ["writer"], params, ctx);
-      const lifecycle = String(params.lifecycle) as WriterLifecycleMode;
-      const peerDocs = Array.isArray(params.peer_docs)
-        ? params.peer_docs.map(String)
-        : undefined;
-
-      const compiled = await runZeroContextWriter({
-        repoRoot,
-        docSlug: slug,
-        docConfig: entry,
-        config,
-        lifecycle,
-        anchored: typeof params.anchored === "boolean" ? params.anchored : true,
-        targetSection:
-          typeof params.target_section === "string" ? params.target_section : undefined,
-        steerPrompt: String(params.steer_prompt ?? ""),
-        background: typeof params.background === "string" ? params.background : undefined,
-        peerDocs,
-        llm: getLlm(ctx),
-      });
-
-      const workspace = await describeWorkspace(repoRoot);
-      const absolutePath = path.resolve(repoRoot, entry.target);
-      if (compiled.status === "needs_info") {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(compiled.gaps, null, 2)}`,
+      return withDocLock(repoRoot, slug, async () => {
+        const baseConfig = applyPerCallRoleOverride(target.config, ["writer"], params, ctx);
+        const config = withCrossFamilyRole(baseConfig, "writer", ctx, ctx.model?.provider, entry.surface);
+        const lifecycle = String(params.lifecycle) as WriterLifecycleMode;
+        const targetSection = typeof params.target_section === "string" ? params.target_section : undefined;
+        const section = lifecycle === "fresh_section" ? targetSection : undefined;
+        const steerPrompt = String(params.steer_prompt ?? "");
+        const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
+        const llm = getLlm(ctx);
+        const absolutePath = path.resolve(repoRoot, entry.target);
+        if (await isShadowRubricPath(repoRoot, absolutePath)) {
+          throw new Error("Select a document outside the Shadow Rubric.");
+        }
+        const beforeOnDisk = await readTextIfExists(absolutePath);
+        const before = beforeOnDisk ?? "";
+        const state = (await loadState(repoRoot)).docs[slug];
+        const classify = createDraftClassifier(ctx, signal);
+        const fork = getFork(ctx, signal);
+        const explicitStrategy = DRAFT_STRATEGIES.find((item) => item === params.strategy);
+        const routed = explicitStrategy ?? await routeDraftStrategy({
+            lifecycle, surface: entry.surface, targetSection,
+            latestUserTurn: latestUserTurn || steerPrompt,
+            writerTurnCount: state?.writerTurnCount ?? 0,
+            consecutiveTonalRevisions: state?.consecutiveTonalRevisions ?? 0,
+          }, classify);
+        const strategy: DraftDispatchStrategy = fork ? routed : "fresh_only";
+        const useFreshLifecycle = routed === "fork_and_fresh" || explicitStrategy === "fresh_only" ||
+          (routed === "fresh_only" && Boolean(fork)) || (state?.consecutiveTonalRevisions ?? 0) >= 2;
+        const tonalCorrection = params.tonal_correction === true;
+        const freshInputs = { repoRoot, docSlug: slug, docConfig: entry, config, llm, peerDocs, tonalCorrection };
+        const fresh = () => runZeroContextWriter({
+          ...freshInputs,
+          lifecycle: useFreshLifecycle ? section ? "fresh_section" : "fresh_doc" : lifecycle,
+          anchored: params.anchored !== false, targetSection,
+          steerPrompt, background: typeof params.background === "string" ? params.background : undefined,
+          dryRun: true,
+        });
+        const draftFork = async (): Promise<WriterRunResult> => {
+          const parsed = await runForkDrafter({
+            ...fork!, repoRoot, docConfig: entry, direction: steerPrompt, targetSection: section,
+          });
+          const turnCount = lifecycle === "continue" ? (state?.writerTurnCount ?? 0) + 1 : 1;
+          if (parsed.status === "needs_info") {
+            return { status: "needs_info", before, after: before, lifecycle, turnCount, gaps: parsed.gaps };
+          }
+          const after = assembleForkDraft(before, parsed.markdown, section);
+          return {
+            status: "ok", before, after, lifecycle, turnCount, gaps: parsed.gaps, passage: parsed.markdown,
+            publish: async () => {
+              const planContent = entry.plan
+                ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null;
+              await publishWriterDraft({
+                repoRoot, docSlug: slug, docConfig: entry, markdown: after, turnCount, planContent,
+                consecutiveTonalRevisions: tonalCorrection
+                  ? (state?.consecutiveTonalRevisions ?? 0) + 1
+                  : 0,
+              });
             },
-          ],
-          details: { status: "needs_info", absolutePath, gaps: compiled.gaps },
+          };
         };
-      }
+        const [forkResult, freshResult] = await Promise.allSettled([
+          strategy === "fresh_only" ? undefined : draftFork(),
+          strategy === "fork_only" ? undefined : fresh(),
+        ]);
+        signal?.throwIfAborted();
+        const a = forkResult.status === "fulfilled" ? forkResult.value : undefined;
+        const b = freshResult.status === "fulfilled" ? freshResult.value : undefined;
+        let compiled = b?.status === "ok" ? b : a ?? b;
+        if (!compiled) {
+          throw forkResult.status === "rejected" ? forkResult.reason
+            : freshResult.status === "rejected" ? freshResult.reason : new Error("No drafts were produced.");
+        }
+        const verdicts: string[] = [];
+        if (forkResult.status === "rejected" || freshResult.status === "rejected") {
+          verdicts.push(forkResult.status === "rejected" ? "Curator fork failed." : "Fresh Writer failed.");
+        }
+        const scanOptions = resolveStaticScanOptions(config);
+        if (compiled.status === "ok") {
+          const bothDrafted = a?.status === "ok" && b?.status === "ok";
+          const pairwise = bothDrafted && !await draftsCollapsed(a.after, b.after, classify);
+          const gate = (config.review?.preFlightGate ?? (
+            lifecycle === "fresh_doc" || compiled.lifecycle === "fresh_doc" ||
+            isLeadSection(section ?? "") || bothDrafted || config.review?.classifierTriage === true
+          ));
+          if (pairwise || gate) {
+            const reviewerConfig = withCrossFamilyRole(config, "critic", ctx,
+              [
+                ...(a?.status === "ok" && (pairwise || compiled === a) && fork ? [fork.provider] : []),
+                ...(b?.status === "ok" && (pairwise || compiled === b) ? [config.roles.writer!.provider!] : []),
+              ], entry.surface);
+            const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
+            const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
+            const triage = (draft: string) =>
+              classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
+            let winnerTriage;
+            if (pairwise && a?.status === "ok" && b?.status === "ok") {
+              const [slopTriageA, slopTriageB] = await Promise.all([triage(a.after), triage(b.after)]);
+              const review = await runPairwiseReviewer({
+                ...reviewInputs, draftA: a.after, draftB: b.after, slopTriageA, slopTriageB,
+                telemetryA: analyzeProse(a.after, scanOptions), telemetryB: analyzeProse(b.after, scanOptions),
+              });
+              compiled = review.winner === "A" ? a : b;
+              winnerTriage = compiled === a ? slopTriageA : slopTriageB;
+              verdicts.push(`Pairwise review: ${review.winner === "tie" ? "tie, fresh draft selected" : review.margin}.`);
+            }
+            if (gate) {
+              const telemetry = analyzeProse(compiled.after, scanOptions);
+              const slopTriage = pairwise ? winnerTriage : await triage(compiled.after);
+              const cleanSurgical = !bothDrafted && lifecycle === "continue" && compiled.lifecycle === "continue" &&
+                slopTriage && Object.values(slopTriage.scores).every((score) => score < 0.25) &&
+                telemetry.advisoryFlags.length === 0 &&
+                (await runStaticScan(repoRoot, entry.target, scanOptions, compiled.after)).lintIssues.length === 0;
+              const review = await runEditorialCritic({
+                ...reviewInputs, draft: compiled.after, telemetry, slopTriage,
+              });
+              verdicts.push(`Pre-flight review: ${review.status}.`);
+              const passage = section ? compiled.passage?.replace(/\s+/g, " ") : undefined;
+              const findings = review.findings.filter(({ quote }) =>
+                !section || (quote && passage?.includes(quote.replace(/\s+/g, " "))),
+              ).slice(0, 2);
+              if (!cleanSurgical && review.status === "critique" && findings.length &&
+                  (config.review?.maxRepairPasses ?? 1) > 0) {
+                const repaired = await runZeroContextWriter({
+                  ...freshInputs, lifecycle: section ? "fresh_section" : "fresh_doc",
+                  targetSection: section, draftBase: compiled.after, dryRun: true,
+                  steerPrompt: findings.map(({ quote, detail, suggestion }) =>
+                    [quote, detail, suggestion].filter(Boolean).join("\n"),
+                  ).join("\n\n"),
+                });
+                if (repaired.status === "ok") {
+                  compiled = repaired;
+                  verdicts.push("Applied one targeted repair.");
+                } else {
+                  verdicts.push("Repair needs information.");
+                }
+              }
+            }
+          }
+          signal?.throwIfAborted();
+          if ((await readTextIfExists(absolutePath)) !== beforeOnDisk) {
+            throw new Error(`Document changed while drafting: ${absolutePath}`);
+          }
+          await compiled.publish!();
+        }
 
-      const postScan = await runStaticScan(
-        repoRoot,
-        entry.target,
-        resolveStaticScanOptions(config),
-      );
-      await saveScanSnapshot(repoRoot, slug, postScan);
-      const state = await loadState(repoRoot);
-      if (state.docs[slug]) {
-        state.docs[slug].lastReviewFlags = Array.from(
-          new Set(postScan.lintIssues.map((i) => `lint:${i.kind}`)),
+        const workspace = await describeWorkspace(repoRoot);
+        if (compiled.status === "needs_info") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(compiled.gaps, null, 2)}`,
+              },
+            ],
+            details: { status: "needs_info", absolutePath, gaps: compiled.gaps },
+          };
+        }
+
+        const postScan = await runStaticScan(
+          repoRoot,
+          entry.target,
+          scanOptions,
         );
-        await saveState(repoRoot, state);
+        await saveScanSnapshot(repoRoot, slug, postScan);
+        const latestState = await loadState(repoRoot);
+        if (latestState.docs[slug]) {
+          latestState.docs[slug].lastReviewFlags = Array.from(
+            new Set(postScan.lintIssues.map((i) => `lint:${i.kind}`)),
+          );
+          await saveState(repoRoot, latestState);
+        }
+
+        const verdict = verdicts.join(" ");
+        const summary = [
+          [workspace, verdict].filter(Boolean).join(" "),
+          `Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
+          postScan.lintIssues.length > 0
+            ? `Static scan: ${postScan.lintIssues.length} issue(s).`
+            : "Static scan: 0 issues.",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        return {
+          content: [{ type: "text", text: summary }],
+          details: {
+            status: "ok",
+            target: entry.target,
+            absolutePath,
+            strategy,
+            verdict,
+            lifecycle: compiled.lifecycle,
+            turnCount: compiled.turnCount,
+            lintIssues: postScan.lintIssues,
+            gaps: compiled.gaps,
+          },
+        };
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "proser_draft_variants",
+    label: "Draft Passage Variants",
+    description: "Compare three short drafts of the opening or one H2. Saves the candidates for inspection.",
+    parameters: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Repo-relative document path or slug." },
+        target_section: { type: "string", description: "H2 heading or __lead__ for the opening." },
+        steer_prompt: { type: "string", description: "Agreed editorial direction for the passage." },
+      },
+      required: ["steer_prompt"],
+    },
+    async execute(_id, params, signal, _upd, ctx) {
+      const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
+      if (!target.ok) {
+        return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
+      }
+      const fork = getFork(ctx, signal);
+      if (!fork) {
+        return { content: [{ type: "text", text: "Draft variants require a live Curator request." }],
+          details: { error: "missing_fork_context" } };
+      }
+      const { repoRoot, slug, entry } = target;
+      const section = typeof params.target_section === "string" ? params.target_section : "__lead__";
+      const current = (await readTextIfExists(path.resolve(repoRoot, entry.target))) ?? "";
+      if (!isLeadSection(section) && !extractSectionContext(current, section).found) {
+        return { content: [{ type: "text", text: `Section "${section}" was not found in ${entry.target}.` }],
+          details: { error: "missing_section" } };
+      }
+      const config = withCrossFamilyRole(target.config, "writer", ctx, fork.provider, entry.surface);
+      const steer = (lens: string) => [
+        String(params.steer_prompt ?? ""),
+        `Draft only ${isLeadSection(section) ? "the opening" : `the H2 section "${section}"`} in about 100–250 words.`,
+        lens,
+      ].join("\n\n");
+      const fresh = (lens: string) => runZeroContextWriter({
+        repoRoot, docSlug: slug, docConfig: entry, config,
+        lifecycle: "fresh_section", targetSection: section, dryRun: true,
+        steerPrompt: steer(lens), llm: getLlm(ctx),
+      });
+      const [direct, tension, artifact] = await Promise.all([
+        runForkDrafter({
+          ...fork, repoRoot, docConfig: entry, targetSection: section,
+          direction: steer("Direct definition. Define the subject in the opening sentence."),
+        }),
+        fresh("Stack tension. Open with the practical engineering tension the subject resolves."),
+        fresh("Artifact first. Open with the concrete artifact or result the reader will use."),
+      ]);
+      signal?.throwIfAborted();
+      if (direct.status !== "ok" || tension.status !== "ok" || artifact.status !== "ok") {
+        const gaps = [...direct.gaps, ...tension.gaps, ...artifact.gaps];
+        return { content: [{ type: "text", text: "The passage variants need more editorial information." }],
+          details: { status: "needs_info", gaps } };
       }
 
-      const summary = [
-        workspace,
-        `Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
-        postScan.lintIssues.length > 0
-          ? `Static scan lint issues:\n${JSON.stringify(postScan.lintIssues, null, 2)}`
-          : "Static scan: 0 issues.",
-        compiled.gaps.length > 0
-          ? `Advisory Writer gaps:\n${JSON.stringify(compiled.gaps, null, 2)}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      return {
-        content: [{ type: "text", text: summary }],
-        details: {
-          status: "ok",
-          target: entry.target,
-          absolutePath,
-          lifecycle: compiled.lifecycle,
-          turnCount: compiled.turnCount,
-          lintIssues: postScan.lintIssues,
-          gaps: compiled.gaps,
-        },
-      };
+      const parent = path.join(repoRoot, ".proser", "variants", slugifyDoc(entry.target));
+      await mkdir(parent, { recursive: true });
+      const outputDir = await mkdtemp(path.join(parent, "bake-off-"));
+      const options = resolveStaticScanOptions(config);
+      const variants = await Promise.all([
+        { lens: "direct_definition", markdown: direct.markdown },
+        { lens: "stack_tension", markdown: tension.passage ?? tension.after },
+        { lens: "artifact_first", markdown: artifact.passage ?? artifact.after },
+      ].map(async ({ lens, markdown }) => {
+        const absolutePath = path.join(outputDir, `${lens}.md`);
+        await writeFileAtomic(absolutePath, `${markdown}\n`);
+        return { lens, absolutePath, excerpt: markdown.slice(0, 400), telemetry: analyzeProse(markdown, options) };
+      }));
+      const text = variants.map(({ lens, absolutePath, excerpt, telemetry }) =>
+        `${lens} (${telemetry.wordCount} words, ${telemetry.advisoryFlags.length} advisory flags)\n${excerpt}\n${absolutePath}`,
+      ).join("\n\n");
+      return { content: [{ type: "text", text }], details: { status: "ok", variants } };
     },
   });
 

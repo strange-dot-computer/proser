@@ -137,9 +137,11 @@ export type WriterRunResult =
       before: string;
       after: string;
       gaps: WriterGap[];
+      passage?: string;
+      publish?: () => Promise<void>;
     };
 
-async function isShadowRubricPath(
+export async function isShadowRubricPath(
   repoRoot: string,
   candidate: string,
   includeDirectory = false,
@@ -229,6 +231,8 @@ export async function runZeroContextWriter(params: {
   background?: string;
   peerDocs?: string[];
   tonalCorrection?: boolean;
+  dryRun?: boolean;
+  draftBase?: string;
   shadowRubricInWriter?: boolean;
   llm: LlmClient;
 }): Promise<WriterRunResult> {
@@ -236,7 +240,6 @@ export async function runZeroContextWriter(params: {
   const planRelPath = params.docConfig.plan;
   const planPath = planRelPath ? path.resolve(params.repoRoot, planRelPath) : null;
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
-  const snapshotPath = getWriterSnapshotPath(params.repoRoot, params.docSlug);
   const exemplarPath = params.docConfig.exemplar
     ? path.resolve(params.repoRoot, params.docConfig.exemplar)
     : null;
@@ -264,7 +267,9 @@ export async function runZeroContextWriter(params: {
     resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
   ]);
 
-  const existingDoc = existingDocRaw ?? "";
+  const before = existingDocRaw ?? "";
+  const existingDoc = params.draftBase ?? before;
+  const prevEntry = (await loadState(params.repoRoot)).docs[params.docSlug];
   const sessionName = getWriterSessionName(params.docSlug);
   const writerSessionName = params.shadowRubricInWriter ? `${sessionName}.eval-shadow` : sessionName;
   const priorSession = await loadSessionMessages(params.repoRoot, writerSessionName);
@@ -278,11 +283,12 @@ export async function runZeroContextWriter(params: {
   }
 
   let effectiveLifecycle: WriterLifecycleMode = requestedLifecycle;
-  if (effectiveLifecycle === "continue" && priorSession.messages.length === 0) {
+  if (effectiveLifecycle === "continue" && (priorSession.messages.length === 0 ||
+      (prevEntry?.lastCompiledHash !== undefined && prevEntry.lastCompiledHash !== sha256(before)))) {
     effectiveLifecycle = "fresh_doc";
   }
 
-  const allowCodeRead = Boolean(params.config.writer?.allowCodeRead);
+  const allowCodeRead = !params.dryRun && Boolean(params.config.writer?.allowCodeRead);
   const tools = allowCodeRead ? READ_ONLY_REPO_TOOLS : [];
 
   const anchored = params.anchored ?? true;
@@ -314,8 +320,6 @@ export async function runZeroContextWriter(params: {
     allMessages = [...priorSession.messages, followUpMsg];
   } else {
     // Rotate to a fresh Writer session.
-    await resetSession(params.repoRoot, writerSessionName);
-
     const userParts: string[] = [];
     if (exemplarContent?.trim()) {
       userParts.push("=== GOLDEN VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
@@ -350,6 +354,9 @@ export async function runZeroContextWriter(params: {
       userParts.push(isLeadSection(ctx.targetHeading)
         ? "=== TARGET SECTION TO SYNTHESIZE FRESH ===\nOpening paragraphs"
         : `=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`);
+      if (params.draftBase !== undefined) {
+        userParts.push("=== CURRENT DRAFT TO REPAIR ===", existingDoc);
+      }
       if (ctx.before) {
         userParts.push("=== FROZEN PRECEDING SECTIONS (READ-ONLY CONTEXT) ===", ctx.before);
       }
@@ -454,64 +461,90 @@ export async function runZeroContextWriter(params: {
   }
 
   const parsed = parseWriterOutput(finalText);
-  const state = await loadState(params.repoRoot);
-  const prevEntry = state.docs[params.docSlug];
-
+  if (params.dryRun && parsed.status === "ok" && !parsed.markdown) {
+    throw new Error("The Writer returned an empty draft.");
+  }
   if (parsed.status === "needs_info") {
     return {
       status: "needs_info",
       lifecycle: effectiveLifecycle,
       turnCount: prevEntry?.writerTurnCount ?? 0,
-      before: existingDoc,
-      after: existingDoc,
+      before,
+      after: before,
       gaps: parsed.gaps,
     };
   }
-
-  const { sessionId } = await appendSessionMessages(
-    params.repoRoot,
-    writerSessionName,
-    newTurnMessages,
-    parentId,
-  );
 
   const finalDoc =
     effectiveLifecycle === "fresh_section" && params.targetSection
       ? spliceSection(existingDoc, params.targetSection, parsed.markdown)
       : `${parsed.markdown}\n`;
 
-  await writeFileAtomic(targetPath, finalDoc);
-  await writeFileAtomic(snapshotPath, finalDoc);
-
   const nextTurnCount =
     effectiveLifecycle === "continue" ? (prevEntry?.writerTurnCount ?? 0) + 1 : 1;
-  const nextConsecutiveTonal =
-    effectiveLifecycle === "continue"
-      ? params.tonalCorrection
-        ? (prevEntry?.consecutiveTonalRevisions ?? 0) + 1
-        : 0
-      : params.tonalCorrection
-        ? 1
-        : 0;
+  const nextConsecutiveTonal = params.tonalCorrection
+    ? (params.dryRun || effectiveLifecycle === "continue" ? prevEntry?.consecutiveTonalRevisions ?? 0 : 0) + 1
+    : 0;
 
-  state.docs[params.docSlug] = {
-    target: params.docConfig.target,
-    lastCompiledHash: sha256(finalDoc),
-    lastCompiledAt: new Date().toISOString(),
-    ...(planContent ? { lastPlanHash: sha256(planContent) } : {}),
-    writerSessionId: sessionId,
-    writerTurnCount: nextTurnCount,
-    consecutiveTonalRevisions: nextConsecutiveTonal,
-    lastReviewFlags: prevEntry?.lastReviewFlags ?? [],
+  const publish = async () => {
+    if ((await readTextIfExists(targetPath) ?? "") !== before) {
+      throw new Error(`Document changed while drafting: ${targetPath}`);
+    }
+    if (effectiveLifecycle !== "continue") {
+      await resetSession(params.repoRoot, writerSessionName);
+    }
+    const { sessionId } = await appendSessionMessages(
+      params.repoRoot, writerSessionName, newTurnMessages, parentId,
+    );
+    await publishWriterDraft({
+      repoRoot: params.repoRoot,
+      docSlug: params.docSlug,
+      docConfig: params.docConfig,
+      markdown: finalDoc,
+      sessionId,
+      turnCount: nextTurnCount,
+      consecutiveTonalRevisions: nextConsecutiveTonal,
+      planContent,
+    });
   };
-  await saveState(params.repoRoot, state);
+
+  if (!params.dryRun) await publish();
 
   return {
     status: "ok",
     lifecycle: effectiveLifecycle,
     turnCount: nextTurnCount,
-    before: existingDoc,
+    before,
     after: finalDoc,
     gaps: parsed.gaps,
+    ...(params.dryRun ? { publish, passage: parsed.markdown } : {}),
   };
+}
+
+export async function publishWriterDraft(params: {
+  repoRoot: string;
+  docSlug: string;
+  docConfig: DocConfig;
+  markdown: string;
+  sessionId?: string;
+  turnCount: number;
+  consecutiveTonalRevisions: number;
+  planContent?: string | null;
+}): Promise<void> {
+  const { repoRoot, docSlug, docConfig, markdown } = params;
+  if (!params.sessionId) await resetSession(repoRoot, getWriterSessionName(docSlug));
+  await writeFileAtomic(path.resolve(repoRoot, docConfig.target), markdown);
+  await writeFileAtomic(getWriterSnapshotPath(repoRoot, docSlug), markdown);
+  const state = await loadState(repoRoot);
+  state.docs[docSlug] = {
+    target: docConfig.target,
+    lastCompiledHash: sha256(markdown),
+    lastCompiledAt: new Date().toISOString(),
+    ...(params.planContent ? { lastPlanHash: sha256(params.planContent) } : {}),
+    ...(params.sessionId ? { writerSessionId: params.sessionId } : {}),
+    writerTurnCount: params.turnCount,
+    consecutiveTonalRevisions: params.consecutiveTonalRevisions,
+    lastReviewFlags: state.docs[docSlug]?.lastReviewFlags ?? [],
+  };
+  await saveState(repoRoot, state);
 }

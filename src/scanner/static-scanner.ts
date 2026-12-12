@@ -412,7 +412,7 @@ const PROSE_PATTERNS = [
   },
 ] as const;
 
-function analyzeProse(markdown: string, options?: StaticScanOptions): ProseTelemetryReport {
+export function analyzeProse(markdown: string, options?: StaticScanOptions): ProseTelemetryReport {
   const paragraphs: Array<{ line: number; text: string; beforeFence: boolean }> = [];
   let firstFenceSeen = false;
   let current: (typeof paragraphs)[number] | undefined;
@@ -528,6 +528,7 @@ export async function runStaticScan(
   repoRoot: string,
   targetPath: string,
   options?: StaticScanOptions,
+  draft?: string,
 ): Promise<ScanSnapshot> {
   const [{ gitHead, gitDirty }, packageMeta] = await Promise.all([
     readGitInfo(repoRoot),
@@ -552,10 +553,10 @@ export async function runStaticScan(
   }
 
   const normalizedTarget = targetPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-  const targetContent = normalizedTarget
+  const targetContent = draft ?? (normalizedTarget
     ? await readTextIfExists(path.join(repoRoot, normalizedTarget))
-    : null;
-  if (targetContent !== null && !docInventoryMap.has(normalizedTarget)) {
+    : null);
+  if (targetContent !== null && (draft !== undefined || !docInventoryMap.has(normalizedTarget))) {
     const { anchors } = extractHeadingAnchors(targetContent);
     docInventoryMap.set(normalizedTarget, new Set(anchors.map((a) => a.toLowerCase())));
   }

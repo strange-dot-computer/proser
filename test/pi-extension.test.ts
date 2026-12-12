@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { Context } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { registerProserPiExtension, type PiExtensionApiLike } from "../src/pi/extension.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
@@ -142,7 +143,10 @@ describe("Proser interactive Pi extension", () => {
     const h = createHarness();
 
     const fakeLlm: LlmClient = {
-      async complete(): Promise<LlmResponse> {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "critic") {
+          return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
+        }
         return {
           text: "# Demo\n\nUpdated via Pi Writer dispatch.\n",
           toolCalls: [],
@@ -211,6 +215,129 @@ describe("Proser interactive Pi extension", () => {
     );
   });
 
+  it("reviews a staged draft and publishes one isolated repair", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    const target = path.join(repo, "README.md");
+    const requests: LlmRequest[] = [];
+    const forkCalls: Context[] = [];
+    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const prefix = [
+      { role: "system", content: "Pi scaffold", timestamp: 1, toolsAdded: [
+        { name: "proser_dispatch_writer", description: "Dispatch", parameters: {} },
+      ] },
+      { role: "user", content: [{ type: "text", text: "Approved direction." }], timestamp: 2 },
+    ];
+    const ctx = {
+      ...h.makeCtx(repo),
+      model,
+      getSystemPrompt: () => "Exact Curator prompt",
+      modelRegistry: {
+        find: () => undefined,
+        streamSimple(_model: unknown, context: Context) {
+          forkCalls.push(context);
+          return { result: async () => ({
+            stopReason: "stop",
+            content: [{ type: "text", text: "# Demo\n\nA gateway to new horizons." }],
+          }) };
+        },
+      },
+    };
+    await writeFile(path.join(repo, ".proser", "shadow-rubric.json"), JSON.stringify([{
+      id: "voice", axis: "voice", status: "active", evidenceCount: 3, confidence: 1,
+      targetSweetSpot: "REVIEWER_ONLY_TOKEN", updatedAt: "2026-12-12",
+    }]));
+    registerProserPiExtension(h.fakePi, {
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req) {
+          requests.push(req);
+          expect(await readFile(target, "utf8")).toContain("Initial text.");
+          const text = req.role === "critic" ? JSON.stringify({
+            pillars: { voice_anti_slop: 2 },
+            findings: [{
+              category: "voice", pillar: "voice_anti_slop", quote: "A gateway to new horizons.",
+              detail: "The opening is abstract.", suggestion: "Name the CLI directly.",
+            }],
+          }) : requests.length === 1 ? "# Demo\n\nA gateway to new horizons." : "# Demo\n\nDemo is a CLI.";
+          return { text, toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+    await h.handlers.get("context_with_system")![0]({ messages: prefix }, ctx);
+    await h.tools.get("proser_dispatch_writer").execute("dispatch", {
+      lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN",
+    }, undefined, undefined, ctx);
+    expect(forkCalls).toHaveLength(1);
+    expect(forkCalls[0].messages.slice(0, -1)).toEqual([
+      { ...prefix[0], content: "Exact Curator prompt" }, prefix[1],
+    ]);
+    expect(forkCalls[0].messages.at(-1)).toMatchObject({ role: "user" });
+    expect(JSON.stringify(forkCalls[0])).not.toContain("REVIEWER_ONLY_TOKEN");
+    expect(prefix).toHaveLength(2);
+    expect(h.entries).toEqual([]);
+    expect(requests.map((req) => req.role)).toEqual(["writer", "critic", "writer"]);
+    expect(requests[1].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
+    expect(JSON.stringify(requests[1])).not.toContain("INITIAL_STEER_TOKEN");
+    const repair = JSON.stringify(requests[2]);
+    expect(repair).toContain("Name the CLI directly.");
+    expect(repair).not.toContain("REVIEWER_ONLY_TOKEN");
+    expect(repair).not.toContain("INITIAL_STEER_TOKEN");
+    expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+  });
+
+  it("saves one Fork and two fresh opening variants without publishing a draft", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    const target = path.join(repo, "README.md");
+    const original = "# Demo\n\nOld opening.\n\n## Install\n\nKeep this exact section.\n";
+    await writeFile(target, original);
+    const frozenState = await loadState(repo);
+    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const freshRequests: LlmRequest[] = [];
+    registerProserPiExtension(h.fakePi, {
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req) {
+          freshRequests.push(req);
+          const text = req.messages[0].content.includes("Stack tension.")
+            ? "Tension opening." : "Artifact opening.";
+          return { text, toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+    const ctx = {
+      ...h.makeCtx(repo), model, getSystemPrompt: () => "Curator",
+      modelRegistry: {
+        find: () => undefined,
+        streamSimple: (_model: unknown, context: Context) => ({
+          result: async () => {
+            expect(context.messages.at(-1)?.content).toContain("Direct definition.");
+            return { stopReason: "stop", content: [{ type: "text", text: "Direct opening." }] };
+          },
+        }),
+      },
+    };
+    await h.handlers.get("context_with_system")![0]({
+      messages: [{ role: "user", content: "Try three openings.", timestamp: 1 }],
+    }, ctx);
+    const result = await h.tools.get("proser_draft_variants").execute("variants", {
+      target_section: "__lead__", steer_prompt: "Introduce the CLI.",
+    }, undefined, undefined, ctx);
+    expect(freshRequests).toHaveLength(2);
+    expect(result.details.variants.map(({ lens }: { lens: string }) => lens)).toEqual([
+      "direct_definition", "stack_tension", "artifact_first",
+    ]);
+    expect(await Promise.all(result.details.variants.map(({ absolutePath }: { absolutePath: string }) =>
+      readFile(absolutePath, "utf8"),
+    ))).toEqual(["Direct opening.\n", "Tension opening.\n", "Artifact opening.\n"]);
+    expect(result.details.variants[0].absolutePath).toContain(path.join(repo, ".proser", "variants", "readme"));
+    expect(result.details.variants[0].telemetry.wordCount).toBe(2);
+    expect(await readFile(target, "utf8")).toBe(original);
+    expect(await loadState(repo)).toEqual(frozenState);
+    expect(await readdir(path.join(repo, ".proser", "sessions"))).toEqual([]);
+  });
+
   it("starts workspace-wide with no upfront doc, discovers all docs via proser_list_docs, and coordinates multi-doc Writer sessions independently", async () => {
     const repo = await makeTempRepo({ registerReadme: false });
     await mkdir(path.join(repo, "docs"), { recursive: true });
@@ -240,6 +367,9 @@ describe("Proser interactive Pi extension", () => {
     const fakeLlm: LlmClient = {
       async complete(req: LlmRequest): Promise<LlmResponse> {
         writerRequests.push(req);
+        if (req.role === "critic") {
+          return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
+        }
         if (req.role === "researcher") {
           return {
             text: JSON.stringify({
@@ -701,7 +831,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    const criticReq = llmCalls.find((c) => c.role === "critic");
+    const criticReq = llmCalls.filter((c) => c.role === "critic").at(-1);
     expect(criticReq?.provider).toBe("google-ai-ultra");
     expect(criticReq?.model).toBe("gemini-4-neon");
     expect(criticReq?.reasoning).toBe("high");

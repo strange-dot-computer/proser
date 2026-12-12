@@ -1,0 +1,118 @@
+import path from "node:path";
+import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import { isLeadSection, spliceSection } from "../markdown/sections.js";
+import type { DocConfig, DraftDispatchStrategy, WriterLifecycleMode } from "../types.js";
+import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
+import { isShadowRubricPath, parseWriterOutput } from "./writer.js";
+
+export const DRAFT_STRATEGIES = ["fork_only", "fork_and_fresh", "fresh_only"] as const;
+
+export type DraftClassifier = (
+  state: Record<string, unknown>,
+  questions: Record<string, {
+    type: "choice";
+    instructions: string;
+    criteria: Record<string, string>;
+  }>,
+) => Promise<Record<string, {
+  choice: string;
+  probabilities: Record<string, number>;
+}> | undefined>;
+
+export function isFlagshipSurface(surface: string): boolean {
+  return ["landing", "readme", "start-here"].includes(surface);
+}
+
+export async function routeDraftStrategy(input: {
+  lifecycle: WriterLifecycleMode;
+  surface: string;
+  targetSection?: string;
+  latestUserTurn: string;
+  writerTurnCount: number;
+  consecutiveTonalRevisions: number;
+}, classify?: DraftClassifier): Promise<DraftDispatchStrategy> {
+  if (input.consecutiveTonalRevisions >= 2) return "fresh_only";
+
+  const flagshipLead = isLeadSection(input.targetSection ?? "") && isFlagshipSurface(input.surface);
+  const structural = /\b(structural|restructur\w*|rethink|reorganiz\w*)\b/i.test(input.latestUserTurn);
+  if (input.lifecycle === "fresh_doc" || flagshipLead || structural) return "fork_and_fresh";
+
+  const result = await classify?.(input, {
+    strategy: {
+      type: "choice",
+      instructions: "Select the drafting strategy for this editorial revision.",
+      criteria: {
+        fork_only: "Surgical polish with a stable direction.",
+        fork_and_fresh: "Structural rethink or first full draft.",
+        fresh_only: "Repeated reversals in tone or voice call for a fresh start.",
+      },
+    },
+  });
+  const choice = result?.strategy?.choice;
+  return DRAFT_STRATEGIES.find((strategy) => strategy === choice) ??
+    (input.lifecycle === "continue" && input.writerTurnCount > 0 ? "fork_only" : "fresh_only");
+}
+
+export async function draftsCollapsed(
+  draftA: string,
+  draftB: string,
+  classify?: DraftClassifier,
+): Promise<boolean> {
+  const normalize = (draft: string) => draft.trim().replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n");
+  if (normalize(draftA) === normalize(draftB)) return true;
+  const result = await classify?.({ diff: createSimpleDiff(draftA, draftB, "draft.md") }, {
+    substantively_different: {
+      type: "choice",
+      instructions: "Determine whether the drafts differ in editorial substance.",
+      criteria: {
+        yes: "Material differences in structure, reader payoff, grounding, meaning, or voice.",
+        no: "The changes are equivalent paraphrases with the same editorial effect.",
+      },
+    },
+  });
+  return result?.substantively_different?.choice === "no" &&
+    result.substantively_different.probabilities.no >= 0.75;
+}
+
+export async function runForkDrafter(params: {
+  repoRoot: string;
+  docConfig: DocConfig;
+  prefix: Context;
+  complete: (context: Context) => Promise<AssistantMessage>;
+  targetSection?: string;
+  direction: string;
+}): Promise<ReturnType<typeof parseWriterOutput>> {
+  const exemplarPath = params.docConfig.exemplar
+    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
+    : undefined;
+  if (exemplarPath && await isShadowRubricPath(params.repoRoot, exemplarPath)) {
+    throw new Error("The shadow rubric cannot serve as a drafting exemplar.");
+  }
+  const exemplar = exemplarPath ? (await readTextIfExists(exemplarPath))?.trim() : undefined;
+  const target = params.targetSection
+    ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
+    : "the full document";
+  const content = [
+    `Draft ${target} of ${params.docConfig.target} for the ${params.docConfig.surface} surface. Return Markdown.`,
+    params.direction.trim(),
+    ...(exemplar ? ["Golden voice exemplar", exemplar] : []),
+  ].filter(Boolean).join("\n\n");
+  const response = await params.complete({
+    ...params.prefix,
+    messages: [...params.prefix.messages, { role: "user", content, timestamp: Date.now() }],
+  });
+  if (response.stopReason === "error" || response.stopReason === "aborted" ||
+      response.content.some((block) => block.type === "toolCall")) {
+    throw new Error(response.errorMessage ?? "The Curator fork did not complete a draft.");
+  }
+  const draft = parseWriterOutput(response.content.flatMap(
+    (block) => block.type === "text" ? [block.text] : [],
+  ).join("\n"));
+  if (draft.status === "ok" && !draft.markdown) throw new Error("The Curator fork returned an empty draft.");
+  return draft;
+}
+
+export function assembleForkDraft(before: string, markdown: string, targetSection?: string): string {
+  return targetSection ? spliceSection(before, targetSection, markdown) : `${markdown}\n`;
+}

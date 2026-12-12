@@ -13,8 +13,11 @@ import type {
   ReviewerPillarScores,
   RubricTier,
   SlopTriageScores,
+  SlopTriageDefectKind,
 } from "../types.js";
 import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
+import type { DraftClassifier } from "./fork-drafter.js";
+import { loadShadowRubric, renderShadowRubric, selectActiveShadowChecks } from "../workspace/shadow-rubric.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import {
   buildEditorialCriticPrompt,
@@ -676,4 +679,53 @@ export async function runPairwiseReviewer(
     rationale,
     remainingDefects,
   };
+}
+
+export async function renderShadowRubricForReviewer(repoRoot: string): Promise<string | null> {
+  const entries = selectActiveShadowChecks(await loadShadowRubric(repoRoot));
+  return entries.length ? renderShadowRubric(entries) : null;
+}
+
+const SLOP_CRITERIA = {
+  essay_preamble: "An essay-like preamble delays the payoff.",
+  false_binary: "A contrast presents a false choice between compatible ideas.",
+  ste_staccato: "Repeated short sentences produce a clipped, mechanical cadence.",
+  jargon_before_payoff: "Unexplained terminology appears before the reader knows why it matters.",
+  bolted_on_caveat: "A defensive qualification interrupts the paragraph's point.",
+} satisfies Record<SlopTriageDefectKind, string>;
+
+export async function classifyDraftSlop(
+  draft: string,
+  classify?: DraftClassifier,
+): Promise<SlopTriageScores | undefined> {
+  if (!classify) return undefined;
+  const paragraphs = draft.trim().split(/\r?\n(?:[ \t]*\r?\n)+/);
+  const defects = Object.keys(SLOP_CRITERIA) as SlopTriageDefectKind[];
+  const questions = Object.fromEntries(paragraphs.flatMap((_, index) =>
+    defects.map((defect) => [`${index}:${defect}`, {
+      type: "choice" as const,
+      instructions: `Check paragraph ${index + 1} for this defect.`,
+      criteria: { present: SLOP_CRITERIA[defect], absent: "The defect is absent." },
+    }]),
+  ));
+  const answers = await classify({ paragraphs }, questions);
+  if (!answers) return undefined;
+
+  const scores: SlopTriageScores["scores"] = {};
+  const flaggedParagraphs: NonNullable<SlopTriageScores["flaggedParagraphs"]> = [];
+  for (const [index, paragraph] of paragraphs.entries()) {
+    const labels: SlopTriageScores["scores"] = {};
+    for (const defect of defects) {
+      const score = answers[`${index}:${defect}`]?.probabilities.present;
+      if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
+        return undefined;
+      }
+      scores[defect] = Math.max(scores[defect] ?? 0, score);
+      if (score >= 0.25) labels[defect] = score;
+    }
+    if (Object.keys(labels).length) {
+      flaggedParagraphs.push({ paragraphIndex: index + 1, labels, excerpt: paragraph.slice(0, 180) });
+    }
+  }
+  return { scores, flaggedParagraphs };
 }
