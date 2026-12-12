@@ -1,0 +1,136 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { estimateExtractionInputTokens, extractCorpus, indexCorpus, sliceFeedbackWindows } from "../src/eval/miner.js";
+
+let root: string;
+beforeEach(async () => {
+  root = await mkdtemp(path.join(tmpdir(), "proser-miner-"));
+});
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+const critique = "  The tone is too stiff.\nMake the opening warmer.  ";
+const turns = [
+  ["user", "Help revise docs/guide.md"],
+  ["assistant", "We can revise docs/guide.md."],
+  ["user", "Try an opening."],
+  ["assistant", "The system provides an interface."],
+  ["user", critique],
+  ["assistant", "Start with your first project."],
+];
+
+async function transcript(file: string, rows: unknown[]) {
+  const target = path.join(root, file);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(target, rows.map((row) => JSON.stringify(row)).join("\n"));
+}
+
+async function nativeSessions() {
+  const noise = [
+    "The following is the Codex agent history and approval evidence",
+    "<paseo-system>Revise README.md</paseo-system>",
+    "You are performing a READ-ONLY codebase investigation for Proser. Check README.md",
+  ];
+  await transcript(".codex/sessions/2026/codex.jsonl", [
+    { type: "session_meta", payload: { id: "codex", cwd: "/work/useverdict/platform/.claude/worktrees/draft" } },
+    ...[...turns, ...noise.map((message) => ["user", message])].map(([role, message]) => ({
+      type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text: message }] },
+    })),
+  ]);
+  await transcript(".gemini/antigravity-cli/brain/agy/.system_generated/logs/transcript.jsonl",
+    turns.map(([role, message], index) => role === "user"
+      ? { type: "USER_INPUT", source: "USER_EXPLICIT", content: `<USER_REQUEST>${message}</USER_REQUEST>${index === 0 ? "<ADDITIONAL_METADATA>/work/Protorip/protorip</ADDITIONAL_METADATA>" : ""}` }
+      : { type: "PLANNER_RESPONSE", content: message }));
+  await transcript(".pi/agent/sessions/repo/pi.jsonl", [
+    { type: "session", id: "pi", cwd: "/work/PuddleDB/docs" },
+    ...turns.map(([role, content]) => ({ type: "message", message: { role, content } })),
+  ]);
+}
+
+it("indexes all three native schemas while excluding automated turns", async () => {
+  await nativeSessions();
+  const index = await indexCorpus({ repoRoot: root, homeDir: root });
+  expect(index.sessions.map(({ repo, userTurns }) => [repo, userTurns])).toEqual([
+    ["verdict", 3], ["Protorip", 3], ["PuddleDB", 3],
+  ]);
+  expect(JSON.parse(await readFile(path.join(root, ".proser/evals/corpus/index.json"), "utf8"))).toEqual(index);
+  const windows = await sliceFeedbackWindows(index.sessions);
+  expect(windows).toHaveLength(3);
+  expect(windows[0]).toMatchObject({
+    docPath: "docs/guide.md", userCritiqueVerbatim: critique,
+    draftBeforeExcerpt: "The system provides an interface.",
+    draftAfterExcerpt: "Start with your first project.",
+  });
+});
+
+it("bounds serialized windows and excludes revisions beyond the next user turn", async () => {
+  const rows = [
+    { role: "user", content: "Revise README.md" },
+    { role: "assistant", content: "Before 📝\n".repeat(1000) },
+    { role: "user", content: critique },
+    { role: "assistant", content: "After 📝\n".repeat(1000) },
+    { role: "user", content: "What changed?" },
+    { role: "assistant", content: "Unrelated response" },
+  ];
+  await transcript("pi.jsonl", rows.map((message) => ({ type: "message", message })));
+  const [window] = await sliceFeedbackWindows([{
+    sessionId: "pi", repo: "PuddleDB", source: "pi", transcriptPath: path.join(root, "pi.jsonl"),
+    userTurns: 3, docMentions: 2, writeSignalDensity: 1,
+  }]);
+  expect(Buffer.byteLength(JSON.stringify(window))).toBeLessThanOrEqual(4000);
+  expect(window.userCritiqueVerbatim).toBe(critique);
+  expect(window.draftAfterExcerpt).toMatch(/^After 📝/);
+  expect(window.draftAfterExcerpt).not.toContain("Unrelated");
+});
+
+it("checks the full input budget before dispatch and resumes completed and empty results", async () => {
+  const windows = turns.slice(0, 3).map((_, turnIndex) => ({
+    id: `window-${turnIndex}`, sessionId: "pi", repo: "PuddleDB" as const, docPath: "README.md", turnIndex,
+    draftBeforeExcerpt: "The system provides an interface.", userCritiqueVerbatim: critique,
+    draftAfterExcerpt: "Start with your first project.",
+  }));
+  const complete = vi.fn()
+    .mockResolvedValueOnce({ text: JSON.stringify({
+      surface: "readme", rejectedExcerpt: "provides an interface", acceptedExcerpt: "your first project",
+      failureTags: ["stiff"], generalizability: "durable_taste",
+    }), stopReason: "stop", toolCalls: [] })
+    .mockResolvedValue({ text: "null", stopReason: "stop", toolCalls: [] });
+  const options = { repoRoot: root, windows, llm: { complete } };
+  await extractCorpus({ ...options, maxTokens: 1 });
+  expect(complete).not.toHaveBeenCalled();
+  await extractCorpus({ ...options, maxTokens: estimateExtractionInputTokens(windows[0]) });
+  expect(complete).toHaveBeenCalledTimes(1);
+  await extractCorpus({ ...options, maxWindows: 1 });
+  expect(complete).toHaveBeenCalledTimes(2);
+  await extractCorpus({ ...options, tier: "M" });
+  await extractCorpus({ ...options, tier: "M" });
+  expect(complete).toHaveBeenCalledTimes(3);
+  const rows = (await readFile(path.join(root, ".proser/evals/corpus/extracted.jsonl"), "utf8")).trim().split("\n");
+  expect(rows.map((row) => JSON.parse(row))).toEqual([expect.objectContaining({
+    id: "window-0", userCritiqueVerbatim: critique, acceptedExcerpt: "your first project",
+  })]);
+});
+
+it("spreads the session cap across repositories while keeping each repo's rank", async () => {
+  const makeWindow = (id: string, repo: "verdict" | "Protorip" | "PuddleDB") => ({
+    id, sessionId: id, repo, docPath: "README.md", turnIndex: 5,
+    draftBeforeExcerpt: "Original", userCritiqueVerbatim: critique, draftAfterExcerpt: "Revision",
+  });
+  const complete = vi.fn().mockResolvedValue({ text: "null", stopReason: "stop", toolCalls: [] });
+  const result = await extractCorpus({
+    repoRoot: root,
+    windows: [
+      makeWindow("verdict-first", "verdict"),
+      makeWindow("verdict-second", "verdict"),
+      makeWindow("protorip-first", "Protorip"),
+      makeWindow("puddle-first", "PuddleDB"),
+    ],
+    maxSessions: 2,
+    llm: { complete },
+  });
+  expect(result.processedWindowIds).toEqual(["verdict-first", "protorip-first"]);
+  expect(complete).toHaveBeenCalledTimes(2);
+});
