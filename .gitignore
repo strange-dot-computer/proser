@@ -6,3 +6,8 @@ coverage/
 .DS_Store
 *.log
 .proser/runs/
+.proser/sessions/
+.proser/facts/
+.proser/verdicts/
+.proser/locks/
+.proser/state.json

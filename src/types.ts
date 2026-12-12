@@ -1,0 +1,222 @@
+export type RoleName =
+  | "researcher"
+  | "planner"
+  | "writer"
+  | "verifier"
+  | "coldReader";
+
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
+export type DocSurface =
+  | "readme"
+  | "guide"
+  | "quickstart"
+  | "tutorial"
+  | "landing"
+  | "release";
+
+export interface RoleModelConfig {
+  provider?: string;
+  model?: string;
+  reasoning?: ReasoningEffort;
+}
+
+export interface ResolvedRoleModelConfig {
+  provider: string;
+  model: string;
+  reasoning: ReasoningEffort;
+}
+
+export interface DocConfig {
+  target: string;
+  surface: DocSurface;
+  plan: string;
+  exemplar?: string;
+}
+
+export interface ProserConfig {
+  defaults: {
+    provider: string;
+    model: string;
+  };
+  roles: Record<RoleName, RoleModelConfig>;
+  docs: Record<string, DocConfig>;
+}
+
+export interface DocStateEntry {
+  target: string;
+  lastCompiledHash: string;
+  lastCompiledAt: string;
+  lastPlanHash?: string;
+}
+
+export interface ProserState {
+  docs: Record<string, DocStateEntry>;
+}
+
+export interface ScanLintIssue {
+  kind: "broken-link" | "em-dash" | "duplicate-heading";
+  line: number;
+  message: string;
+  detail?: string;
+}
+
+export interface DocInventoryEntry {
+  path: string;
+  anchors: string[];
+}
+
+export interface PackageMetadata {
+  name?: string;
+  description?: string;
+  bin?: string | Record<string, string>;
+  exports?: unknown;
+  engines?: Record<string, string>;
+}
+
+export interface ScanSnapshot {
+  scannedAt: string;
+  gitHead: string | null;
+  gitDirty: boolean;
+  packageMeta: PackageMetadata | null;
+  markdownDocs: DocInventoryEntry[];
+  targetPath: string;
+  targetExists: boolean;
+  lintIssues: ScanLintIssue[];
+}
+
+export interface FactCard {
+  id: string;
+  question: string;
+  answer: string;
+  userFacingSnippet?: string;
+  provenance: string[];
+  commitSha: string | null;
+  updatedAt: string;
+}
+
+export type FactualVerdictStatus =
+  | "verified"
+  | "stale"
+  | "unshipped"
+  | "broken-link"
+  | "uncertain";
+
+export interface FactualVerdict {
+  claim: string;
+  status: FactualVerdictStatus;
+  detail: string;
+  sourceAnchor?: string;
+  line?: number;
+}
+
+export type ColdReadVerdictStatus =
+  | "blocking-friction"
+  | "unearned-jargon"
+  | "cadence-drop"
+  | "ok";
+
+export interface ColdReadVerdict {
+  status: ColdReadVerdictStatus;
+  section?: string;
+  detail: string;
+}
+
+export interface VerdictRecord {
+  docSlug: string;
+  compiledAt: string;
+  commitSha: string | null;
+  factual: FactualVerdict[];
+  coldRead: ColdReadVerdict[];
+}
+
+export interface CompileDirective {
+  mode: "full" | "section" | "none";
+  targetSection?: string;
+  questions?: string[];
+  summary?: string;
+}
+
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type LlmMessage =
+  | {
+      role: "user";
+      content: string;
+      timestamp?: number;
+    }
+  | {
+      role: "assistant";
+      content: string;
+      toolCalls?: LlmToolCall[];
+      timestamp?: number;
+    }
+  | {
+      role: "toolResult";
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError?: boolean;
+      timestamp?: number;
+    };
+
+export interface LlmRequest {
+  role: RoleName;
+  provider: string;
+  model: string;
+  reasoning: ReasoningEffort;
+  systemPrompt: string;
+  messages: LlmMessage[];
+  tools?: LlmToolDefinition[];
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export interface LlmResponse {
+  text: string;
+  toolCalls: LlmToolCall[];
+  stopReason: string;
+  usage?: {
+    input: number;
+    output: number;
+    totalTokens: number;
+  };
+}
+
+export interface LlmClient {
+  complete(request: LlmRequest): Promise<LlmResponse>;
+}
+
+export interface ReviseOptions {
+  repoRoot: string;
+  doc: string;
+  rawUserFeedback: string;
+  verifiedFacts?: string;
+  modeOverride?: "full" | "section";
+  targetSectionOverride?: string;
+  skipVerify?: boolean;
+  llm: LlmClient;
+}
+
+export interface ReviseResult {
+  docSlug: string;
+  targetPath: string;
+  planPath: string;
+  directive: CompileDirective;
+  manualEditDetected: boolean;
+  autoRepairRan: boolean;
+  planDiff: string;
+  docDiff: string;
+  verdicts: VerdictRecord | null;
+  openQuestions: string[];
+}

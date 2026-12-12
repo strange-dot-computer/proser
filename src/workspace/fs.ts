@@ -1,0 +1,139 @@
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+export function sha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+export async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readTextIfExists(filePath: string): Promise<string | null> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
+  );
+  await writeFile(tmpPath, content, "utf8");
+  await rename(tmpPath, filePath);
+}
+
+export class DocLockError extends Error {
+  readonly docSlug: string;
+  readonly lockPath: string;
+
+  constructor(docSlug: string, lockPath: string) {
+    super(`Proser lock already held for document "${docSlug}" (${lockPath})`);
+    this.name = "DocLockError";
+    this.docSlug = docSlug;
+    this.lockPath = lockPath;
+  }
+}
+
+export async function withDocLock<T>(
+  repoRoot: string,
+  docSlug: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockDir = path.join(repoRoot, ".proser", "locks");
+  await mkdir(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, `${docSlug}.lock`);
+
+  let handle;
+  try {
+    handle = await open(lockPath, "wx");
+    await handle.writeFile(
+      JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), docSlug }),
+      "utf8",
+    );
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new DocLockError(docSlug, lockPath);
+    }
+    throw err;
+  } finally {
+    if (handle) {
+      await handle.close();
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await rm(lockPath, { force: true });
+  }
+}
+
+export function createSimpleDiff(
+  before: string,
+  after: string,
+  label: string,
+): string {
+  if (before === after) {
+    return "";
+  }
+  const beforeLines = before === "" ? [] : before.split("\n");
+  const afterLines = after === "" ? [] : after.split("\n");
+
+  let prefix = 0;
+  while (
+    prefix < beforeLines.length &&
+    prefix < afterLines.length &&
+    beforeLines[prefix] === afterLines[prefix]
+  ) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < beforeLines.length - prefix &&
+    suffix < afterLines.length - prefix &&
+    beforeLines[beforeLines.length - 1 - suffix] ===
+      afterLines[afterLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const removed = beforeLines.slice(prefix, beforeLines.length - suffix);
+  const added = afterLines.slice(prefix, afterLines.length - suffix);
+  const contextStart = Math.max(0, prefix - 2);
+  const contextBefore = beforeLines.slice(contextStart, prefix);
+  const contextAfter = afterLines.slice(
+    afterLines.length - suffix,
+    Math.min(afterLines.length, afterLines.length - suffix + 2),
+  );
+
+  const header = [
+    `--- a/${label}`,
+    `+++ b/${label}`,
+    `@@ -${contextStart + 1},${contextBefore.length + removed.length + contextAfter.length} +${contextStart + 1},${contextBefore.length + added.length + contextAfter.length} @@`,
+  ];
+
+  const body = [
+    ...contextBefore.map((l) => ` ${l}`),
+    ...removed.map((l) => `-${l}`),
+    ...added.map((l) => `+${l}`),
+    ...contextAfter.map((l) => ` ${l}`),
+  ];
+
+  return [...header, ...body].join("\n");
+}

@@ -1,0 +1,200 @@
+import { mkdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type {
+  DocConfig,
+  DocSurface,
+  ProserConfig,
+  ReasoningEffort,
+  ResolvedRoleModelConfig,
+  RoleName,
+} from "../types.js";
+import { readTextIfExists, writeFileAtomic } from "./fs.js";
+
+export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
+  researcher: "medium",
+  planner: "medium",
+  writer: "low",
+  verifier: "medium",
+  coldReader: "low",
+};
+
+export function createDefaultConfig(): ProserConfig {
+  return {
+    defaults: {
+      provider: "openai-codex",
+      model: "gpt-5.4",
+    },
+    roles: {
+      researcher: { reasoning: "medium" },
+      planner: { reasoning: "medium" },
+      writer: { reasoning: "low" },
+      verifier: { reasoning: "medium" },
+      coldReader: { reasoning: "low" },
+    },
+    docs: {},
+  };
+}
+
+export function slugifyDoc(targetPath: string): string {
+  const normalized = targetPath
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\.md$/i, "");
+  return normalized
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "doc";
+}
+
+export function inferSurface(targetPath: string): DocSurface {
+  const lower = targetPath.toLowerCase();
+  if (path.basename(lower) === "readme.md") return "readme";
+  if (lower.includes("quickstart") || lower.includes("getting-started")) return "quickstart";
+  if (lower.includes("tutorial")) return "tutorial";
+  if (lower.includes("release") || lower.includes("changelog")) return "release";
+  if (lower.includes("landing") || lower.includes("index.md")) return "landing";
+  return "guide";
+}
+
+export function getProserDir(repoRoot: string): string {
+  return path.join(repoRoot, ".proser");
+}
+
+export function getRepoConfigPath(repoRoot: string): string {
+  return path.join(getProserDir(repoRoot), "config.json");
+}
+
+export function getGlobalConfigPath(): string {
+  return path.join(os.homedir(), ".config", "proser", "config.json");
+}
+
+function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): ProserConfig {
+  const roles = { ...base.roles };
+  if (override.roles) {
+    for (const role of Object.keys(override.roles) as RoleName[]) {
+      roles[role] = {
+        ...roles[role],
+        ...override.roles[role],
+      };
+    }
+  }
+  return {
+    defaults: {
+      ...base.defaults,
+      ...(override.defaults ?? {}),
+    },
+    roles,
+    docs: {
+      ...base.docs,
+      ...(override.docs ?? {}),
+    },
+  };
+}
+
+export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
+  let config = createDefaultConfig();
+
+  const globalRaw = await readTextIfExists(getGlobalConfigPath());
+  if (globalRaw) {
+    const parsed = JSON.parse(globalRaw) as Partial<ProserConfig>;
+    config = mergeConfigs(config, parsed);
+  }
+
+  const repoRaw = await readTextIfExists(getRepoConfigPath(repoRoot));
+  if (repoRaw) {
+    const parsed = JSON.parse(repoRaw) as Partial<ProserConfig>;
+    config = mergeConfigs(config, parsed);
+  }
+
+  return config;
+}
+
+export async function saveConfig(repoRoot: string, config: ProserConfig): Promise<void> {
+  await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(config, null, 2)}\n`);
+}
+
+export function resolveRoleConfig(
+  config: ProserConfig,
+  role: RoleName,
+): ResolvedRoleModelConfig {
+  const roleCfg = config.roles[role] ?? {};
+  return {
+    provider: roleCfg.provider ?? config.defaults.provider,
+    model: roleCfg.model ?? config.defaults.model,
+    reasoning: roleCfg.reasoning ?? DEFAULT_ROLE_REASONING[role],
+  };
+}
+
+export function resolveDocEntry(
+  config: ProserConfig,
+  docKeyOrPath: string,
+): { slug: string; entry: DocConfig } {
+  if (config.docs[docKeyOrPath]) {
+    return { slug: docKeyOrPath, entry: config.docs[docKeyOrPath] };
+  }
+
+  const normalized = docKeyOrPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  for (const [slug, entry] of Object.entries(config.docs)) {
+    if (entry.target.replace(/\\/g, "/").replace(/^\.\//, "") === normalized) {
+      return { slug, entry };
+    }
+  }
+
+  const slug = slugifyDoc(normalized);
+  if (config.docs[slug]) {
+    return { slug, entry: config.docs[slug] };
+  }
+
+  return {
+    slug,
+    entry: {
+      target: normalized,
+      surface: inferSurface(normalized),
+      plan: `.proser/plans/${slug}.plan.md`,
+    },
+  };
+}
+
+export async function initWorkspace(
+  repoRoot: string,
+  options?: {
+    targetDoc?: string;
+    surface?: DocSurface;
+    provider?: string;
+    model?: string;
+  },
+): Promise<{ config: ProserConfig; docSlug?: string }> {
+  const proserDir = getProserDir(repoRoot);
+  await mkdir(path.join(proserDir, "plans"), { recursive: true });
+  await mkdir(path.join(proserDir, "facts"), { recursive: true });
+  await mkdir(path.join(proserDir, "sessions"), { recursive: true });
+  await mkdir(path.join(proserDir, "verdicts"), { recursive: true });
+  await mkdir(path.join(proserDir, "locks"), { recursive: true });
+
+  const existingRaw = await readTextIfExists(getRepoConfigPath(repoRoot));
+  let config = existingRaw
+    ? mergeConfigs(createDefaultConfig(), JSON.parse(existingRaw) as Partial<ProserConfig>)
+    : createDefaultConfig();
+
+  if (options?.provider) {
+    config.defaults.provider = options.provider;
+  }
+  if (options?.model) {
+    config.defaults.model = options.model;
+  }
+
+  let docSlug: string | undefined;
+  if (options?.targetDoc) {
+    const normalized = options.targetDoc.replace(/\\/g, "/").replace(/^\.\//, "");
+    docSlug = slugifyDoc(normalized);
+    config.docs[docSlug] = {
+      target: normalized,
+      surface: options.surface ?? inferSurface(normalized),
+      plan: `.proser/plans/${docSlug}.plan.md`,
+    };
+  }
+
+  await saveConfig(repoRoot, config);
+  return { config, docSlug };
+}
