@@ -100,13 +100,44 @@ describe("lintPlan", () => {
     expect(result.errors.some((e) => e.code === "missing-core-takeaways")).toBe(true);
   });
 
-  it("rejects Unicode U+2014 em dashes in plans", () => {
-    const bad = VALID_PLAN.replace(
+  it("respects configurable forbidEmDash option", () => {
+    const withEmDash = VALID_PLAN.replace(
       "Zero database maintenance and fast upstream caching.",
       "Zero database maintenance \u2014 just fast caching.",
     );
-    const result = lintPlan(bad);
-    expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => e.code === "em-dash")).toBe(true);
+    expect(lintPlan(withEmDash, { forbidEmDash: false }).valid).toBe(true);
+    const strict = lintPlan(withEmDash, { forbidEmDash: true });
+    expect(strict.valid).toBe(false);
+    expect(strict.errors.some((e) => e.code === "em-dash")).toBe(true);
+  });
+
+  it("allows custom plan layouts when requireDefaultSections is false while still blocking feedback graveyards", () => {
+    const customPlan = `---
+doc: docs/tutorial.md
+surface: tutorial
+---
+
+# Custom Tutorial Plan
+
+## Learning steps
+
+### Run your first migration
+- Goal: verify database setup.
+`;
+    const ok = lintPlan(customPlan, {
+      requireDefaultSections: false,
+      forbidImperativeHeadings: false,
+      requireCoreTakeaways: false,
+    });
+    expect(ok.valid).toBe(true);
+
+    const withGraveyard = `${customPlan}\n## Feedback history\n- Do not hedge\n`;
+    const bad = lintPlan(withGraveyard, {
+      requireDefaultSections: false,
+      forbidImperativeHeadings: false,
+      requireCoreTakeaways: false,
+    });
+    expect(bad.valid).toBe(false);
+    expect(bad.errors.some((e) => e.code === "negative-graveyard")).toBe(true);
   });
 });

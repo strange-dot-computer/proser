@@ -1,3 +1,5 @@
+import type { ProserLintConfig } from "../types.js";
+
 export interface PlanLintIssue {
   code:
     | "missing-frontmatter"
@@ -101,12 +103,19 @@ function isImperativeHeading(headingText: string): boolean {
   return IMPERATIVE_LEAD_VERBS.has(firstWord);
 }
 
-export function lintPlan(markdown: string, options?: { maxLines?: number }): PlanLintResult {
-  const maxLines = options?.maxLines ?? 140;
+export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLintResult {
+  const requireFrontmatter = options?.requireFrontmatter ?? true;
+  const requireDefaultSections = options?.requireDefaultSections ?? true;
+  const forbidImperativeHeadings = options?.forbidImperativeHeadings ?? true;
+  const requireCoreTakeaways = options?.requireCoreTakeaways ?? true;
+  const maxTakeawaysPerSection = options?.maxTakeawaysPerSection ?? 4;
+  const forbidEmDash = options?.forbidEmDash ?? false;
+  const maxLines = options?.maxPlanLines ?? 140;
+
   const issues: PlanLintIssue[] = [];
   const lines = markdown.split("\n");
 
-  if (!markdown.startsWith("---\n") || markdown.indexOf("\n---", 4) === -1) {
+  if (requireFrontmatter && (!markdown.startsWith("---\n") || markdown.indexOf("\n---", 4) === -1)) {
     issues.push({
       code: "missing-frontmatter",
       severity: "error",
@@ -127,19 +136,19 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
 
   const flushH3 = () => {
     if (currentH3) {
-      if (!currentH3.hasTakeawaysBlock || currentH3.takeawayCount === 0) {
+      if (requireCoreTakeaways && (!currentH3.hasTakeawaysBlock || currentH3.takeawayCount === 0)) {
         issues.push({
           code: "missing-core-takeaways",
           severity: "error",
           line: currentH3.line,
-          message: `Section "${currentH3.title}" must include a "- **Core takeaways:**" list with 1 to 4 takeaways.`,
+          message: `Section "${currentH3.title}" must include a "- **Core takeaways:**" list with 1 to ${maxTakeawaysPerSection} takeaways.`,
         });
-      } else if (currentH3.takeawayCount > 4) {
+      } else if (currentH3.takeawayCount > maxTakeawaysPerSection) {
         issues.push({
           code: "core-takeaway-overflow",
           severity: "error",
           line: currentH3.line,
-          message: `Section "${currentH3.title}" has ${currentH3.takeawayCount} Core Takeaways (max 4). Split the section or move details to Explicit Deferrals.`,
+          message: `Section "${currentH3.title}" has ${currentH3.takeawayCount} Core Takeaways (max ${maxTakeawaysPerSection}). Split the section or move details to Explicit Deferrals.`,
         });
       }
     }
@@ -151,12 +160,12 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
     const line = lines[i];
     const lineNum = i + 1;
 
-    if (line.includes("\u2014")) {
+    if (forbidEmDash && line.includes("\u2014")) {
       issues.push({
         code: "em-dash",
         severity: "error",
         line: lineNum,
-        message: "Unicode U+2014 em dash is forbidden in Proser plans and docs.",
+        message: "Unicode U+2014 em dash is forbidden by lint.forbidEmDash.",
       });
     }
 
@@ -168,6 +177,7 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
       foundH2s.add(lower);
       inNarrativeArc = lower.startsWith("narrative arc and core takeaways");
 
+      // Always-on harness invariant: forbid negative-constraint graveyard sections.
       if (GRAVEYARD_HEADING_PATTERNS.some((re) => re.test(title))) {
         issues.push({
           code: "negative-graveyard",
@@ -185,7 +195,7 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
         flushH3();
         const title = h3Match[1].trim();
         currentH3 = { title, line: lineNum, hasTakeawaysBlock: false, takeawayCount: 0 };
-        if (isImperativeHeading(title)) {
+        if (forbidImperativeHeadings && isImperativeHeading(title)) {
           issues.push({
             code: "imperative-heading",
             severity: "error",
@@ -214,14 +224,16 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
   }
   flushH3();
 
-  for (const required of REQUIRED_H2_PREFIXES) {
-    const present = Array.from(foundH2s).some((h) => h.startsWith(required));
-    if (!present) {
-      issues.push({
-        code: "missing-section",
-        severity: "error",
-        message: `Missing required plan section starting with "## ${required}".`,
-      });
+  if (requireDefaultSections) {
+    for (const required of REQUIRED_H2_PREFIXES) {
+      const present = Array.from(foundH2s).some((h) => h.startsWith(required));
+      if (!present) {
+        issues.push({
+          code: "missing-section",
+          severity: "error",
+          message: `Missing required plan section starting with "## ${required}".`,
+        });
+      }
     }
   }
 
@@ -229,7 +241,7 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
     issues.push({
       code: "plan-too-long",
       severity: "warning",
-      message: `Plan is ${lines.length} lines (target under ~120 lines). Consider splitting or deferring secondary topics.`,
+      message: `Plan is ${lines.length} lines (target under ~${maxLines} lines). Consider splitting or deferring secondary topics.`,
     });
   }
 

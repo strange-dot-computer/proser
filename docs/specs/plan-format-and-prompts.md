@@ -51,6 +51,15 @@ target_length: concise | standard | deep
 - <Concise user-facing facts and exact runnable snippets with source provenance, e.g. `src/server.ts`, `package.json`>
 ```
 
+### Configurable guides and lint rules
+
+The schema above is Proser's built-in default plan guide. Repositories or users can customize editorial methodology without changing engine code via `.proser/config.json` (or `~/.config/proser/config.json`):
+
+- `guides.plan`: Path to a custom `PLANS.md` (skill-style markdown) replacing the built-in plan structure guide for the Editorial Planner. When set, default section-schema lint checks relax automatically unless explicitly enabled under `lint`.
+- `guides.surfaces.<surface>`: Path to a markdown style guide for any built-in or custom surface (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `release`, or custom types such as `adr` or `blog`), injected into the Zero-Context Writer.
+- `guides.planner` and `guides.coldReader`: Optional markdown guidance files for moderation or cold-reading rubrics.
+- `lint`: Optional deterministic lint overrides (`requireFrontmatter`, `requireDefaultSections`, `forbidImperativeHeadings`, `requireCoreTakeaways`, `maxTakeawaysPerSection`, `forbidEmDash`, `maxPlanLines`). Negative-constraint feedback graveyards remain forbidden as an always-on harness invariant.
+
 ### Plan hygiene invariants (enforced by Planner and deterministic lint)
 
 1. **No imperative section headings:** Headings under `## Narrative arc and Core Takeaways` must be topic noun phrases or natural gerunds (`Drop-in buf compatibility`, `One container, one bucket`), never imperative commands (`Configure the container`, `Derive new statements`). This prevents writers (especially lower-reasoning models) from copying plan headings verbatim into bossy public H2s.
@@ -112,6 +121,7 @@ target_length: concise | standard | deep
   3. Optional single voice exemplar (short excerpt establishing tone, never a catalog of Poor/Fixed templates).
   4. In `section` mode only: frozen surrounding sections of `<doc>.md` marked read-only for transition and voice continuity, plus the target section heading to synthesize fresh.
 - **Forbidden inputs:** Planner conversation transcript, raw user feedback history, previous failed drafts of the target section, repository source files, coding-agent instructions, STE reference rules.
+- **Missing-information escape hatch:** If the plan lacks critical facts, links, or snippets needed to write accurate prose without guessing, the Writer outputs a fenced `proser-needs-info` JSON block instead of writing `<doc>.md`. The harness routes those blocking gaps back to the Editorial Planner for 1 bounded resolution cycle (calling `research_code` or surfacing `openQuestions` to the user) before retrying. Non-blocking suggestions may be appended in a trailing `<!-- proser:gaps [...] -->` comment, which the harness strips before writing `<doc>.md`.
 - **Reasoning effort:** Default `low` (or `none` where supported) so the model renders fluid, connected prose without over-hedging.
 
 ### Role 4a: Factual Verifier (code-grounded revalidator)

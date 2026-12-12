@@ -13,6 +13,7 @@ import type {
   ReviseResult,
   ScanSnapshot,
   VerdictRecord,
+  WriterGap,
 } from "../types.js";
 import { applyModelOverride, loadConfig, resolveDocEntry } from "../workspace/config.js";
 import {
@@ -202,13 +203,15 @@ export async function compileDocument(
 ): Promise<{
   docSlug: string;
   targetPath: string;
+  status: "ok" | "needs_info";
   docDiff: string;
+  gaps: WriterGap[];
 }> {
   const config = applyModelOverride(await loadConfig(params.repoRoot), params);
   const { slug, entry } = resolveDocEntry(config, params.doc);
 
   return withDocLock(params.repoRoot, slug, async () => {
-    const { before, after } = await runZeroContextWriter({
+    const compiled = await runZeroContextWriter({
       repoRoot: params.repoRoot,
       docSlug: slug,
       docConfig: entry,
@@ -221,7 +224,12 @@ export async function compileDocument(
     return {
       docSlug: slug,
       targetPath: entry.target,
-      docDiff: createSimpleDiff(before, after, entry.target),
+      status: compiled.status,
+      docDiff:
+        compiled.status === "ok"
+          ? createSimpleDiff(compiled.before, compiled.after, entry.target)
+          : "",
+      gaps: compiled.gaps,
     };
   });
 }
@@ -331,6 +339,8 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
         initMode,
         directive,
         manualEditDetected: manual.detected,
+        writerGapResolutionRan: false,
+        writerGaps: [],
         autoRepairRan: false,
         planDiff: createSimpleDiff(plannerResult.planBefore, finalPlanAfter, entry.plan),
         docDiff: "",
@@ -342,7 +352,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
     const compileMode = options.modeOverride ?? directive.mode;
     const targetSection = options.targetSectionOverride ?? directive.targetSection;
 
-    const firstCompile = await runZeroContextWriter({
+    let compileResult = await runZeroContextWriter({
       repoRoot: options.repoRoot,
       docSlug: slug,
       docConfig: entry,
@@ -352,7 +362,84 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       llm: options.llm,
     });
 
-    let latestDocAfter = firstCompile.after;
+    const initialDocBefore = compileResult.before;
+    let writerGapResolutionRan = false;
+    let openQuestions: string[] = [...(directive.questions ?? [])];
+
+    // Bounded 1-cycle gap resolution when Writer flags blocking missing info.
+    if (compileResult.status === "needs_info") {
+      writerGapResolutionRan = true;
+      const gapPlan = await runEditorialPlanner({
+        repoRoot: options.repoRoot,
+        docSlug: slug,
+        docConfig: entry,
+        config,
+        scan: initialScan,
+        userPrompt: [
+          "=== WRITER MISSING-INFO REPORT (1 bounded retry) ===",
+          "The Zero-Context Writer flagged blocking information gaps and did not write the document. Call `research_code` to gather missing facts, links, or snippets and update the plan, OR return `mode: \"none\"` with `questions` if a human decision is needed.",
+          JSON.stringify(compileResult.gaps, null, 2),
+        ].join("\n\n"),
+        llm: options.llm,
+      });
+
+      finalPlanAfter = gapPlan.planAfter;
+      if (gapPlan.directive.questions?.length) {
+        openQuestions = [...openQuestions, ...gapPlan.directive.questions];
+      }
+
+      if (gapPlan.directive.mode === "none") {
+        return {
+          docSlug: slug,
+          targetPath: entry.target,
+          planPath: entry.plan,
+          initMode,
+          directive: gapPlan.directive,
+          manualEditDetected: manual.detected,
+          writerGapResolutionRan,
+          writerGaps: compileResult.gaps,
+          autoRepairRan: false,
+          planDiff: createSimpleDiff(plannerResult.planBefore, finalPlanAfter, entry.plan),
+          docDiff: "",
+          verdicts: null,
+          openQuestions,
+        };
+      }
+
+      compileResult = await runZeroContextWriter({
+        repoRoot: options.repoRoot,
+        docSlug: slug,
+        docConfig: entry,
+        config,
+        mode: gapPlan.directive.mode,
+        targetSection: gapPlan.directive.targetSection,
+        llm: options.llm,
+      });
+
+      if (compileResult.status === "needs_info") {
+        return {
+          docSlug: slug,
+          targetPath: entry.target,
+          planPath: entry.plan,
+          initMode,
+          directive: gapPlan.directive,
+          manualEditDetected: manual.detected,
+          writerGapResolutionRan,
+          writerGaps: compileResult.gaps,
+          autoRepairRan: false,
+          planDiff: createSimpleDiff(plannerResult.planBefore, finalPlanAfter, entry.plan),
+          docDiff: "",
+          verdicts: null,
+          openQuestions: [
+            ...openQuestions,
+            ...compileResult.gaps.map((g) => g.question),
+          ],
+        };
+      }
+    }
+
+    let latestDocAfter = compileResult.after;
+    let writerGaps: WriterGap[] = compileResult.gaps;
     let verdicts: VerdictRecord | null = null;
     let autoRepairRan = false;
 
@@ -421,7 +508,10 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
             targetSection: repairPlan.directive.targetSection,
             llm: options.llm,
           });
-          latestDocAfter = repairCompile.after;
+          if (repairCompile.status === "ok") {
+            latestDocAfter = repairCompile.after;
+            writerGaps = repairCompile.gaps;
+          }
 
           const repairScan = await runStaticScan(options.repoRoot, entry.target);
           await saveScanSnapshot(options.repoRoot, slug, repairScan);
@@ -462,11 +552,13 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       initMode,
       directive,
       manualEditDetected: manual.detected,
+      writerGapResolutionRan,
+      writerGaps,
       autoRepairRan,
       planDiff: createSimpleDiff(plannerResult.planBefore, finalPlanAfter, entry.plan),
-      docDiff: createSimpleDiff(firstCompile.before, latestDocAfter, entry.target),
+      docDiff: createSimpleDiff(initialDocBefore, latestDocAfter, entry.target),
       verdicts,
-      openQuestions: directive.questions ?? [],
+      openQuestions,
     };
   });
 }

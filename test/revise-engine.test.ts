@@ -382,4 +382,112 @@ describe("reviseDocument engine invariants", () => {
       ).rejects.toThrow(DocLockError);
     });
   });
+
+  it("loads custom PLANS.md and surface style guides and resolves Writer needs_info gaps via Planner", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, "PLANS.md"),
+      "# Custom Plan Skill\nUse custom sections tailored to this repo.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, "README-STYLE.md"),
+      "# Custom Readme Style\nWrite in crisp architectural prose.\n",
+      "utf8",
+    );
+
+    const cfgPath = path.join(repo, ".proser", "config.json");
+    const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+    cfg.guides = {
+      plan: "PLANS.md",
+      surfaces: { readme: "README-STYLE.md" },
+    };
+    await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+
+    const captured: LlmRequest[] = [];
+    let plannerCalls = 0;
+    let writerCalls = 0;
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        captured.push(req);
+        if (req.role === "planner") {
+          plannerCalls += 1;
+          if (plannerCalls === 1 || plannerCalls === 3) {
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: `tc-p-${plannerCalls}`,
+                  name: "write_plan",
+                  arguments: {
+                    content:
+                      "---\ndoc: README.md\nsurface: readme\n---\n\n# Custom Plan\n\n## Overview\n- Fact: Puddle links to https://puddledb.dev\n",
+                  },
+                },
+              ],
+              stopReason: "toolUse",
+            };
+          }
+          return {
+            text: JSON.stringify({ mode: "full", summary: "Plan ready." }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+
+        if (req.role === "writer") {
+          writerCalls += 1;
+          if (writerCalls === 1) {
+            return {
+              text: [
+                "```proser-needs-info",
+                JSON.stringify({
+                  gaps: [
+                    {
+                      section: "Storage",
+                      question: "What is Puddle and what URL should it link to?",
+                      blocking: true,
+                    },
+                  ],
+                }),
+                "```",
+              ].join("\n"),
+              toolCalls: [],
+              stopReason: "stop",
+            };
+          }
+          return {
+            text: "# Demo Tool\n\nUses [Puddle](https://puddledb.dev) for SQLite on S3.\n<!-- proser:gaps [{\"section\":\"Overview\",\"question\":\"A CLI snippet could help\",\"blocking\":false}] -->",
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+
+        return { text: "[]", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const result = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Draft README",
+      skipVerify: true,
+      llm: fakeLlm,
+    });
+
+    const firstPlanner = captured.find((r) => r.role === "planner");
+    const firstWriter = captured.find((r) => r.role === "writer");
+    expect(firstPlanner?.systemPrompt).toContain("Custom Plan Skill");
+    expect(firstWriter?.systemPrompt).toContain("Custom Readme Style");
+
+    expect(writerCalls).toBe(2);
+    expect(result.writerGapResolutionRan).toBe(true);
+    expect(result.writerGaps).toHaveLength(1);
+    expect(result.writerGaps[0].blocking).toBe(false);
+
+    const written = await readFile(path.join(repo, "README.md"), "utf8");
+    expect(written).toContain("https://puddledb.dev");
+    expect(written).not.toContain("proser:gaps");
+  });
 });

@@ -6,6 +6,7 @@ import type {
   DocSurface,
   ModelOverrideOptions,
   ProserConfig,
+  ProserLintConfig,
   ReasoningEffort,
   ResolvedRoleModelConfig,
   RoleName,
@@ -91,6 +92,30 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
       };
     }
   }
+  const mergedGuides =
+    base.guides || override.guides
+      ? {
+          ...(base.guides ?? {}),
+          ...(override.guides ?? {}),
+          ...(base.guides?.surfaces || override.guides?.surfaces
+            ? {
+                surfaces: {
+                  ...(base.guides?.surfaces ?? {}),
+                  ...(override.guides?.surfaces ?? {}),
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
+  const mergedLint =
+    base.lint || override.lint
+      ? {
+          ...(base.lint ?? {}),
+          ...(override.lint ?? {}),
+        }
+      : undefined;
+
   return {
     defaults: {
       ...base.defaults,
@@ -101,6 +126,45 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
       ...base.docs,
       ...(override.docs ?? {}),
     },
+    ...(mergedGuides ? { guides: mergedGuides } : {}),
+    ...(mergedLint ? { lint: mergedLint } : {}),
+  };
+}
+
+export async function loadGuideFile(
+  repoRoot: string,
+  guidePath?: string,
+): Promise<string | null> {
+  if (!guidePath) return null;
+  const expanded = guidePath.startsWith("~/")
+    ? path.join(os.homedir(), guidePath.slice(2))
+    : guidePath;
+  const resolved = path.isAbsolute(expanded)
+    ? expanded
+    : path.resolve(repoRoot, expanded);
+  const content = await readTextIfExists(resolved);
+  if (content === null) {
+    throw new Error(`Configured guide file not found: "${guidePath}" (resolved to ${resolved}).`);
+  }
+  return content.trim();
+}
+
+export function resolvePlanLintOptions(
+  config: ProserConfig,
+  surface: DocSurface,
+): Required<ProserLintConfig> {
+  const hasCustomPlanGuide = Boolean(config.guides?.plan);
+  const isProceduralSurface = surface === "quickstart" || surface === "tutorial";
+  const lint = config.lint ?? {};
+  return {
+    requireFrontmatter: lint.requireFrontmatter ?? true,
+    requireDefaultSections: lint.requireDefaultSections ?? !hasCustomPlanGuide,
+    forbidImperativeHeadings:
+      lint.forbidImperativeHeadings ?? (!hasCustomPlanGuide && !isProceduralSurface),
+    requireCoreTakeaways: lint.requireCoreTakeaways ?? !hasCustomPlanGuide,
+    maxTakeawaysPerSection: lint.maxTakeawaysPerSection ?? 4,
+    forbidEmDash: lint.forbidEmDash ?? false,
+    maxPlanLines: lint.maxPlanLines ?? 140,
   };
 }
 

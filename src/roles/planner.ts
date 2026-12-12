@@ -9,7 +9,11 @@ import type {
   ProserConfig,
   ScanSnapshot,
 } from "../types.js";
-import { resolveRoleConfig } from "../workspace/config.js";
+import {
+  loadGuideFile,
+  resolvePlanLintOptions,
+  resolveRoleConfig,
+} from "../workspace/config.js";
 import { readTextIfExists, writeFileAtomic } from "../workspace/fs.js";
 import { appendSessionMessages, loadSessionMessages } from "../workspace/session.js";
 import { loadFactCards, loadVerdicts } from "../workspace/state.js";
@@ -77,6 +81,11 @@ export async function runEditorialPlanner(params: {
   const roleCfg = resolveRoleConfig(params.config, "planner");
   const planPath = path.resolve(params.repoRoot, params.docConfig.plan);
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
+  const [planGuide, plannerGuide] = await Promise.all([
+    loadGuideFile(params.repoRoot, params.config.guides?.plan),
+    loadGuideFile(params.repoRoot, params.config.guides?.planner),
+  ]);
+  const lintOptions = resolvePlanLintOptions(params.config, params.docConfig.surface);
 
   const planBefore = (await readTextIfExists(planPath)) ?? "";
   const { messages: priorMessages, leafId } = await loadSessionMessages(
@@ -100,7 +109,10 @@ export async function runEditorialPlanner(params: {
       provider: roleCfg.provider,
       model: roleCfg.model,
       reasoning: roleCfg.reasoning,
-      systemPrompt: buildPlannerPrompt(params.docConfig.surface),
+      systemPrompt: buildPlannerPrompt(params.docConfig.surface, {
+        planGuide,
+        plannerGuide,
+      }),
       messages: allMessages,
       tools: PLANNER_TOOLS,
     });
@@ -137,7 +149,7 @@ export async function runEditorialPlanner(params: {
           output = (await readTextIfExists(planPath)) ?? "(plan does not exist yet)";
         } else if (tc.name === "write_plan") {
           const content = String(tc.arguments.content ?? "");
-          const lint = lintPlan(content);
+          const lint = lintPlan(content, lintOptions);
           if (!lint.valid) {
             isError = true;
             output = [

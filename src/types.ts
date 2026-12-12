@@ -7,13 +7,32 @@ export type RoleName =
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
-export type DocSurface =
+export type KnownDocSurface =
   | "readme"
   | "guide"
   | "quickstart"
   | "tutorial"
   | "landing"
   | "release";
+
+export type DocSurface = KnownDocSurface | (string & {});
+
+export interface ProserGuidesConfig {
+  plan?: string;
+  planner?: string;
+  coldReader?: string;
+  surfaces?: Record<string, string>;
+}
+
+export interface ProserLintConfig {
+  requireFrontmatter?: boolean;
+  requireDefaultSections?: boolean;
+  forbidImperativeHeadings?: boolean;
+  requireCoreTakeaways?: boolean;
+  maxTakeawaysPerSection?: number;
+  forbidEmDash?: boolean;
+  maxPlanLines?: number;
+}
 
 export interface RoleModelConfig {
   provider?: string;
@@ -41,6 +60,14 @@ export interface ProserConfig {
   };
   roles: Record<RoleName, RoleModelConfig>;
   docs: Record<string, DocConfig>;
+  guides?: ProserGuidesConfig;
+  lint?: ProserLintConfig;
+}
+
+export interface WriterGap {
+  section?: string;
+  question: string;
+  blocking: boolean;
 }
 
 export type InitMode = "adopt" | "fresh";
@@ -223,6 +250,8 @@ export interface ReviseResult {
   initMode: InitMode | null;
   directive: CompileDirective;
   manualEditDetected: boolean;
+  writerGapResolutionRan: boolean;
+  writerGaps: WriterGap[];
   autoRepairRan: boolean;
   planDiff: string;
   docDiff: string;
