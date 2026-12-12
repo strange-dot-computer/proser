@@ -44,7 +44,8 @@ export interface RunEvalOptions {
   maxFixtures?: number;
   maxTokens?: number;
   runId?: string;
-  calibration: Calibration;
+  calibration?: Calibration;
+  allowUncalibrated?: boolean;
   judges: readonly EvalModel[];
   generatorModels?: readonly EvalModel[];
   executors?: Partial<Record<EvalVariantId, EvalVariantExecutor>>;
@@ -212,8 +213,9 @@ export async function runEvalMatrix(options: RunEvalOptions) {
     ...[...nativeRoles].map((role) => resolveRoleConfig(config, role)),
   ];
   const judges = eligibleJudges(options.judges, generatorModels);
-  if (!calibration.passed || calibration.agreementPercent < JUDGE_CALIBRATION_THRESHOLD ||
-      calibration.pairCount < 1 || calibration.panelKey !== judgePanelKey(judges)) {
+  if (!options.allowUncalibrated && (!calibration || !calibration.passed ||
+      calibration.agreementPercent < JUDGE_CALIBRATION_THRESHOLD ||
+      calibration.pairCount < 1 || calibration.panelKey !== judgePanelKey(judges))) {
     throw new Error("Run holdout calibration with this judge panel and reach at least 85% agreement before running the matrix.");
   }
   const runId = options.runId ?? "default";
@@ -238,7 +240,7 @@ export async function runEvalMatrix(options: RunEvalOptions) {
       depth?: TurnDepthBucket, telemetryA?: ProseTelemetryReport, telemetryB?: ProseTelemetryReport,
     ) {
       const panel = eligibleJudges(judges, generatorModels);
-      if (judgePanelKey(panel) !== calibration.panelKey) {
+      if (!options.allowUncalibrated && judgePanelKey(panel) !== calibration?.panelKey) {
         throw new Error("A draft used a calibrated judge's model family. Exclude that generator family during calibration and matrix setup.");
       }
       const params: Omit<PairwiseOptions, "llm"> = {

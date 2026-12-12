@@ -58,14 +58,14 @@ export async function handleEval(
   const allowed = command === "mine" && arg === "index" ? ["repos"]
     : command === "mine" && arg === "extract" ? ["repos", "tier", "model", "max-sessions", "max-windows", "max-tokens"]
     : command === "calibrate" && !arg ? ["pairs", "judges", "generators", "max-tokens", "via-pi"]
-    : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi"]
+    : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi", "allow-uncalibrated"]
     : command === "blind" && arg ? ["export-shadow"]
     : undefined;
   if (!allowed || extra.length) throw new Error("Expected eval mine index, mine extract, calibrate, run, or blind <run-dir>.");
   for (const key of Object.keys(flags)) {
     if (!["cwd", "json", ...allowed].includes(key)) throw new Error(`Unknown eval option --${key}.`);
-    if (key === "via-pi" && flags[key] !== true) throw new Error("--via-pi takes no value.");
-    if (key !== "json" && key !== "via-pi" && (typeof flags[key] !== "string" || !flags[key])) throw new Error(`--${key} requires a value.`);
+    if ((key === "via-pi" || key === "allow-uncalibrated") && flags[key] !== true) throw new Error(`--${key} takes no value.`);
+    if (key !== "json" && key !== "via-pi" && key !== "allow-uncalibrated" && (typeof flags[key] !== "string" || !flags[key])) throw new Error(`--${key} requires a value.`);
   }
   const flag = (key: string) => {
     const value = flags[key];
@@ -135,7 +135,11 @@ export async function handleEval(
 
   const writerModel = flag("model");
   const config = await loadConfig(repoRoot);
-  if (writerModel) config.roles.writer = { ...config.roles.writer, ...model(writerModel) };
+  if (writerModel) {
+    const parsedModel = model(writerModel);
+    config.defaults = { ...config.defaults, ...parsedModel };
+    config.roles.writer = { ...config.roles.writer, ...parsedModel };
+  }
   const judgeFlag = flag("judges");
   const judges = judgeFlag ? list(judgeFlag).map(model) : [resolveRoleConfig(config, "critic")];
   const generatorFlag = flag("generators");
@@ -195,13 +199,17 @@ export async function handleEval(
   const maxFixtures = count("max-fixtures");
   const runId = flag("run-id");
   const fixtures = await loadEvalFixtures(resolve(flag("fixtures") ?? "evals/fixtures"));
+  const allowUncalibrated = flags["allow-uncalibrated"] === true;
   const rawCalibration = await readFile(calibrationPath, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") throw new Error("Run proser eval calibrate before running the matrix.");
+    if (error.code === "ENOENT") {
+      if (allowUncalibrated) return undefined;
+      throw new Error("Run proser eval calibrate before running the matrix.");
+    }
     throw error;
   });
-  const calibration = JSON.parse(rawCalibration) as RunEvalOptions["calibration"];
+  const calibration = rawCalibration ? JSON.parse(rawCalibration) as RunEvalOptions["calibration"] : undefined;
   const result = await runEvalMatrix({
-    repoRoot, config, fixtures, judges, generatorModels, llm, calibration,
+    repoRoot, config, fixtures, judges, generatorModels, llm, calibration, allowUncalibrated,
     variants, track, maxFixtures, maxTokens, runId, executors, runtime: pi?.forConfig(config),
   });
   if (flags.json) print(result);

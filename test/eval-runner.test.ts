@@ -234,3 +234,28 @@ it("continues the v0.2 Writer session across critiques while the compressed Revi
   expect(reviewerRequests).toEqual([1, 1]);
   expect(result.battles).toHaveLength(6);
 });
+
+it("keeps the calibration gate strict by default and honors allowUncalibrated with cross-family enforcement", async () => {
+  const { runEvalMatrix } = await import("../src/eval/runner.js");
+  const { createDefaultConfig } = await import("../src/workspace/config.js");
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-eval-uncal-"));
+  roots.push(repoRoot);
+  const [starter] = await loadEvalFixtures("evals/fixtures", { track: "A" });
+  const fixture = { ...starter, dynamicCriteria: [] };
+  const config = createDefaultConfig();
+  config.defaults = judges[1];
+  const llm: LlmClient = { async complete(request) {
+    if (request.provider === judges[0].provider) return verdict("A+");
+    return { text: "# Draft\n\nComplete.", toolCalls: [], stopReason: "stop" };
+  } };
+  const base = {
+    repoRoot, config, fixtures: [fixture], track: "A" as const,
+    variants: ["v0_raw_model" as const], judges: [judges[0]], llm,
+    maxTokens: 500_000,
+  };
+  await expect(runEvalMatrix(base)).rejects.toThrow(/85%/);
+  const allowed = await runEvalMatrix({ ...base, allowUncalibrated: true });
+  expect(allowed.candidates).toHaveLength(1);
+  await expect(runEvalMatrix({ ...base, judges: [judges[1]], allowUncalibrated: true }))
+    .rejects.toThrow(/outside the generating model families/i);
+});
