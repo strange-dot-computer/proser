@@ -1,8 +1,11 @@
-import type { LlmClient, ModelOverrideOptions } from "../types.js";
+import type { LlmClient, ModelOverrideOptions, PeerDocManifest } from "../types.js";
 
 export type CorpusRepo = "verdict" | "Protorip" | "PuddleDB";
 export type TranscriptSource = "codex" | "antigravity" | "pi";
 export type MiningTier = "S" | "M" | "L";
+export type EvalSplit = "dev" | "holdout";
+export type EvalTrack = "A" | "B";
+export type TurnDepthBucket = "early" | "mid" | "late";
 
 export interface IndexedSession {
   sessionId: string;
@@ -67,4 +70,151 @@ export interface ExtractionResult {
   reservedInputTokens: number;
   records: ExtractedRecord[];
   processedWindowIds: string[];
+}
+
+export interface CalibrationPair {
+  id: string;
+  repo: CorpusRepo;
+  docPath: string;
+  surface: string;
+  split: EvalSplit;
+  quoteHash: string;
+  rejectedExcerpt: string;
+  acceptedExcerpt: string;
+  userCritiqueVerbatim: string;
+  failureTags: string[];
+  generalizability: "durable_taste" | "project_specific" | "one_off_fact";
+  tensionAxis?: string;
+}
+
+export interface CalibrationPairSet {
+  version: 1;
+  generatedAt: string;
+  counts: {
+    total: number;
+    dev: number;
+    holdout: number;
+    byRepo: Record<CorpusRepo, number>;
+  };
+  pairs: CalibrationPair[];
+}
+
+export interface SlopPatternEntry {
+  tag: string;
+  count: number;
+  repos: CorpusRepo[];
+  surfaces: string[];
+  sampleRejectedExcerpts: string[];
+  sampleCritiques: string[];
+  tensionAxes: string[];
+}
+
+export interface SlopPatternBank {
+  version: 1;
+  generatedAt: string;
+  minOccurrences: number;
+  sourceSplit: "dev";
+  patterns: SlopPatternEntry[];
+}
+
+export interface DynamicCriterion {
+  id: string;
+  name: string;
+  description: string;
+  weight: number;
+  passSignal: string;
+  failSignal: string;
+}
+
+export interface FixtureCritiqueTurn {
+  turn: number;
+  userCritiqueVerbatim: string;
+  targetFailureTags: string[];
+  expectedShift: string;
+  tensionAxis?: string;
+  turnDepthBucket?: TurnDepthBucket;
+}
+
+export interface FixtureDeterministicChecks {
+  maxWords?: number;
+  minWords?: number;
+  maxParagraphWords?: number;
+  forbidEmDash?: boolean;
+  bannedPatterns?: string[];
+  coldOpenJargon?: string[];
+  requiredFacts?: string[];
+  forbiddenClaims?: string[];
+}
+
+export interface FixtureTrackAConfig {
+  prompt: string;
+  seedDoc?: string;
+  lockedInvariants: string[];
+}
+
+export interface FixtureTrackBConfig {
+  initialDraft: string;
+  critiqueTurns: FixtureCritiqueTurn[];
+}
+
+export interface EvalFixture {
+  version: 1;
+  id: string;
+  title: string;
+  repo: CorpusRepo;
+  docPath: string;
+  surface: string;
+  split: EvalSplit;
+  tracks: EvalTrack[];
+  audience: string;
+  goal: string;
+  facts: string[];
+  peerDocs: PeerDocManifest[];
+  goldenExemplar: string;
+  dynamicCriteria: DynamicCriterion[];
+  deterministicChecks: FixtureDeterministicChecks;
+  trackA: FixtureTrackAConfig;
+  trackB?: FixtureTrackBConfig;
+  referenceExcerpt?: string;
+}
+
+export interface ConsolidateCorpusOptions {
+  repoRoot: string;
+  /** Output directory for consolidated assets. Defaults to `<repoRoot>/.proser/evals/corpus`. */
+  outputDir?: string;
+  /** Extracted records to consolidate. If omitted, reads `<repoRoot>/.proser/evals/corpus/extracted.jsonl`. */
+  records?: readonly ExtractedRecord[];
+  /** Optional explicit split overrides keyed by `<repo>::<normalizedDocPath>`. Cannot assign PuddleDB to `dev`. */
+  splitOverrides?: Readonly<Record<string, EvalSplit>>;
+  /** Minimum dev-split occurrences for a failure tag to enter `slop-patterns.json` (default: 3). */
+  minSlopOccurrences?: number;
+}
+
+export interface ConsolidationResult {
+  outputDir: string;
+  calibrationPairsPath: string;
+  slopPatternsPath: string;
+  exemplarPaths: string[];
+  fixturePaths: string[];
+  pairs: CalibrationPair[];
+  slopPatterns: SlopPatternBank;
+  fixtures: EvalFixture[];
+  deduplicatedCount: number;
+  addedCount: number;
+  splitCounts: {
+    dev: number;
+    holdout: number;
+  };
+}
+
+export interface LoadEvalFixturesOptions {
+  split?: EvalSplit;
+  repo?: CorpusRepo;
+  track?: EvalTrack;
+  ids?: readonly string[];
+}
+
+export interface LoadCalibrationPairsOptions {
+  split?: EvalSplit;
+  repo?: CorpusRepo;
 }
