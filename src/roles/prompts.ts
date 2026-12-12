@@ -267,7 +267,8 @@ const REVIEWER_ANTI_SLOP_CRITERIA = `Anti-slop failure criteria (hunt for these 
 - Jargon before payoff: internal terms, acronyms, or architecture labels dropped cold before the reader sees what they do.
 - Bolted-on caveats and negative-space disclaimers: defensive inline hedges ("Note that this example disables auth for simplicity", "X does not replace Y") instead of clean link handoffs.
 - Code narration and self-referential lead-ins: narrating snippets line by line or announcing blocks ("The following example demonstrates...", "Three reasons:").
-- Formal filler and empty slogans: hollow verbs ("leverages", "facilitates", "ensures", "unlocks") or marketing taglines ("without the sprawl").
+- Formal filler, formulaic punchlines, and stiff tone: hollow verbs ("leverages", "facilitates", "ensures", "unlocks"), marketing taglines ("without the sprawl"), punchy slogan formulas ("One X, zero Y"), or stiff press-release phrasing where natural peer voice and contractions fit better.
+- Over-explanation and front-loaded clutter: cramming secondary use cases, exhaustive negative feature lists ("no X, no Y, no Z"), pedantic implementation/API labels, or repeated product explanations into one beat instead of trusting the reader and letting later sections or code blocks carry them.
 - Safe boilerplate structure: generic "## Overview" or "## Features" bullet lists that duplicate later sections or weaken epistemic ordering.
 - Telemetry and slop triage: treat any supplied ProseTelemetryReport or SlopTriageScores as diagnostic leads to verify against the actual prose. Confirm that a flagged metric genuinely hurts the reader; never parrot a metric without grounding it in an exact sentence.`;
 
@@ -382,7 +383,7 @@ You are strictly blind to which model, prompt, or workflow produced either draft
 
 Anti-bias discipline:
 - Zero position bias: presentation order is randomized and cross-checked in a swapped pass. Judge content, not slot order.
-- Zero verbosity bias: do NOT prefer a draft because it is longer, has more sections, or adds defensive caveats. Prefer the draft with sharper altitude, cleaner peer voice, earlier proof, and higher signal-to-noise ratio.
+- Zero verbosity and literalism bias: do NOT prefer a draft because it is longer, spells out every nuance literally, names internal symbols prematurely, or packs secondary use cases and negative checklists into one beat. Prefer the draft with sharper altitude, restrained trust-the-reader concision, natural human peer cadence, and surface-appropriate pacing (for blog posts and conceptual introductions, opening wide on the reader's problem or workflow before pitching the product is stronger than dumping a launch command in paragraph one).
 
 ${ANCHORED_FOUR_PILLAR_RUBRIC}
 
@@ -392,7 +393,7 @@ ${guideSections}
 
 5-point graded pairwise margin scale (apply to each pillar and overall "margin"):
 - "A++" / "B++": Decisive win. Clearly stronger editorial craft, cleaner altitude, or avoids a concrete slop, grounding, or structural defect present in the other draft.
-- "A+" / "B+": Meaningful edge. Both drafts are solid, but one reads more naturally, lands its proof faster, or removes noticeable friction.
+- "A+" / "B+": Meaningful edge. Both drafts are solid, but one reads more naturally, trusts the reader with cleaner restraint, or removes noticeable friction.
 - "tie": Genuine coin-flip. Differences are purely stylistic or balanced tradeoffs with no clear reader advantage.
 
 Rules:
