@@ -8,7 +8,7 @@ import type {
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
-import { loadGuideFile, resolveRoleConfig } from "../workspace/config.js";
+import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import {
   appendSessionMessages,
@@ -166,16 +166,13 @@ export async function runZeroContextWriter(params: {
   const planPath = planRelPath ? path.resolve(params.repoRoot, planRelPath) : null;
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
 
-  const [planContent, existingDocRaw, exemplarContent, surfaceGuide] = await Promise.all([
+  const [planContent, existingDocRaw, exemplarContent, guides] = await Promise.all([
     planPath ? readTextIfExists(planPath) : Promise.resolve(null),
     readTextIfExists(targetPath),
     params.docConfig.exemplar
       ? readTextIfExists(path.resolve(params.repoRoot, params.docConfig.exemplar))
       : Promise.resolve(null),
-    loadGuideFile(
-      params.repoRoot,
-      params.config.guides?.surfaces?.[params.docConfig.surface],
-    ),
+    resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
   ]);
 
   const existingDoc = existingDocRaw ?? "";
@@ -284,7 +281,9 @@ export async function runZeroContextWriter(params: {
   }
 
   const systemPrompt = buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
-    surfaceGuide,
+    tasteGuide: guides.taste,
+    proseGuide: guides.prose,
+    surfaceGuide: guides.surface,
     allowCodeRead,
   });
 

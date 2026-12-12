@@ -5,6 +5,7 @@ import type { StaticScanOptions } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
   DocSurface,
+  GuidePathConfig,
   ModelOverrideOptions,
   ProserConfig,
   ProserLintConfig,
@@ -156,22 +157,149 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
   };
 }
 
+export function stripMarkdownFrontmatter(content: string): string {
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n+/.exec(content);
+  return (match ? content.slice(match[0].length) : content).trim();
+}
+
+function resolveGuidePath(repoRoot: string, guidePath: string): string {
+  const expanded = guidePath.startsWith("~/")
+    ? path.join(os.homedir(), guidePath.slice(2))
+    : guidePath;
+  return path.isAbsolute(expanded) ? expanded : path.resolve(repoRoot, expanded);
+}
+
+function normalizeGuidePaths(value?: GuidePathConfig): string[] {
+  if (!value) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
 export async function loadGuideFile(
   repoRoot: string,
   guidePath?: string,
 ): Promise<string | null> {
   if (!guidePath) return null;
-  const expanded = guidePath.startsWith("~/")
-    ? path.join(os.homedir(), guidePath.slice(2))
-    : guidePath;
-  const resolved = path.isAbsolute(expanded)
-    ? expanded
-    : path.resolve(repoRoot, expanded);
+  const resolved = resolveGuidePath(repoRoot, guidePath);
   const content = await readTextIfExists(resolved);
   if (content === null) {
     throw new Error(`Configured guide file not found: "${guidePath}" (resolved to ${resolved}).`);
   }
-  return content.trim();
+  return stripMarkdownFrontmatter(content);
+}
+
+export interface ResolvedLayeredGuides {
+  taste: string | null;
+  prose: string | null;
+  plan: string | null;
+  curator: string | null;
+  review: string | null;
+  surface: string | null;
+}
+
+async function loadLayeredSlot(params: {
+  repoRoot: string;
+  autoCandidates: string[];
+  explicitPaths: string[];
+}): Promise<string | null> {
+  const seen = new Set<string>();
+  const chunks: string[] = [];
+
+  for (const candidate of params.autoCandidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const raw = await readTextIfExists(resolved);
+    if (raw !== null) {
+      const cleaned = stripMarkdownFrontmatter(raw);
+      if (cleaned) chunks.push(cleaned);
+    }
+  }
+
+  for (const rawPath of params.explicitPaths) {
+    const resolved = resolveGuidePath(params.repoRoot, rawPath);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const raw = await readTextIfExists(resolved);
+    if (raw === null) {
+      throw new Error(`Configured guide file not found: "${rawPath}" (resolved to ${resolved}).`);
+    }
+    const cleaned = stripMarkdownFrontmatter(raw);
+    if (cleaned) chunks.push(cleaned);
+  }
+
+  return chunks.length > 0 ? chunks.join("\n\n") : null;
+}
+
+export async function resolveLayeredGuides(
+  repoRoot: string,
+  config: ProserConfig,
+  surface: DocSurface,
+  options?: { globalDir?: string },
+): Promise<ResolvedLayeredGuides> {
+  const globalDir = options?.globalDir ?? path.join(os.homedir(), ".config", "proser");
+  const proserDir = getProserDir(repoRoot);
+  const safeSurface = surface.replace(/[^a-zA-Z0-9_-]/g, "");
+
+  const autoNamed = (fileName: string): string[] => [
+    path.join(globalDir, fileName),
+    path.join(proserDir, fileName),
+    path.join(repoRoot, fileName),
+  ];
+
+  const surfaceCandidates = safeSurface
+    ? [
+        path.join(globalDir, "surfaces", `${safeSurface}.md`),
+        path.join(proserDir, "surfaces", `${safeSurface}.md`),
+      ]
+    : [];
+
+  const [taste, prose, plan, curator, review, surfaceGuide] = await Promise.all([
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("TASTE.md"),
+      explicitPaths: normalizeGuidePaths(config.guides?.taste),
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("PROSE.md"),
+      explicitPaths: normalizeGuidePaths(config.guides?.prose),
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("PLANS.md"),
+      explicitPaths: normalizeGuidePaths(config.guides?.plan),
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("CURATOR.md"),
+      explicitPaths: [
+        ...normalizeGuidePaths(config.guides?.curator),
+        ...normalizeGuidePaths(config.guides?.planner),
+      ],
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("REVIEW.md"),
+      explicitPaths: [
+        ...normalizeGuidePaths(config.guides?.review),
+        ...normalizeGuidePaths(config.guides?.coldReader),
+      ],
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: surfaceCandidates,
+      explicitPaths: normalizeGuidePaths(config.guides?.surfaces?.[surface]),
+    }),
+  ]);
+
+  return {
+    taste,
+    prose,
+    plan,
+    curator,
+    review,
+    surface: surfaceGuide,
+  };
 }
 
 export function resolvePlanLintOptions(

@@ -8,15 +8,15 @@ This specification defines the optional `<doc>.plan.md` brief conventions, role 
 
 A document plan is an optional, human-editable editorial brief owned by the Curator. Documents may keep a plan beside the doc, in `.proser/plans/`, in a gitignored ephemeral folder, or omit a plan file altogether and rely on Curator session memory plus `steerPrompt` and `background`.
 
-### Recommended freeform brief shape (non-binding by default)
+### Recommended freeform brief concepts (non-binding by default)
 
-When the Curator writes a brief and no custom `guides.plan` (`PLANS.md`) is configured, Proser recommends a lightweight structure:
+When the Curator writes a brief and no custom `PLANS.md` is configured, Proser teaches five core editorial decisions in terse bullet points (never long draft prose inside the plan) without mandating a fixed heading template:
 
-- **Reader and goal:** Who is arriving cold and what decision or task this page serves.
-- **Arc / sections:** High-level beat sequence, key takeaways, and proof artifacts (snippets, commands, tables).
-- **Explicit deferrals:** Topics intentionally kept off this page and where they link out.
-- **Preserved anchors:** Verbatim elements (logo HTML, legal/trademark footers, pinned snippets) that survive revisions unless explicitly removed.
-- **Voice notes & verified facts:** Concise register cues and user-facing verified behavior.
+- **Audience:** Who is arriving cold, what mental model they hold, and what question brings them here.
+- **Goal, purpose, and macro scope boundary:** The single job this document owns and what sits outside its scope. Keep scope cuts tight and purposeful; never turn them into an exhaustive laundry list of random things not to mention.
+- **Key takeaways (multi-granularity):** Concrete ideas the reader must walk away with for the whole document, for individual sections, or down to a specific paragraph or sentence beat where precision matters. State takeaways as terse ideas, not pre-baked prose.
+- **Intentional deferrals (beat-level):** Smaller, concrete details intentionally left off a specific beat (for example, local TLS setup or token generation beside a quickstart command) to tune beat-to-beat pacing and link handoffs without cluttering the prose.
+- **Preserved anchors & verified facts:** Pinned elements (logo HTML, legal/trademark footers, required snippets) and user-facing verified behavior.
 
 ### Plan hygiene rules (freeform by default, strict opt-in)
 
@@ -24,14 +24,18 @@ When the Curator writes a brief and no custom `guides.plan` (`PLANS.md`) is conf
 - **Opt-in strict checks (`lint` in `.proser/config.json`):** `requireFrontmatter`, `requireDefaultSections`, `forbidImperativeHeadings`, `requireCoreTakeaways`, `maxTakeawaysPerSection`, `forbidEmDash`, and `maxPlanLines` default to relaxed values so freeform briefs pass without ceremony, and can be enabled per repository when a stricter schema is desired.
 - **Output-prose checks (`lint.forbidEmDash`, `lint.bannedPatterns`):** Applied deterministically by the Static Scanner to the rendered `<doc>.md` (outside fenced code blocks) on every run.
 
-### Configurable guides (`Taste.md` and surface guides)
+### Named guidance files and composable layering
 
-Repositories and users customize editorial and writing taste via markdown files in `.proser/config.json` (or `~/.config/proser/config.json`):
+Each editorial concern has its own dedicated filename. Proser auto-discovers these files in deterministic precedence order (`~/.config/proser/<NAME>` -> `.proser/<NAME>` -> `<repo-root>/<NAME>` -> explicit paths in `guides.*`, supporting single paths or arrays), strips YAML frontmatter from external skill files, and composes layers cleanly:
 
-- `guides.surfaces.<surface>`: Primary style guide / `Taste.md` injected into the Writer system prompt for any built-in (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `release`) or custom (`blog`, `adr`, `launch`) surface.
-- `guides.plan`: Optional custom planning structure guide (`PLANS.md`) for the Curator.
-- `guides.planner`: Optional Curator editorial taste guide (altitude, curation criteria, deferral policy).
-- `guides.coldReader`: Optional rubric for the Blind Cold-Reader review pass.
+| Guidance file | Config key | Routed to | Purpose |
+| :--- | :--- | :--- | :--- |
+| **`TASTE.md`** | `guides.taste` | Curator + Writer | Shared brand/editorial taste: voice posture, audience assumptions, terminology, positioning instincts |
+| **`PROSE.md`** | `guides.prose` | Writer | Cross-surface prose craft and sentence/beat-to-beat rhythm guidance |
+| **`PLANS.md`** | `guides.plan` | Curator | Planning philosophy and brief structure (replaces built-in brief teaching when present) |
+| **`CURATOR.md`** | `guides.curator` (alias `guides.planner`) | Curator | Curation behavior, altitude discipline, pushback, and Writer rotation guidance |
+| **`surfaces/<surface>.md`** | `guides.surfaces.<surface>` | Writer | Surface-specific craft (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `blog`, `release`, or custom surfaces such as `writing-product-docs/SKILL.md`) |
+| **`REVIEW.md`** | `guides.review` (alias `guides.coldReader`) | Blind Cold-Reader | Cold-reader and beat-to-beat craft review rubric |
 
 ## 2. Role contracts
 
@@ -78,7 +82,7 @@ Repositories and users customize editorial and writing taste via markdown files 
 
 ### Role 3: Optional Review Passes (non-blocking by default)
 
-- **Blind Cold-Reader (`coldReader`):** Receives `<doc>.md` only (blind to brief, code, and chat history). Flags `blocking-friction`, `unearned-jargon`, `cadence-drop`, or `ok`.
+- **Blind Cold-Reader (`coldReader`):** Receives `<doc>.md` only (blind to brief, code, and chat history). Flags `blocking-friction`, `unearned-jargon`, `cadence-drop`, `dead-weight`, or `ok`.
 - **Factual Verifier (`verifier`):** Receives `<doc>.md`, `.scan.json`, `.facts.json`, and read-only repo tools. Checks stated claims, commands, flags, defaults, and links (`verified`, `stale`, `unshipped`, `broken-link`, `uncertain`) without critiquing voice.
 - **Non-blocking default:** `reviseDocument` records review verdicts in `.proser/verdicts/<doc-slug>.json` and returns them alongside `postScan.lintIssues` without auto-mutating `<doc>.md`. Setting `review.autoRepair: true` enables a single bounded factual repair cycle.
 

@@ -5,7 +5,7 @@ import type {
   LlmClient,
   ProserConfig,
 } from "../types.js";
-import { loadGuideFile, resolveRoleConfig } from "../workspace/config.js";
+import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import { buildColdReaderPrompt, extractJsonBlock } from "./prompts.js";
 
@@ -22,9 +22,10 @@ export async function runBlindColdReader(params: {
     throw new Error(`Target document not found at ${params.docConfig.target}.`);
   }
 
-  const coldReaderGuide = await loadGuideFile(
+  const guides = await resolveLayeredGuides(
     params.repoRoot,
-    params.config.guides?.coldReader,
+    params.config,
+    params.docConfig.surface,
   );
 
   // Strictly blind: receives ONLY the rendered document, zero tools, zero plan/code context.
@@ -34,7 +35,7 @@ export async function runBlindColdReader(params: {
     model: roleCfg.model,
     reasoning: roleCfg.reasoning,
     systemPrompt: buildColdReaderPrompt(params.docConfig.surface, {
-      coldReaderGuide,
+      reviewGuide: guides.review,
     }),
     messages: [
       {

@@ -23,11 +23,17 @@ export type WriterLifecycleMode = "continue" | "fresh_doc" | "fresh_section";
 
 export type LifecycleOverride = "continue" | "fresh" | "clean_slate" | "section";
 
+export type GuidePathConfig = string | string[];
+
 export interface ProserGuidesConfig {
-  plan?: string;
-  planner?: string;
-  coldReader?: string;
-  surfaces?: Record<string, string>;
+  taste?: GuidePathConfig;
+  prose?: GuidePathConfig;
+  plan?: GuidePathConfig;
+  curator?: GuidePathConfig;
+  planner?: GuidePathConfig;
+  review?: GuidePathConfig;
+  coldReader?: GuidePathConfig;
+  surfaces?: Record<string, GuidePathConfig>;
 }
 
 export interface ProserLintConfig {
@@ -174,6 +180,7 @@ export type ColdReadVerdictStatus =
   | "blocking-friction"
   | "unearned-jargon"
   | "cadence-drop"
+  | "dead-weight"
   | "ok";
 
 export interface ColdReadVerdict {

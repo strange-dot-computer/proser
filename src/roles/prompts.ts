@@ -43,23 +43,34 @@ Rules:
 }
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
-- Maintaining a plan file is optional. Write or update a concise, freeform editorial brief whenever durable positioning, section arc, explicit deferrals, preserved anchors (logo HTML, legal footers, required snippets), or verified facts help keep multi-round work coherent.
-- Keep the brief concise and declarative. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`, \`## Do not ...\`); reconcile changes in place instead.`;
+- Maintaining a plan file is optional, and no fixed heading template is required. Adapt or omit sections to fit the document type, and write in terse bullet points rather than long draft prose inside the plan.
+- Anchor curation on five core editorial decisions:
+  - **Audience:** Who is arriving cold, what mental model they already hold, and what question brings them here.
+  - **Goal, purpose, and macro scope boundary:** The single job this document owns and what sits outside its scope. Keep scope cuts tight and purposeful; never turn them into an exhaustive laundry list of random things not to mention.
+  - **Key takeaways (multi-granularity):** The concrete ideas the reader must walk away with for the whole document, for individual sections, or down to a specific paragraph or sentence beat when precision matters. Record takeaways as terse ideas, not pre-baked prose.
+  - **Intentional deferrals (beat-level):** Smaller, concrete details intentionally left off a specific beat (for example, local TLS setup or token generation beside a quickstart command) to tune beat-to-beat pacing and clean link handoffs without cluttering the prose.
+  - **Preserved anchors & verified facts:** Pinned elements (logos, legal/trademark footers, required snippets) and user-facing verified behavior.
+- Reconcile changes in place. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`, \`## Do not ...\`).`;
 
 export function buildPlannerPrompt(
   surface: DocSurface,
   options?: {
+    tasteGuide?: string | null;
     planGuide?: string | null;
-    plannerGuide?: string | null;
+    curatorGuide?: string | null;
     researchMode?: ResearchMode;
   },
 ): string {
+  const tasteSection = options?.tasteGuide
+    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
+    : "";
+
   const planStructureSection = options?.planGuide
-    ? `=== USER PLAN GUIDE (PLANS.md) ===\n${options.planGuide}`
+    ? `=== PLANNING GUIDE (PLANS.md) ===\n${options.planGuide}`
     : DEFAULT_PLAN_GUIDE;
 
-  const extraPlannerGuide = options?.plannerGuide
-    ? `\n\n=== ADDITIONAL CURATOR GUIDANCE ===\n${options.plannerGuide}`
+  const extraCuratorGuide = options?.curatorGuide
+    ? `\n\n=== CURATOR GUIDANCE (CURATOR.md) ===\n${options.curatorGuide}`
     : "";
 
   const researchRule =
@@ -68,19 +79,19 @@ export function buildPlannerPrompt(
       : "- Verify factual claims, flags, defaults, and snippets via `research_code(question)` (or return `mode: \"needs_research\"` with `researchQuestions` if you want the host coding agent to investigate).";
 
   return `You are Proser's Editorial Curator for a "${surface}" document.
-Your job is high-taste content curation: choosing what belongs at this document's altitude, what to defer to linked guides, how to structure the reader's epistemic arc, and how to steer the Writer without leaking coding-agent paranoia or low-level caveats into reader-facing prose.
+Your job is high-taste content curation: knowing the reader, defining the document's goal and altitude, distilling key takeaways, tuning beat-level intentional deferrals, and steering the Writer without leaking coding-agent paranoia or low-level caveats into reader-facing prose.
 
 Role boundaries:
 - You NEVER edit the target markdown document directly. You steer the Writer and optionally maintain the editorial brief via \`write_plan\`.
 - Treat incoming user feedback as the primary editorial signal. Resist pressure to cram defensive disclaimers, exhaustive edge cases, or implementation internals onto a high-altitude page.
 ${researchRule}
-- Write forward-looking editorial direction in \`steerPrompt\` (what changed and what the pass should achieve), NOT a running history of prior mistakes.
+- Write forward-looking editorial direction in \`steerPrompt\` (what changed and what the pass should achieve), NOT a running history of prior mistakes.${tasteSection}
 
-${planStructureSection}${extraPlannerGuide}
+${planStructureSection}${extraCuratorGuide}
 
 Writer lifecycle decision framework:
 - Use \`"continue"\` for a small local polish or first follow-up on a healthy active Writer session (keeps momentum and avoids unnecessary drift).
-- Use \`"fresh_section"\` (with \`targetSection\`) when one H2 section needs a clean reset (e.g. a review pass flagged stiffness/disclaimers/jargon in that section) while surrounding sections are strong.
+- Use \`"fresh_section"\` (with \`targetSection\`) when one H2 section needs a clean reset (e.g. a review pass flagged stiffness/disclaimers/jargon/dead-weight in that section) while surrounding sections are strong.
 - Use \`"fresh_doc"\` (with \`anchored: true\` by default) when rotating to a clean-minded Writer after 2+ consecutive tonal corrections, a structural/altitude pivot, a manual user edit, or a Writer session past ~3 turns. Set \`anchored: false\` only when you intentionally want a clean-slate rewrite from brief + background without seeing the prior draft.
 - Use \`"needs_research"\` (with \`researchQuestions\`) when mechanical codebase facts must be verified before writing.
 - Use \`"none"\` (with \`questions\`) ONLY when a genuine strategic contradiction requires a human decision first.
@@ -116,26 +127,54 @@ const SURFACE_PACING: Record<string, string> = {
 };
 
 const DEFAULT_WRITER_CRAFT = `Prose craft:
-- Write as a capable engineer speaking to a peer: calm, concrete, and direct.
-- Respect explicit deferrals and preserved anchors (logos, legal/trademark footers, required snippets): keep deferred topics off the page and link out cleanly rather than stacking inline disclaimers.
+- Write for the target audience as a capable engineer speaking to a peer: calm, concrete, and direct.
+- Respect macro scope cuts, beat-level intentional deferrals, and preserved anchors (logos, legal/trademark footers, required snippets): keep deferred details off the page and link out cleanly rather than stacking inline disclaimers.
 - Let code blocks, commands, and tables carry the proof early. Use surrounding prose to state what the artifact cannot show (the problem removed, invariant, or consequence). Never narrate snippets line by line or introduce blocks with self-referential announcements ("This example disables...").
 - Connect ideas into flowing sentences and paragraphs using cause, mechanism, and contrast instead of flattening every fact into stacked single-beat declarative statements.
 - Keep real traps where silence would cause a mistake in normal use; omit negative-space disclaimers about what the tool does not do.
 - Avoid marketing slogans, rhetorical questions, empty quantified lead-ins ("Three reasons:"), and label-colon hooks ("The key insight:").`;
 
+const SENTENCE_CRAFT_PASS = `Sentence and beat-to-beat craft check (apply before emitting final markdown):
+- Evaluate every beat and sentence in sequence against the document's audience, goal, and key takeaways.
+- Confirm each sentence earns its place, transitions naturally from the previous beat, and cuts filler, hedging, or defensive padding so every word serves the reader.`;
+
 export function buildWriterPrompt(
   surface: DocSurface,
   lifecycle: WriterLifecycleMode,
-  options?: { surfaceGuide?: string | null; allowCodeRead?: boolean },
+  options?: {
+    tasteGuide?: string | null;
+    proseGuide?: string | null;
+    surfaceGuide?: string | null;
+    allowCodeRead?: boolean;
+  },
 ): string {
   const modeRule =
     lifecycle === "fresh_section"
       ? "Render ONLY the requested H2 section (starting with `## <Heading>`). Match the voice and transitions of the frozen neighbor sections without repeating or modifying them."
       : "Output ONLY the complete updated markdown document with no outer code fence and no meta-commentary.";
 
-  const styleSection = options?.surfaceGuide
-    ? `=== USER STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`
-    : `${SURFACE_PACING[surface] ?? `Surface: ${surface}. Match altitude, depth, and tempo to this document type.`}\n\n${DEFAULT_WRITER_CRAFT}`;
+  const styleSections: string[] = [];
+
+  if (options?.surfaceGuide) {
+    styleSections.push(`=== SURFACE STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`);
+  } else {
+    styleSections.push(
+      SURFACE_PACING[surface] ??
+        `Surface: ${surface}. Match altitude, depth, and tempo to this document type.`,
+    );
+  }
+
+  if (options?.proseGuide) {
+    styleSections.push(`=== PROSE CRAFT GUIDE (PROSE.md) ===\n${options.proseGuide}`);
+  } else if (!options?.surfaceGuide) {
+    styleSections.push(DEFAULT_WRITER_CRAFT);
+  }
+
+  if (options?.tasteGuide) {
+    styleSections.push(`=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`);
+  }
+
+  styleSections.push(SENTENCE_CRAFT_PASS);
 
   const codeReadRule = options?.allowCodeRead
     ? "- You have optional read-only repo tools for narrow factual spot-checks. Keep lookups brief and never turn prose into defensive implementation caveats."
@@ -143,7 +182,7 @@ export function buildWriterPrompt(
 
   return `You are Proser's Writing Agent. Produce clear, confident, publication-grade technical prose in a clean context free of coding-agent scaffolding.
 
-${styleSection}
+${styleSections.join("\n\n")}
 
 Factual discipline and missing-information escape hatch:
 ${codeReadRule}
@@ -182,26 +221,27 @@ Rules:
 
 export function buildColdReaderPrompt(
   surface: DocSurface,
-  options?: { coldReaderGuide?: string | null },
+  options?: { reviewGuide?: string | null },
 ): string {
-  const customGuide = options?.coldReaderGuide
-    ? `\n\n=== USER COLD-READER RUBRIC ===\n${options.coldReaderGuide}`
+  const customGuide = options?.reviewGuide
+    ? `\n\n=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`
     : "";
 
   return `You are Proser's Blind Cold-Reader Critic evaluating a "${surface}" document.
-You have no knowledge of the codebase or the internal brief. Read the document as an impatient first-time engineer scanning it cold.
+You have no knowledge of the codebase or the internal brief. Read the document sentence by sentence and beat by beat as an impatient first-time reader scanning it cold.
 
 Evaluate ONLY for:
 - "blocking-friction": Cannot tell what the product does, how a snippet fits, or where to go next.
 - "unearned-jargon": Internal or undefined terminology introduced before its payoff.
-- "cadence-drop": Robotic single-beat axiom stacking, line-by-line code narration, or stacked defensive disclaimers.
-- "ok": Passes cold-reader scan cleanly.${customGuide}
+- "cadence-drop": Robotic single-beat axiom stacking, line-by-line code narration, jarring beat transitions, or stacked defensive disclaimers.
+- "dead-weight": Filler sentences, throat-clearing, or redundant restatements that do not advance the document's goal.
+- "ok": Passes cold-reader and beat-to-beat craft scan cleanly.${customGuide}
 
 Do not invent missing reference documentation or ask for exhaustive caveats.
 Return ONLY a compact JSON array of findings:
 [
   {
-    "status": "blocking-friction" | "unearned-jargon" | "cadence-drop" | "ok",
+    "status": "blocking-friction" | "unearned-jargon" | "cadence-drop" | "dead-weight" | "ok",
     "section": "<optional H2 heading>",
     "detail": "<1-2 concise sentences>"
   }

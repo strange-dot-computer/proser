@@ -11,7 +11,7 @@ import type {
   ScanSnapshot,
 } from "../types.js";
 import {
-  loadGuideFile,
+  resolveLayeredGuides,
   resolvePlanLintOptions,
   resolveRoleConfig,
 } from "../workspace/config.js";
@@ -114,10 +114,11 @@ export async function runEditorialPlanner(params: {
   const planRelPath = params.docConfig.plan ?? `.proser/plans/${params.docSlug}.plan.md`;
   const planPath = path.resolve(params.repoRoot, planRelPath);
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
-  const [planGuide, plannerGuide] = await Promise.all([
-    loadGuideFile(params.repoRoot, params.config.guides?.plan),
-    loadGuideFile(params.repoRoot, params.config.guides?.planner),
-  ]);
+  const guides = await resolveLayeredGuides(
+    params.repoRoot,
+    params.config,
+    params.docConfig.surface,
+  );
   const lintOptions = resolvePlanLintOptions(params.config, params.docConfig.surface);
   const tools = buildPlannerTools(params.researchMode);
 
@@ -144,8 +145,9 @@ export async function runEditorialPlanner(params: {
       model: roleCfg.model,
       reasoning: roleCfg.reasoning,
       systemPrompt: buildPlannerPrompt(params.docConfig.surface, {
-        planGuide,
-        plannerGuide,
+        tasteGuide: guides.taste,
+        planGuide: guides.plan,
+        curatorGuide: guides.curator,
         researchMode: params.researchMode,
       }),
       messages: allMessages,

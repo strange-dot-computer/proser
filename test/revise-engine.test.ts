@@ -469,4 +469,70 @@ describe("Proser v0.2 writing harness engine", () => {
       ).rejects.toThrow(DocLockError);
     });
   });
+
+  it("routes TASTE.md to both Curator and Writer while keeping PLANS.md/CURATOR.md, PROSE.md, and REVIEW.md role-scoped", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(path.join(repo, "TASTE.md"), "SHARED_TASTE_TOKEN: direct engineering voice.", "utf8");
+    await writeFile(path.join(repo, "PROSE.md"), "WRITER_PROSE_TOKEN: vary sentence cadence.", "utf8");
+    await writeFile(path.join(repo, "PLANS.md"), "CURATOR_PLAN_TOKEN: terse bullets only.", "utf8");
+    await writeFile(path.join(repo, "CURATOR.md"), "CURATOR_RULE_TOKEN: reject laundry lists.", "utf8");
+    await writeFile(path.join(repo, "REVIEW.md"), "COLD_REVIEW_TOKEN: catch dead weight.", "utf8");
+
+    const captured: LlmRequest[] = [];
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        captured.push(req);
+        if (req.role === "planner") {
+          return {
+            text: JSON.stringify({
+              mode: "fresh_doc",
+              steerPrompt: "Draft README.",
+              summary: "Draft.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        if (req.role === "writer") {
+          return {
+            text: "# Demo\n\nCrisp prose.\n",
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: JSON.stringify([{ status: "ok", detail: "Tight prose." }]),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Draft README",
+      runColdRead: true,
+      llm: fakeLlm,
+    });
+
+    const plannerReq = captured.find((r) => r.role === "planner")!;
+    const writerReq = captured.find((r) => r.role === "writer")!;
+    const coldReq = captured.find((r) => r.role === "coldReader")!;
+
+    expect(plannerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
+    expect(plannerReq.systemPrompt).toContain("CURATOR_PLAN_TOKEN");
+    expect(plannerReq.systemPrompt).toContain("CURATOR_RULE_TOKEN");
+    expect(plannerReq.systemPrompt).not.toContain("WRITER_PROSE_TOKEN");
+    expect(plannerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
+
+    expect(writerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
+    expect(writerReq.systemPrompt).toContain("WRITER_PROSE_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("CURATOR_RULE_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
+
+    expect(coldReq.systemPrompt).toContain("COLD_REVIEW_TOKEN");
+    expect(coldReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+  });
 });
