@@ -1,4 +1,4 @@
-import type { LlmClient, ModelOverrideOptions, PeerDocManifest } from "../types.js";
+import type { LlmClient, LlmMessage, ModelOverrideOptions, PeerDocManifest } from "../types.js";
 
 export type CorpusRepo = "verdict" | "Protorip" | "PuddleDB";
 export type TranscriptSource = "codex" | "antigravity" | "pi";
@@ -217,4 +217,26 @@ export interface LoadEvalFixturesOptions {
 export interface LoadCalibrationPairsOptions {
   split?: EvalSplit;
   repo?: CorpusRepo;
+}
+
+export const EVAL_VARIANTS = [
+  "v0_raw_model", "v1_v02_writer", "v2_compressed_reviewer",
+  "v3_fork_fresh_pairwise", "v4_shadow_rubric", "v4_shadow_in_writer",
+] as const;
+
+export type EvalVariantId = typeof EVAL_VARIANTS[number];
+
+export interface EvalModel {
+  provider: string;
+  model: string;
+  family?: string;
+}
+
+export interface EvalDraft {
+  markdown: string;
+  generatorModels: EvalModel[];
+  forkFresh?: { fork: string; fresh: string; collapsed?: boolean };
+  triage?: { predictedTags: string[]; actualTags: string[] };
+  converged?: boolean;
+  writerSession?: LlmMessage[];
 }
