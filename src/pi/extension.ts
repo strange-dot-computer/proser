@@ -27,6 +27,12 @@ import {
   type PiClassifierResultLike,
   type ToolCallEventLike,
 } from "./intent-guard.js";
+import {
+  buildRecalibrationHandoff,
+  parseRecalibrateArgs,
+  shouldSuggestRecalibration,
+  type RecalibrationMode,
+} from "../roles/recalibrator.js";
 import { runZeroContextWriter } from "../roles/writer.js";
 import { listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
@@ -162,12 +168,39 @@ function readWorkspaceSession(entries: readonly PiSessionEntryLike[]): Partial<W
   return fallback ?? {};
 }
 
+export interface PiSessionBeforeCompactEventLike {
+  preparation?: {
+    messagesToSummarize?: readonly unknown[];
+    turnPrefixMessages?: readonly unknown[];
+    previousSummary?: string;
+    tokensBefore?: number;
+    firstKeptEntryId?: string;
+  };
+  branchEntries?: readonly PiSessionEntryLike[];
+  customInstructions?: string;
+  reason?: "manual" | "threshold" | "overflow";
+  willRetry?: boolean;
+  signal?: AbortSignal;
+}
+
 export interface PiExtensionContextLike {
   cwd: string;
   sessionManager?: { getBranch(): readonly PiSessionEntryLike[] };
   signal?: AbortSignal;
   model?: PiModelLike;
   modelRegistry?: PiModelRegistryLike;
+  getContextUsage?: () =>
+    | {
+        tokens?: number | null;
+        contextWindow?: number;
+        percent?: number | null;
+      }
+    | undefined;
+  compact?: (options?: {
+    customInstructions?: string;
+    onComplete?: (result?: unknown) => void;
+    onError?: (error: Error) => void;
+  }) => void;
   ui?: {
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
     setStatus?: (id: string, text: string | undefined) => void;
@@ -596,9 +629,72 @@ export function registerProserPiExtension(
   let repoRootOverride = defaultRepoRoot;
   let focusedDoc = defaultDoc;
   let paseoEnabledOverride = defaultPaseoEnabled;
+  let pendingRecalibration: { mode: RecalibrationMode; userNote?: string } | null = null;
+  let lastRecalibrationSuggestion: string | null = null;
 
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
     path.resolve(repoRootOverride ?? ctx.cwd);
+
+  const loadShadowRubricText = async (repoRoot: string): Promise<string | null> => {
+    const md = await readTextIfExists(path.join(repoRoot, ".proser", "shadow-rubric.md"));
+    if (md && md.trim()) return md;
+    const json = await readTextIfExists(path.join(repoRoot, ".proser", "shadow-rubric.json"));
+    if (json && json.trim()) return json;
+    return null;
+  };
+
+  const runEditorialRecalibration = async (
+    ctx: PiExtensionContextLike,
+    params: {
+      transcript: readonly unknown[];
+      mode: RecalibrationMode;
+      userNote?: string;
+      previousSummary?: string;
+    },
+  ) => {
+    const { repoRoot, config } = await resolveWorkspace(ctx);
+    const focusedResolved = focusedDoc ? resolveDocEntry(config, focusedDoc) : undefined;
+    const planRel = focusedResolved
+      ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
+      : undefined;
+
+    const [docContent, planContent, shadowRubric] = await Promise.all([
+      focusedResolved
+        ? readTextIfExists(resolveSafeRepoFile(repoRoot, focusedResolved.entry.target))
+        : Promise.resolve(null),
+      planRel
+        ? readTextIfExists(resolveSafeRepoFile(repoRoot, planRel))
+        : Promise.resolve(null),
+      loadShadowRubricText(repoRoot),
+    ]);
+
+    return buildRecalibrationHandoff({
+      transcript: params.transcript,
+      targetDoc: focusedResolved
+        ? {
+            path: focusedResolved.entry.target,
+            absolutePath: path.resolve(repoRoot, focusedResolved.entry.target),
+            slug: focusedResolved.slug,
+            surface: focusedResolved.entry.surface,
+            content: docContent,
+          }
+        : undefined,
+      plan: planRel
+        ? {
+            path: planRel,
+            content: planContent,
+          }
+        : undefined,
+      shadowRubric,
+      mode: params.mode,
+      userNote: params.userNote,
+      previousSummary: params.previousSummary,
+      llm: getLlm(ctx),
+      config,
+      repoRoot,
+      docSlug: focusedResolved?.slug ?? "workspace",
+    });
+  };
 
   const persistWorkspace = (ctx: PiExtensionContextLike) => {
     pi.appendEntry?.(WORKSPACE_SESSION_ENTRY, {
@@ -699,10 +795,63 @@ export function registerProserPiExtension(
     repoRootOverride = saved.repoRoot ?? defaultRepoRoot;
     focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
     paseoEnabledOverride = saved.paseoEnabled === null ? undefined : saved.paseoEnabled ?? defaultPaseoEnabled;
+    pendingRecalibration = null;
+    lastRecalibrationSuggestion = null;
     const { config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
+  });
+
+  pi.on("session_before_compact", async (event: PiSessionBeforeCompactEventLike, ctx) => {
+    const pending = pendingRecalibration;
+    pendingRecalibration = null;
+
+    const mode: RecalibrationMode = pending?.mode ?? "diagnostic";
+    const userNote = pending?.userNote ?? event.customInstructions?.trim() ?? undefined;
+    const preparedMessages = [
+      ...(event.preparation?.turnPrefixMessages ?? []),
+      ...(event.preparation?.messagesToSummarize ?? []),
+    ];
+    const transcript =
+      preparedMessages.length > 0
+        ? preparedMessages
+        : (event.branchEntries ?? ctx.sessionManager?.getBranch() ?? []);
+
+    try {
+      const result = await runEditorialRecalibration(ctx, {
+        transcript,
+        mode,
+        userNote,
+        previousSummary: event.preparation?.previousSummary,
+      });
+      const savedLabel = result.relativeHandoffPath ?? result.handoffPath ?? "handoff";
+      ctx.ui?.notify?.(
+        `Editorial recalibration (${result.mode}, ~${result.estimatedTokens} tokens) saved to ${savedLabel}`,
+        "info",
+      );
+      return {
+        compaction: {
+          summary: result.handoff,
+          firstKeptEntryId: event.preparation?.firstKeptEntryId ?? "",
+          tokensBefore: event.preparation?.tokensBefore ?? 0,
+          details: {
+            source: "proser-recalibrator",
+            mode: result.mode,
+            handoffPath: result.handoffPath,
+            relativeHandoffPath: result.relativeHandoffPath,
+            estimatedTokens: result.estimatedTokens,
+          },
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.ui?.notify?.(
+        `Proser editorial recalibration failed (${message}); falling back to default compaction.`,
+        "warning",
+      );
+      return undefined;
+    }
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -751,6 +900,24 @@ export function registerProserPiExtension(
       if (docs.length > 25) {
         summaryLines.push(`- ... (${docs.length - 25} more; call proser_list_docs to inspect)`);
       }
+    }
+
+    const contextTokens = ctx.getContextUsage?.()?.tokens ?? undefined;
+    const consecutiveTonalRevisions = focusedResolved
+      ? (state.docs[focusedResolved.slug]?.consecutiveTonalRevisions ?? 0)
+      : docs.reduce((max, d) => Math.max(max, d.consecutiveTonalRevisions), 0);
+    const recalibrationSuggestion = shouldSuggestRecalibration({
+      contextTokens,
+      consecutiveTonalRevisions,
+    });
+    if (recalibrationSuggestion) {
+      summaryLines.push(`recalibrationSuggestion: ${recalibrationSuggestion}`);
+      if (recalibrationSuggestion !== lastRecalibrationSuggestion) {
+        lastRecalibrationSuggestion = recalibrationSuggestion;
+        ctx.ui?.notify?.(recalibrationSuggestion, "info");
+      }
+    } else {
+      lastRecalibrationSuggestion = null;
     }
 
     const focusedPlanPath = focusedResolved
@@ -1663,6 +1830,46 @@ export function registerProserPiExtension(
           ? `Run proser_critique_doc (mode: 'editorial', doc: '${docArg}') and share your candid reaction before making any edits.`
           : "Run proser_critique_doc (mode: 'editorial') on the document we're discussing and share your candid reaction before making any edits.",
       );
+    },
+  });
+
+  pi.registerCommand("proser-recalibrate", {
+    description:
+      "Distill locked invariants and session traps into a fresh-eyes Curator handoff (/proser-recalibrate [--neutral|--diagnostic] [note])",
+    async handler(args, ctx) {
+      const { mode, userNote } = parseRecalibrateArgs(args);
+
+      if (ctx.compact) {
+        pendingRecalibration = { mode, userNote };
+        ctx.compact({
+          ...(userNote ? { customInstructions: userNote } : {}),
+          onComplete: () => {
+            pendingRecalibration = null;
+          },
+          onError: (error) => {
+            pendingRecalibration = null;
+            ctx.ui?.notify?.(`Recalibration compaction failed: ${error.message}`, "error");
+          },
+        });
+        return;
+      }
+
+      try {
+        const transcript = ctx.sessionManager?.getBranch() ?? [];
+        const result = await runEditorialRecalibration(ctx, {
+          transcript,
+          mode,
+          userNote,
+        });
+        const savedLabel = result.relativeHandoffPath ?? result.handoffPath ?? "handoff";
+        ctx.ui?.notify?.(
+          `Editorial recalibration (${result.mode}, ~${result.estimatedTokens} tokens) saved to ${savedLabel}`,
+          "info",
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.ui?.notify?.(`Editorial recalibration failed: ${message}`, "error");
+      }
     },
   });
 
