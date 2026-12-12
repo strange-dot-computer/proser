@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -52,7 +52,7 @@ import {
   resolveStaticScanOptions,
   slugifyDoc,
 } from "../workspace/config.js";
-import { createSimpleDiff, fileExists, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import { fileExists, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
 export interface PiToolResult {
@@ -121,8 +121,50 @@ export interface PiModelRegistryLike {
   ): { result(): Promise<AssistantMessage> };
 }
 
+interface PiSessionEntryLike {
+  type: string;
+  customType?: string;
+  data?: unknown;
+  message?: unknown;
+}
+
+interface WorkspaceSessionState {
+  repoRoot: string;
+  focusedDoc: string | null;
+  paseoEnabled: boolean | null;
+}
+
+const WORKSPACE_SESSION_ENTRY = "proser:workspace";
+
+function readWorkspaceSession(entries: readonly PiSessionEntryLike[]): Partial<WorkspaceSessionState> {
+  let fallback: Partial<WorkspaceSessionState> | undefined;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === "custom" && entry.customType === WORKSPACE_SESSION_ENTRY) {
+      const data = entry.data as Partial<WorkspaceSessionState> | undefined;
+      if (typeof data?.repoRoot === "string" && path.isAbsolute(data.repoRoot)) {
+        return data;
+      }
+    }
+    if (!fallback && entry.type === "message") {
+      const message = entry.message as {
+        role?: string;
+        toolName?: string;
+        details?: { ok?: boolean; workspaceRoot?: string };
+      } | undefined;
+      const details = message?.details;
+      if (message?.role === "toolResult" && message.toolName === "proser_set_workspace" &&
+          details?.ok && typeof details.workspaceRoot === "string" && path.isAbsolute(details.workspaceRoot)) {
+        fallback = { repoRoot: details.workspaceRoot, focusedDoc: null };
+      }
+    }
+  }
+  return fallback ?? {};
+}
+
 export interface PiExtensionContextLike {
   cwd: string;
+  sessionManager?: { getBranch(): readonly PiSessionEntryLike[] };
   signal?: AbortSignal;
   model?: PiModelLike;
   modelRegistry?: PiModelRegistryLike;
@@ -139,6 +181,7 @@ export interface PiExtensionApiLike {
   setActiveTools: (names: string[]) => void;
   getActiveTools: () => string[];
   sendUserMessage?: (content: string) => void;
+  appendEntry?: (customType: string, data: WorkspaceSessionState) => void;
 }
 
 export interface ProserPiExtensionOptions {
@@ -171,6 +214,7 @@ const CORE_PROSER_TOOLS = [
   "proser_set_workspace",
   "proser_read_plan",
   "proser_write_plan",
+  "proser_update_guide",
   "proser_investigate_code",
   "proser_dispatch_writer",
   "proser_critique_doc",
@@ -183,6 +227,8 @@ const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "review.md",
   "plans.md",
 ]);
+
+const EDITORIAL_GUIDE_PATH = /^(?:(?:TASTE|WRITER|REVIEW|CURATOR|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
 
 export interface WorkspaceDocSummary {
   path: string;
@@ -537,18 +583,37 @@ export function registerProserPiExtension(
   options?: ProserPiExtensionOptions,
 ): void {
   const fallbackClient = new PiAiClient();
-  let repoRootOverride: string | undefined =
+  const defaultRepoRoot =
     options?.defaultRepoRoot?.trim() || process.env.PROSER_REPO_ROOT?.trim() || undefined;
-  let focusedDoc: string | undefined =
+  const defaultDoc =
     options?.defaultDoc?.trim() || process.env.PROSER_DOC?.trim() || undefined;
-  let paseoEnabledOverride: boolean | undefined =
+  const defaultPaseoEnabled =
     options?.enablePaseo ??
     (process.env.PROSER_ENABLE_PASEO === "1" || process.env.PROSER_ENABLE_PASEO === "true"
       ? true
       : undefined);
 
+  let repoRootOverride = defaultRepoRoot;
+  let focusedDoc = defaultDoc;
+  let paseoEnabledOverride = defaultPaseoEnabled;
+
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
     path.resolve(repoRootOverride ?? ctx.cwd);
+
+  const persistWorkspace = (ctx: PiExtensionContextLike) => {
+    pi.appendEntry?.(WORKSPACE_SESSION_ENTRY, {
+      repoRoot: getRepoRoot(ctx),
+      focusedDoc: focusedDoc ?? null,
+      paseoEnabled: paseoEnabledOverride ?? null,
+    });
+  };
+
+  const describeWorkspace = async (repoRoot: string): Promise<string> => {
+    const exec = options?.execOverride ?? defaultGitExec;
+    const branch = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoRoot })
+      .then(({ stdout }) => stdout.trim() || "unknown", () => "unknown");
+    return `[workspace: ${repoRoot} @ ${branch}]`;
+  };
 
   const resolveWorkspace = async (ctx: PiExtensionContextLike) => {
     const repoRoot = getRepoRoot(ctx);
@@ -630,6 +695,10 @@ export function registerProserPiExtension(
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    const saved = readWorkspaceSession(ctx.sessionManager?.getBranch() ?? []);
+    repoRootOverride = saved.repoRoot ?? defaultRepoRoot;
+    focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
+    paseoEnabledOverride = saved.paseoEnabled === null ? undefined : saved.paseoEnabled ?? defaultPaseoEnabled;
     const { config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
@@ -652,6 +721,9 @@ export function registerProserPiExtension(
     const availableModels = getAvailablePiModelIds(ctx);
     const summaryLines: string[] = [
       `workspaceRoot: ${repoRoot}`,
+      ...(repoRoot !== path.resolve(ctx.cwd) ? [
+        `Native Pi tools run from ${ctx.cwd}. Pass absolute paths under ${repoRoot} to read and navigation tools, and run shell commands from that directory.`,
+      ] : []),
       `mode: ${focusedResolved ? `focused (${focusedResolved.entry.target}, multi-doc enabled)` : "workspace-wide (multi-doc)"}`,
       `activeSessionModel: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "configured via .proser/config.json"}`,
       ...(availableModels.length > 0
@@ -707,6 +779,11 @@ export function registerProserPiExtension(
     parameters: {
       type: "object",
       properties: {
+        format: {
+          type: "string",
+          enum: ["table", "json"],
+          description: "Use JSON for full document records. Defaults to a compact table.",
+        },
         directory: {
           type: "string",
           description: "Optional repo-relative subdirectory to filter (e.g. docs).",
@@ -718,13 +795,26 @@ export function registerProserPiExtension(
       const state = await loadState(repoRoot);
       const directory = typeof params.directory === "string" ? params.directory.trim() : undefined;
       const docs = await discoverWorkspaceDocs(repoRoot, config, state, directory || undefined);
-      const text =
-        docs.length === 0
-          ? "(no markdown docs found)"
-          : JSON.stringify(docs, null, 2);
+      if (params.format === "json") {
+        return { content: [{ type: "text", text: JSON.stringify(docs) }], details: { docs } };
+      }
+      const tsvCell = (value: string) => value.replace(/[\r\n\t]/g, " ");
+      const rows = docs.map((doc) => [
+        tsvCell(doc.path),
+        doc.surface,
+        doc.planExists ? "yes" : "no",
+        doc.writerTurnCount,
+        tsvCell([
+          ...(doc.manualEditSinceLastWrite ? ["manual-edit"] : []),
+          ...doc.lastReviewFlags,
+        ].join(",") || "-"),
+      ].join("\t"));
       return {
-        content: [{ type: "text", text }],
-        details: { docs },
+        content: [{
+          type: "text",
+          text: rows.length ? ["path\tsurface\tbrief\twriterTurns\tflags", ...rows].join("\n") : "(no markdown docs found)",
+        }],
+        details: { docCount: docs.length },
       };
     },
   });
@@ -820,7 +910,7 @@ export function registerProserPiExtension(
       const branch = await safeRun(["rev-parse", "--abbrev-ref", "HEAD"]);
       if (branch === null) {
         return {
-          content: [{ type: "text", text: "(git status/diff unavailable: not a git repository)" }],
+          content: [{ type: "text", text: `[workspace: ${repoRoot} @ unknown]\nGit status and diff are unavailable.` }],
           details: { available: false },
         };
       }
@@ -836,7 +926,7 @@ export function registerProserPiExtension(
 
       const diffPathspecLabel = diffPathspecs.join(", ");
       const sections = [
-        `Branch: ${branch}`,
+        `[workspace: ${repoRoot} @ ${branch || "unknown"}]`,
         `Status:\n${status || "(clean working tree)"}`,
         `Markdown diff (${staged ? "staged" : "working tree"}, pathspec=${diffPathspecLabel}):\n${diffText || "(no markdown diff)"}`,
       ];
@@ -890,6 +980,7 @@ export function registerProserPiExtension(
 
       repoRootOverride = resolved;
       focusedDoc = undefined;
+      persistWorkspace(ctx);
       const { config, paseoEnabled } = await resolveWorkspace(ctx);
       syncActiveTools(paseoEnabled);
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
@@ -993,10 +1084,80 @@ export function registerProserPiExtension(
           details: { valid: false, errors: lint.errors },
         };
       }
-      await writeFileAtomic(path.resolve(target.repoRoot, planRel), `${content.trimEnd()}\n`);
+      const absolutePath = path.resolve(target.repoRoot, planRel);
+      await writeFileAtomic(absolutePath, `${content.trimEnd()}\n`);
+      const workspace = await describeWorkspace(target.repoRoot);
       return {
-        content: [{ type: "text", text: `Updated editorial brief at ${planRel}.` }],
-        details: { valid: true, planPath: planRel },
+        content: [{ type: "text", text: `${workspace}\nUpdated editorial brief at ${absolutePath}.` }],
+        details: { valid: true, planPath: planRel, absolutePath },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "proser_update_guide",
+    label: "Update Editorial Guide",
+    description: "Replace a repository editorial guide under .proser with the complete markdown content.",
+    parameters: {
+      type: "object",
+      properties: {
+        file: {
+          type: "string",
+          description: "TASTE.md, WRITER.md, REVIEW.md, CURATOR.md, PLANS.md, or surfaces/<name>.md.",
+          pattern: EDITORIAL_GUIDE_PATH.source,
+        },
+        content: { type: "string", description: "Complete markdown content of the guide." },
+      },
+      required: ["file", "content"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { file, content } = params;
+      const reject = (text: string) => ({
+        content: [{ type: "text" as const, text }],
+        details: { ok: false },
+      });
+      if (typeof file !== "string" || !EDITORIAL_GUIDE_PATH.test(file)) {
+        return reject("Choose a named editorial guide or a surfaces/<name>.md file.");
+      }
+      if (typeof content !== "string") return reject("Provide the full guide as markdown.");
+
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const guideRoot = path.join(repoRoot, ".proser");
+      const absolutePath = path.join(guideRoot, file);
+      if (Object.values(config.docs).some((doc) => path.resolve(repoRoot, doc.target) === absolutePath)) {
+        return reject("The requested guide path is registered as a target document.");
+      }
+
+      const lint = lintPlan(content.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"), {
+        forbidEmDash: resolveStaticScanOptions(config).forbidEmDash,
+      });
+      if (!lint.valid) return reject(lint.errors.map((issue) => issue.message).join("\n"));
+
+      const parent = path.dirname(absolutePath);
+      const directories = parent === guideRoot ? [guideRoot] : [guideRoot, parent];
+      for (const directory of directories) {
+        const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (info && !info.isDirectory()) return reject(`Guide directory must be a real directory: ${directory}`);
+      }
+
+      const warnings: string[] = [];
+      if (file.startsWith("surfaces/")) {
+        if (content.trimEnd().split("\n").length > 40) {
+          warnings.push("This surface guide exceeds 40 lines. Keep guidance short enough to reuse across documents.");
+        }
+        const stepHeadings = content.match(/^ {0,3}#{1,6}\s+(?:step\s+)?\d+[.):]?\s+/gim);
+        if ((stepHeadings?.length ?? 0) >= 3) {
+          warnings.push("This surface guide prescribes a sequence of sections. Prefer guidance that fits more than one document.");
+        }
+      }
+
+      await writeFileAtomic(absolutePath, `${content.trimEnd()}\n`);
+      return {
+        content: [{ type: "text", text: [`Updated editorial guide at ${absolutePath}.`, ...warnings].join("\n") }],
+        details: { ok: true, absolutePath, warnings },
       };
     },
   });
@@ -1235,15 +1396,17 @@ export function registerProserPiExtension(
         llm: getLlm(ctx),
       });
 
+      const workspace = await describeWorkspace(repoRoot);
+      const absolutePath = path.resolve(repoRoot, entry.target);
       if (compiled.status === "needs_info") {
         return {
           content: [
             {
               type: "text",
-              text: `Writer flagged blocking missing information (did not modify ${entry.target}):\n${JSON.stringify(compiled.gaps, null, 2)}`,
+              text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(compiled.gaps, null, 2)}`,
             },
           ],
-          details: { status: "needs_info", gaps: compiled.gaps },
+          details: { status: "needs_info", absolutePath, gaps: compiled.gaps },
         };
       }
 
@@ -1261,16 +1424,15 @@ export function registerProserPiExtension(
         await saveState(repoRoot, state);
       }
 
-      const diff = createSimpleDiff(compiled.before, compiled.after, entry.target);
       const summary = [
-        `Updated ${entry.target} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
+        workspace,
+        `Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
         postScan.lintIssues.length > 0
           ? `Static scan lint issues:\n${JSON.stringify(postScan.lintIssues, null, 2)}`
           : "Static scan: 0 issues.",
         compiled.gaps.length > 0
           ? `Advisory Writer gaps:\n${JSON.stringify(compiled.gaps, null, 2)}`
           : "",
-        diff ? `\nDiff:\n${diff}` : "",
       ]
         .filter(Boolean)
         .join("\n");
@@ -1280,6 +1442,7 @@ export function registerProserPiExtension(
         details: {
           status: "ok",
           target: entry.target,
+          absolutePath,
           lifecycle: compiled.lifecycle,
           turnCount: compiled.turnCount,
           lintIssues: postScan.lintIssues,
@@ -1395,6 +1558,7 @@ export function registerProserPiExtension(
       }
       repoRootOverride = resolved;
       focusedDoc = undefined;
+      persistWorkspace(ctx);
       const { paseoEnabled } = await resolveWorkspace(ctx);
       syncActiveTools(paseoEnabled);
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
@@ -1420,11 +1584,13 @@ export function registerProserPiExtension(
       }
       if (next.toLowerCase() === "clear" || next.toLowerCase() === "none") {
         focusedDoc = undefined;
+        persistWorkspace(ctx);
         ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
         ctx.ui?.notify?.("Cleared pinned doc. Proser is now in workspace-wide multi-doc mode.", "info");
         return;
       }
       focusedDoc = next;
+      persistWorkspace(ctx);
       const { entry } = resolveDocEntry(config, next);
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, entry.target));
       ctx.ui?.notify?.(`Pinned default Proser doc to ${entry.target}`, "info");
@@ -1443,6 +1609,7 @@ export function registerProserPiExtension(
         const { paseoEnabled } = await resolveWorkspace(ctx);
         paseoEnabledOverride = !paseoEnabled;
       }
+      persistWorkspace(ctx);
       const { config, paseoEnabled } = await resolveWorkspace(ctx);
       syncActiveTools(paseoEnabled);
       const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
