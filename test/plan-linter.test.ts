@@ -18,11 +18,11 @@ target_length: concise
 - **Lead capability or problem:** Drop-in self-hosted buf registry backed by one object bucket.
 - **Primary payoff:** Zero database maintenance and fast upstream caching.
 
-## Narrative arc and Core Truths
+## Narrative arc and Core Takeaways
 
 ### Drop-in buf compatibility
 - **Reader question:** Do I have to change my buf workflow?
-- **Core truths:**
+- **Core takeaways:**
   - Standard buf push and buf dep update work without client patches.
   - Upstream modules cache locally on first read.
 - **Proof artifact:** buf.yaml snippet
@@ -30,7 +30,7 @@ target_length: concise
 
 ### One container, one bucket
 - **Reader question:** What infrastructure do I need to run it?
-- **Core truths:**
+- **Core takeaways:**
   - A single stateless container serves reads and writes.
   - S3-compatible object storage holds all module state.
 - **Proof artifact:** docker run snippet
@@ -38,6 +38,9 @@ target_length: concise
 
 ## Explicit Deferrals (do not include on this page)
 - Production TLS termination -> docs/deployment.md
+
+## Preserved anchors
+- Keep the top logo HTML and bottom Apache-2.0 / trademark footer verbatim.
 
 ## Voice and register notes
 - Peer engineer: calm, concrete, trusting self-evident flags.
@@ -47,13 +50,13 @@ target_length: concise
 `;
 
 describe("lintPlan", () => {
-  it("passes a clean plan adhering to all hygiene invariants", () => {
+  it("passes a clean plan with Core Takeaways and Preserved anchors", () => {
     const result = lintPlan(VALID_PLAN);
     expect(result.errors).toEqual([]);
     expect(result.valid).toBe(true);
   });
 
-  it("rejects imperative H3 headings under Narrative arc and Core Truths", () => {
+  it("rejects imperative H3 headings under Narrative arc and Core Takeaways", () => {
     const bad = VALID_PLAN.replace(
       "### Drop-in buf compatibility",
       "### Configure the buf client",
@@ -70,19 +73,31 @@ describe("lintPlan", () => {
     expect(result.errors.some((e) => e.code === "negative-graveyard")).toBe(true);
   });
 
-  it("flags sections exceeding 4 Core Truths", () => {
+  it("flags sections exceeding 4 Core Takeaways", () => {
     const crowded = VALID_PLAN.replace(
       "  - Upstream modules cache locally on first read.",
       [
         "  - Upstream modules cache locally on first read.",
-        "  - Third truth here.",
-        "  - Fourth truth here.",
-        "  - Fifth truth overflows the budget.",
+        "  - Third takeaway here.",
+        "  - Fourth takeaway here.",
+        "  - Fifth takeaway overflows the budget.",
       ].join("\n"),
     );
     const result = lintPlan(crowded);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => e.code === "core-truth-overflow")).toBe(true);
+    expect(result.errors.some((e) => e.code === "core-takeaway-overflow")).toBe(true);
+  });
+
+  it("flags H3 sections missing a Core takeaways list", () => {
+    const missing = VALID_PLAN.replace(
+      `- **Core takeaways:**
+  - Standard buf push and buf dep update work without client patches.
+  - Upstream modules cache locally on first read.`,
+      "- Plain bullet without structured takeaways.",
+    );
+    const result = lintPlan(missing);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.code === "missing-core-takeaways")).toBe(true);
   });
 
   it("rejects Unicode U+2014 em dashes in plans", () => {

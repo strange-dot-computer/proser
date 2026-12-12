@@ -14,7 +14,7 @@ import {
 } from "./engine/revise.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
 import { startMcpStdioServer } from "./mcp/server.js";
-import type { DocSurface } from "./types.js";
+import type { DocSurface, InitMode } from "./types.js";
 import { initWorkspace } from "./workspace/config.js";
 
 function parseArgs(argv: string[]): {
@@ -63,11 +63,11 @@ Usage:
   proser init [doc] [--surface readme|guide|quickstart|tutorial|landing|release] [--provider <id>] [--model <id>]
   proser status [doc]
   proser scan <doc>
-  proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"]
-  proser compile <doc> [--mode full|section] [--section "<H2 heading>"]
-  proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--mode full|section] [--section "<H2 heading>"] [--skip-verify]
-  proser verify <doc>
-  proser cold-read <doc>
+  proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
+  proser compile <doc> [--mode full|section] [--section "<H2 heading>"] [--provider <id>] [--model <id>]
+  proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--init-mode adopt|fresh] [--mode full|section] [--section "<H2 heading>"] [--skip-verify] [--provider <id>] [--model <id>]
+  proser verify <doc> [--provider <id>] [--model <id>]
+  proser cold-read <doc> [--provider <id>] [--model <id>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
   proser mcp [--cwd <repo-root>]
 
@@ -217,6 +217,9 @@ async function main(): Promise<void> {
   }
 
   const llm = new PiAiClient();
+  const provider = getStringFlag(flags, "provider");
+  const model = getStringFlag(flags, "model");
+  const initMode = getStringFlag(flags, "init-mode") as InitMode | undefined;
 
   if (command === "plan") {
     const doc = positionals[1];
@@ -229,6 +232,9 @@ async function main(): Promise<void> {
       doc,
       rawUserFeedback: feedback,
       verifiedFacts: getStringFlag(flags, "facts"),
+      initMode,
+      provider,
+      model,
       llm,
     });
     console.log(JSON.stringify(result, null, 2));
@@ -244,6 +250,8 @@ async function main(): Promise<void> {
       doc,
       mode,
       targetSection: getStringFlag(flags, "section"),
+      provider,
+      model,
       llm,
     });
     console.log(JSON.stringify(result, null, 2));
@@ -262,9 +270,12 @@ async function main(): Promise<void> {
       doc,
       rawUserFeedback: feedback,
       verifiedFacts: getStringFlag(flags, "facts"),
+      initMode,
       modeOverride: mode,
       targetSectionOverride: getStringFlag(flags, "section"),
       skipVerify: Boolean(flags["skip-verify"]),
+      provider,
+      model,
       llm,
     });
     console.log(JSON.stringify(result, null, 2));
@@ -274,7 +285,7 @@ async function main(): Promise<void> {
   if (command === "verify") {
     const doc = positionals[1];
     if (!doc) throw new Error("Usage: proser verify <doc>");
-    const result = await verifyDocument({ repoRoot, doc, llm });
+    const result = await verifyDocument({ repoRoot, doc, provider, model, llm });
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -282,7 +293,7 @@ async function main(): Promise<void> {
   if (command === "cold-read") {
     const doc = positionals[1];
     if (!doc) throw new Error("Usage: proser cold-read <doc>");
-    const result = await coldReadDocument({ repoRoot, doc, llm });
+    const result = await coldReadDocument({ repoRoot, doc, provider, model, llm });
     console.log(JSON.stringify(result, null, 2));
     return;
   }

@@ -27,7 +27,7 @@ Coding agents accumulate conversation history, implementation internals, and rea
 
 Proser breaks that loop with three structural boundaries:
 
-- **Plan as source of truth:** Feedback updates a compact, file-backed document plan (`<doc>.plan.md`) that tracks reader persona, assumed baseline, section Core Truths, and explicit Deferrals. The Planner reconciles feedback in place rather than appending patch rules.
+- **Plan as source of truth:** Feedback updates a compact, file-backed document plan (`<doc>.plan.md`) that tracks reader persona, assumed baseline, section Core Takeaways, Preserved anchors, and explicit Deferrals. The Planner reconciles feedback in place rather than appending patch rules.
 - **Zero-context compilation:** The Writer compiles `<doc>.md` in a fresh run from `<doc>.plan.md` and a lean positive style guide. It has no chat history, no source-code tools, and no coding-agent system prompt.
 - **Pluggable backends with per-role reasoning budgets:** Built on `pi-ai`, Proser supports ChatGPT/Codex OAuth subscriptions (`openai-codex`), standard provider API keys, and local endpoints. Code research runs at higher reasoning; prose drafting and cold-reading run at low or zero reasoning so models stop over-hedging and write clearly.
 

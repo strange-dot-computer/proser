@@ -28,18 +28,21 @@ target_length: concise | standard | deep
 - **Lead capability or problem:** <what the reader cares about first, before implementation or deployment mechanics>
 - **Primary payoff:** <why this approach is simpler, faster, or cleaner than alternatives>
 
-## Narrative arc and Core Truths
+## Narrative arc and Core Takeaways
 
 ### <Topic noun phrase, not an imperative command>
 - **Reader question:** <what the reader asks at this point in the page>
-- **Core truths:**
+- **Core takeaways:**
   - <Domain-general insight, capability, or mental model>
-  - <2 to 4 points max per section; split or defer if crowded>
+  - <1 to 4 points max per section; split or defer if crowded>
 - **Proof artifact:** <verified minimal snippet, command, or table reference from facts>
 - **Boundary / handoff:** <where deeper setup or edge cases link out>
 
 ## Explicit Deferrals (do not include on this page)
 - <Topic or edge case> -> <target doc link or "out of scope">
+
+## Preserved anchors (optional)
+- <Verbatim/pinned elements such as logo HTML, legal/trademark footers, or required proof snippets that survive revisions unless explicitly removed>
 
 ## Voice and register notes
 - <1 to 3 positive descriptors of target voice, e.g., "Peer engineer: calm, concrete, trusting self-evident flags">
@@ -50,10 +53,10 @@ target_length: concise | standard | deep
 
 ### Plan hygiene invariants (enforced by Planner and deterministic lint)
 
-1. **No imperative section headings:** Headings under `## Narrative arc and Core Truths` must be topic noun phrases or natural gerunds (`Drop-in buf compatibility`, `One container, one bucket`), never imperative commands (`Configure the container`, `Derive new statements`). This prevents writers (especially lower-reasoning models) from copying plan headings verbatim into bossy public H2s.
-2. **Core Truths are insights, not sentences or example plots:** Record domain-general takeaways rather than pre-baked prose sentences or character narrations (`Alice`, `Bob`).
+1. **No imperative section headings:** Headings under `## Narrative arc and Core Takeaways` must be topic noun phrases or natural gerunds (`Drop-in buf compatibility`, `One container, one bucket`), never imperative commands (`Configure the container`, `Derive new statements`). This prevents writers (especially lower-reasoning models) from copying plan headings verbatim into bossy public H2s.
+2. **Core Takeaways are insights, not sentences or example plots:** Record domain-general takeaways rather than pre-baked prose sentences or character narrations (`Alice`, `Bob`).
 3. **No negative-constraint graveyards:** Never create sections such as `## Feedback history`, `## Adjustments`, or `## Rules to avoid`. Absorb reactive user feedback by editing `## Explicit Deferrals`, `## Opening beat`, or `## Voice and register notes` in place.
-4. **Core-Truth budget:** Target 2 to 4 Core Truths per section and keep the full plan compact (under ~120 lines for a README or single guide). When a section overflows, split the section or move secondary details to `## Explicit Deferrals`.
+4. **Core-Takeaway budget:** Target 1 to 4 Core Takeaways per section and keep the full plan compact (under ~120 lines for a README or single guide). When a section overflows, split the section or move secondary details to `## Explicit Deferrals`.
 5. **User-facing facts only:** Translate source-code findings into observable behavior and exact public identifiers. Never paste compiler internals, internal file layouts, or implementation-detail checklists into `## Verified facts and snippets`.
 
 ## 2. Role contracts

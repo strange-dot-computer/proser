@@ -76,7 +76,7 @@ The initial vertical slice proves the full loop on a single target document (suc
 | **Host Agent** (external caller) | Collects user intent during normal engineering work; forwards verbatim feedback and optional factual deltas via MCP/CLI | Proser MCP tools / CLI; user conversation | Patching managed `<doc>.md` prose directly; rewriting user prose feedback into checklists | Caller's own |
 | **Static Scanner** | Deterministic extraction of repo metadata, links, and mechanical checks | Local filesystem (read-only) | Any LLM call; editing files | None (0 tokens) |
 | **Code Researcher** | Investigates targeted factual questions against source code and translates findings into user-facing fact cards and minimal runnable snippets | Read-only repo tools (`read`, `grep`, `glob`, safe inspection commands); `.scan.json` | Exposing internal compiler/AST jargon as prose requirements; editing `<doc>.plan.md` or `<doc>.md` | Medium to High |
-| **Editorial Planner** | Stateful moderator per document; interprets feedback, protects scope/Core-Truth budget, updates `<doc>.plan.md`, triggers research, decides Full vs. Section compile | `<doc>.plan.md`, `<doc>.md` (read-only), `.facts.json`, `.verdicts.json`, `research_code` tool, Planner session history | Editing `<doc>.md` directly; appending raw feedback logs or `"Do not..."` lists into the plan | Medium |
+| **Editorial Planner** | Stateful moderator per document; interprets feedback, protects scope/Core-Takeaway budget, updates `<doc>.plan.md`, triggers research, decides Full vs. Section compile | `<doc>.plan.md`, `<doc>.md` (read-only), `.facts.json`, `.verdicts.json`, `research_code` tool, Planner session history | Editing `<doc>.md` directly; appending raw feedback logs or `"Do not..."` lists into the plan | Medium |
 | **Zero-Context Writer** | Stateless prose compiler; renders fluent, confident documentation from the plan | `<doc>.plan.md`, lean positive prose prompt, optional single voice exemplar, frozen peer sections (Section mode only) | Reading source code (`src/`), seeing Planner chat history, seeing prior failed drafts of the target section, loading STE/coding prompts | Off to Low |
 | **Factual Verifier** | Revalidates claims, commands, flags, defaults, and links in `<doc>.md` against repo state | `<doc>.md`, `.scan.json`, read-only repo tools | Editing `<doc>.md` or `<doc>.plan.md`; critiquing prose voice | Medium |
 | **Blind Cold-Reader** | Simulates an impatient first-time reader scanning `<doc>.md` for friction, unearned jargon, or robotic cadence | `<doc>.md` ONLY (blind to plan, code, and chat history) | Reading `<doc>.plan.md` or `src/`; editing any file | Low |
@@ -111,7 +111,8 @@ All persistent state lives inside `.proser/` in the target repository (or a conf
 
 ### Projection and human-edit reconciliation rules
 
-- **Plan wins on full compile:** Deleting `.proser/sessions/<doc-slug>.jsonl` loses zero editorial intent because `<doc>.plan.md` holds all settled decisions, Core Truths, Deferrals, and verified snippets.
+- **Plan wins on full compile:** Deleting `.proser/sessions/<doc-slug>.jsonl` loses zero editorial intent because `<doc>.plan.md` holds all settled decisions, Core Takeaways, Preserved anchors, Deferrals, and verified snippets.
+- **Adopt vs. fresh initialization:** When `<doc>.plan.md` does not exist yet, Proser auto-selects `adopt` mode if `<doc>.md` already exists (reconstituting existing sections, proof artifacts, and verbatim brand/legal elements into `## Preserved anchors` before applying changes) or `fresh` mode when authoring from scratch. Callers can override this explicitly via `--init-mode adopt|fresh`.
 - **Direct human edits to `<doc>.md`:** If a human edits `<doc>.md` directly between Proser runs, the harness hashes the last compiled output in `.proser/state.json`. Before overwriting a manually modified `<doc>.md`, Proser detects the drift and asks the Planner to absorb any intentional structural/factual changes into `<doc>.plan.md` (or defaults to Section compile to preserve untouched human-edited sections).
 
 ## 5. Execution envelope and failure treatment
@@ -179,6 +180,7 @@ Indicative configuration shape (`.proser/config.json`):
 }
 ```
 
+- **User-configured defaults (no hardcoded vendor/model):** Proser does not hardcode a default provider or model. Users configure `defaults` or per-role `provider`/`model` in `.proser/config.json` or `~/.config/proser/config.json`, or supply them at call time (`--provider`, `--model`, or MCP arguments); missing provider/model configuration fails fast with an actionable error.
 - **Per-role override:** Any role may override `provider`, `model`, and `reasoning` (`none`, `low`, `medium`, `high`) independently.
 - **No coding-harness wrapper:** When using `openai-codex`, Proser calls the model endpoint via `pi-ai` OAuth directly rather than shelling out to the opinionated Codex CLI coding prompt, avoiding coding-agent system-prompt leakage.
 

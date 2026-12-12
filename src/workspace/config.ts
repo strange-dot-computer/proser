@@ -4,6 +4,7 @@ import path from "node:path";
 import type {
   DocConfig,
   DocSurface,
+  ModelOverrideOptions,
   ProserConfig,
   ReasoningEffort,
   ResolvedRoleModelConfig,
@@ -19,12 +20,23 @@ export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   coldReader: "low",
 };
 
+export class MissingModelConfigError extends Error {
+  readonly role: RoleName;
+  readonly missing: ("provider" | "model")[];
+
+  constructor(role: RoleName, missing: ("provider" | "model")[]) {
+    super(
+      `Missing ${missing.join(" and ")} for role "${role}". Configure defaults or roles.${role} in .proser/config.json (or ~/.config/proser/config.json), or pass --provider and --model when calling Proser.`,
+    );
+    this.name = "MissingModelConfigError";
+    this.role = role;
+    this.missing = missing;
+  }
+}
+
 export function createDefaultConfig(): ProserConfig {
   return {
-    defaults: {
-      provider: "openai-codex",
-      model: "gpt-5.4",
-    },
+    defaults: {},
     roles: {
       researcher: { reasoning: "medium" },
       planner: { reasoning: "medium" },
@@ -114,14 +126,40 @@ export async function saveConfig(repoRoot: string, config: ProserConfig): Promis
   await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(config, null, 2)}\n`);
 }
 
+export function applyModelOverride(
+  config: ProserConfig,
+  override?: ModelOverrideOptions,
+): ProserConfig {
+  if (!override?.provider && !override?.model) {
+    return config;
+  }
+  return {
+    ...config,
+    defaults: {
+      ...config.defaults,
+      ...(override.provider ? { provider: override.provider } : {}),
+      ...(override.model ? { model: override.model } : {}),
+    },
+  };
+}
+
 export function resolveRoleConfig(
   config: ProserConfig,
   role: RoleName,
+  override?: ModelOverrideOptions,
 ): ResolvedRoleModelConfig {
   const roleCfg = config.roles[role] ?? {};
+  const provider = roleCfg.provider ?? override?.provider ?? config.defaults.provider;
+  const model = roleCfg.model ?? override?.model ?? config.defaults.model;
+  const missing: ("provider" | "model")[] = [];
+  if (!provider) missing.push("provider");
+  if (!model) missing.push("model");
+  if (missing.length > 0) {
+    throw new MissingModelConfigError(role, missing);
+  }
   return {
-    provider: roleCfg.provider ?? config.defaults.provider,
-    model: roleCfg.model ?? config.defaults.model,
+    provider: provider!,
+    model: model!,
     reasoning: roleCfg.reasoning ?? DEFAULT_ROLE_REASONING[role],
   };
 }

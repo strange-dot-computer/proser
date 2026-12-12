@@ -4,15 +4,21 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { reviseDocument } from "../src/engine/revise.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
-import { initWorkspace } from "../src/workspace/config.js";
+import { initWorkspace, MissingModelConfigError } from "../src/workspace/config.js";
 import { DocLockError, withDocLock } from "../src/workspace/fs.js";
 
 const tempDirs: string[] = [];
 
-async function makeTempRepo(): Promise<string> {
+async function makeTempRepo(options?: { withDefaults?: boolean }): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "proser-engine-"));
   tempDirs.push(dir);
-  await initWorkspace(dir, { targetDoc: "README.md", surface: "readme" });
+  await initWorkspace(dir, {
+    targetDoc: "README.md",
+    surface: "readme",
+    ...(options?.withDefaults === false
+      ? {}
+      : { provider: "openai-codex", model: "gpt-6.1-sol" }),
+  });
   return dir;
 }
 
@@ -40,11 +46,11 @@ target_length: concise
 - **Lead capability or problem:** Fast local validation without cloud setup.
 - **Primary payoff:** Runs in milliseconds from one command.
 
-## Narrative arc and Core Truths
+## Narrative arc and Core Takeaways
 
 ### Local validation
 - **Reader question:** How does it fit my workflow?
-- **Core truths:**
+- **Core takeaways:**
   - Single CLI command checks the workspace.
   - Zero network calls keep runs deterministic.
 - **Proof artifact:** \`demo check\`
@@ -52,6 +58,9 @@ target_length: concise
 
 ## Explicit Deferrals (do not include on this page)
 - CI integration -> docs/ci.md
+
+## Preserved anchors
+- Keep the Apache-2.0 license line verbatim.
 
 ## Voice and register notes
 - Peer engineer: calm, direct, concrete.
@@ -158,8 +167,73 @@ describe("reviseDocument engine invariants", () => {
 
     expect(result.autoRepairRan).toBe(false);
     expect(result.manualEditDetected).toBe(false);
+    expect(result.initMode).toBe("fresh");
     const written = await readFile(path.join(repo, "README.md"), "utf8");
     expect(written).toContain("demo check");
+  });
+
+  it("auto-selects adopt mode when <doc>.md exists without a plan and requires explicit model/provider when unconfigured", async () => {
+    const repo = await makeTempRepo({ withDefaults: false });
+    await writeFile(
+      path.join(repo, "README.md"),
+      "# Existing Tool\n\nExisting carefully authored prose.\n",
+      "utf8",
+    );
+
+    const noopLlm: LlmClient = {
+      async complete(): Promise<LlmResponse> {
+        return { text: "{}", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    await expect(
+      reviseDocument({
+        repoRoot: repo,
+        doc: "README.md",
+        rawUserFeedback: "Tighten the intro",
+        skipVerify: true,
+        llm: noopLlm,
+      }),
+    ).rejects.toThrow(MissingModelConfigError);
+
+    let plannerPrompt = "";
+    let wrote = false;
+    const adoptLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          plannerPrompt = req.messages[0].content;
+          if (!wrote) {
+            wrote = true;
+            return {
+              text: "",
+              toolCalls: [
+                { id: "tc-a", name: "write_plan", arguments: { content: SAMPLE_PLAN } },
+              ],
+              stopReason: "toolUse",
+            };
+          }
+          return {
+            text: JSON.stringify({ mode: "full", summary: "Adopted existing README." }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return { text: "# Existing Tool\n\nTighter prose.\n", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const result = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Tighten the intro",
+      provider: "openai-codex",
+      model: "gpt-6.1-sol",
+      skipVerify: true,
+      llm: adoptLlm,
+    });
+
+    expect(result.initMode).toBe("adopt");
+    expect(plannerPrompt).toContain("ADOPT EXISTING DOCUMENT");
   });
 
   it("caps factual auto-repair at 1 cycle even when verifier stays stale", async () => {
@@ -230,7 +304,7 @@ describe("reviseDocument engine invariants", () => {
     });
 
     expect(result.autoRepairRan).toBe(true);
-    expect(writerCalls).toBe(2); // Initial compile + 1 bounded repair
+    expect(writerCalls).toBe(2);
     expect(verifierCalls).toBe(2);
     expect(result.verdicts?.factual[0].status).toBe("stale");
   });
@@ -275,7 +349,6 @@ describe("reviseDocument engine invariants", () => {
       };
     };
 
-    // First compile records hash
     await reviseDocument({
       repoRoot: repo,
       doc: "README.md",
@@ -284,7 +357,6 @@ describe("reviseDocument engine invariants", () => {
       llm: makeFakeLlm(),
     });
 
-    // Human edits README.md externally
     await writeFile(path.join(repo, "README.md"), "# Demo Tool\n\nHuman edited line.\n", "utf8");
 
     const second = await reviseDocument({
@@ -298,7 +370,6 @@ describe("reviseDocument engine invariants", () => {
     expect(second.manualEditDetected).toBe(true);
     expect(sawDriftNotice).toBe(true);
 
-    // Concurrent lock test
     await withDocLock(repo, "readme", async () => {
       await expect(
         reviseDocument({

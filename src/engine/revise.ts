@@ -6,13 +6,15 @@ import { runZeroContextWriter } from "../roles/writer.js";
 import { runStaticScan } from "../scanner/static-scanner.js";
 import type {
   CompileDirective,
+  InitMode,
   LlmClient,
+  ModelOverrideOptions,
   ReviseOptions,
   ReviseResult,
   ScanSnapshot,
   VerdictRecord,
 } from "../types.js";
-import { loadConfig, resolveDocEntry } from "../workspace/config.js";
+import { applyModelOverride, loadConfig, resolveDocEntry } from "../workspace/config.js";
 import {
   createSimpleDiff,
   readTextIfExists,
@@ -44,18 +46,47 @@ async function detectManualEdit(
   };
 }
 
+async function resolveInitMode(
+  repoRoot: string,
+  planRelPath: string,
+  targetRelPath: string,
+  requested?: InitMode,
+): Promise<InitMode | null> {
+  const existingPlan = await readTextIfExists(path.resolve(repoRoot, planRelPath));
+  if (existingPlan !== null && existingPlan.trim().length > 0) {
+    return null;
+  }
+  if (requested) {
+    return requested;
+  }
+  const existingDoc = await readTextIfExists(path.resolve(repoRoot, targetRelPath));
+  return existingDoc !== null && existingDoc.trim().length > 0 ? "adopt" : "fresh";
+}
+
 function buildPlannerUserPrompt(params: {
   rawUserFeedback: string;
   verifiedFacts?: string;
+  initMode: InitMode | null;
   manualEditDetected: boolean;
   scan: ScanSnapshot;
   modeOverride?: "full" | "section";
   targetSectionOverride?: string;
 }): string {
-  const parts: string[] = [
-    "=== VERBATIM USER FEEDBACK ===",
-    params.rawUserFeedback,
-  ];
+  const parts: string[] = [];
+
+  if (params.initMode === "adopt") {
+    parts.push(
+      "=== INITIALIZATION MODE: ADOPT EXISTING DOCUMENT ===",
+      "No plan exists yet, but the target document already exists. Call `read_doc` first and faithfully reconstitute its existing sections, proof artifacts, positioning, and verbatim brand/legal elements (into `## Preserved anchors`) before applying the user's requested changes. Do not silently drop existing snippets, tables, logos, or legal footers unless the user explicitly asks to remove them.",
+    );
+  } else if (params.initMode === "fresh") {
+    parts.push(
+      "=== INITIALIZATION MODE: FRESH DOCUMENT ===",
+      "No plan exists yet. Author a fresh document plan from the codebase and the user's feedback, calling `research_code` as needed for verified facts and minimal proof snippets.",
+    );
+  }
+
+  parts.push("=== VERBATIM USER FEEDBACK ===", params.rawUserFeedback);
 
   if (params.verifiedFacts) {
     parts.push("=== VERIFIED FACTUAL DELTAS FROM HOST ===", params.verifiedFacts);
@@ -102,24 +133,34 @@ export async function scanDocument(
   return { docSlug: slug, snapshot };
 }
 
-export async function planDocument(params: {
-  repoRoot: string;
-  doc: string;
-  rawUserFeedback: string;
-  verifiedFacts?: string;
-  llm: LlmClient;
-}): Promise<{
+export async function planDocument(
+  params: {
+    repoRoot: string;
+    doc: string;
+    rawUserFeedback: string;
+    verifiedFacts?: string;
+    initMode?: InitMode;
+    llm: LlmClient;
+  } & ModelOverrideOptions,
+): Promise<{
   docSlug: string;
   planPath: string;
+  initMode: InitMode | null;
   directive: CompileDirective;
   planDiff: string;
   manualEditDetected: boolean;
 }> {
-  const config = await loadConfig(params.repoRoot);
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
   const { slug, entry } = resolveDocEntry(config, params.doc);
 
   return withDocLock(params.repoRoot, slug, async () => {
     const manual = await detectManualEdit(params.repoRoot, slug, entry.target);
+    const initMode = await resolveInitMode(
+      params.repoRoot,
+      entry.plan,
+      entry.target,
+      params.initMode,
+    );
     const scan = await runStaticScan(params.repoRoot, entry.target);
     await saveScanSnapshot(params.repoRoot, slug, scan);
 
@@ -132,6 +173,7 @@ export async function planDocument(params: {
       userPrompt: buildPlannerUserPrompt({
         rawUserFeedback: params.rawUserFeedback,
         verifiedFacts: params.verifiedFacts,
+        initMode,
         manualEditDetected: manual.detected,
         scan,
       }),
@@ -141,6 +183,7 @@ export async function planDocument(params: {
     return {
       docSlug: slug,
       planPath: entry.plan,
+      initMode,
       directive,
       planDiff: createSimpleDiff(planBefore, planAfter, entry.plan),
       manualEditDetected: manual.detected,
@@ -148,18 +191,20 @@ export async function planDocument(params: {
   });
 }
 
-export async function compileDocument(params: {
-  repoRoot: string;
-  doc: string;
-  mode?: "full" | "section";
-  targetSection?: string;
-  llm: LlmClient;
-}): Promise<{
+export async function compileDocument(
+  params: {
+    repoRoot: string;
+    doc: string;
+    mode?: "full" | "section";
+    targetSection?: string;
+    llm: LlmClient;
+  } & ModelOverrideOptions,
+): Promise<{
   docSlug: string;
   targetPath: string;
   docDiff: string;
 }> {
-  const config = await loadConfig(params.repoRoot);
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
   const { slug, entry } = resolveDocEntry(config, params.doc);
 
   return withDocLock(params.repoRoot, slug, async () => {
@@ -181,12 +226,14 @@ export async function compileDocument(params: {
   });
 }
 
-export async function verifyDocument(params: {
-  repoRoot: string;
-  doc: string;
-  llm: LlmClient;
-}): Promise<VerdictRecord> {
-  const config = await loadConfig(params.repoRoot);
+export async function verifyDocument(
+  params: {
+    repoRoot: string;
+    doc: string;
+    llm: LlmClient;
+  } & ModelOverrideOptions,
+): Promise<VerdictRecord> {
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
   const { slug, entry } = resolveDocEntry(config, params.doc);
   const scan = await runStaticScan(params.repoRoot, entry.target);
   await saveScanSnapshot(params.repoRoot, slug, scan);
@@ -212,12 +259,14 @@ export async function verifyDocument(params: {
   return record;
 }
 
-export async function coldReadDocument(params: {
-  repoRoot: string;
-  doc: string;
-  llm: LlmClient;
-}): Promise<VerdictRecord> {
-  const config = await loadConfig(params.repoRoot);
+export async function coldReadDocument(
+  params: {
+    repoRoot: string;
+    doc: string;
+    llm: LlmClient;
+  } & ModelOverrideOptions,
+): Promise<VerdictRecord> {
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
   const { slug, entry } = resolveDocEntry(config, params.doc);
   const coldRead = await runBlindColdReader({
     repoRoot: params.repoRoot,
@@ -239,11 +288,17 @@ export async function coldReadDocument(params: {
 }
 
 export async function reviseDocument(options: ReviseOptions): Promise<ReviseResult> {
-  const config = await loadConfig(options.repoRoot);
+  const config = applyModelOverride(await loadConfig(options.repoRoot), options);
   const { slug, entry } = resolveDocEntry(config, options.doc);
 
   return withDocLock(options.repoRoot, slug, async () => {
     const manual = await detectManualEdit(options.repoRoot, slug, entry.target);
+    const initMode = await resolveInitMode(
+      options.repoRoot,
+      entry.plan,
+      entry.target,
+      options.initMode,
+    );
     const initialScan = await runStaticScan(options.repoRoot, entry.target);
     await saveScanSnapshot(options.repoRoot, slug, initialScan);
 
@@ -256,6 +311,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       userPrompt: buildPlannerUserPrompt({
         rawUserFeedback: options.rawUserFeedback,
         verifiedFacts: options.verifiedFacts,
+        initMode,
         manualEditDetected: manual.detected,
         scan: initialScan,
         modeOverride: options.modeOverride,
@@ -272,6 +328,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
         docSlug: slug,
         targetPath: entry.target,
         planPath: entry.plan,
+        initMode,
         directive,
         manualEditDetected: manual.detected,
         autoRepairRan: false,
@@ -402,6 +459,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       docSlug: slug,
       targetPath: entry.target,
       planPath: entry.plan,
+      initMode,
       directive,
       manualEditDetected: manual.detected,
       autoRepairRan,
@@ -417,7 +475,7 @@ export async function getWorkspaceStatus(
   repoRoot: string,
   doc?: string,
 ): Promise<{
-  defaults: { provider: string; model: string };
+  defaults: { provider?: string; model?: string };
   docs: Array<{
     slug: string;
     target: string;

@@ -56,13 +56,14 @@ Plan hygiene invariants (enforced by linter on \`write_plan\`):
 2. Include all required H2 sections:
    - \`## Reader and job\`
    - \`## Opening beat\`
-   - \`## Narrative arc and Core Truths\`
+   - \`## Narrative arc and Core Takeaways\`
    - \`## Explicit Deferrals (do not include on this page)\`
+   - \`## Preserved anchors\` (optional; use for verbatim/pinned elements such as logo HTML, legal/trademark footers, or required proof snippets that must survive revisions unless the user asks to remove them)
    - \`## Voice and register notes\`
    - \`## Verified facts and snippets\`
-3. Under \`## Narrative arc and Core Truths\`, every \`###\` heading MUST be a topic noun phrase or natural gerund (e.g. \`Drop-in buf compatibility\`), NEVER an imperative command (\`Configure the client\`).
-4. Keep 2 to 4 Core Truths per section (domain-general insights, not pre-baked prose sentences). Keep the full plan compact (under ~120 lines).
-5. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`). Update \`## Explicit Deferrals\`, \`## Opening beat\`, or \`## Voice and register notes\` in place.
+3. Under \`## Narrative arc and Core Takeaways\`, every \`###\` heading MUST be a topic noun phrase or natural gerund (e.g. \`Drop-in buf compatibility\`), NEVER an imperative command (\`Configure the client\`).
+4. Every \`###\` section MUST include \`- **Core takeaways:**\` with 1 to 4 indented domain-general takeaways (plus \`- **Reader question:**\`, \`- **Proof artifact:**\`, and \`- **Boundary / handoff:**\` where relevant). Keep the full plan compact (under ~120 lines).
+5. Write declarative editorial intent, NOT reactive edit commands ("Remove the old paragraph...", "Do not add X because earlier feedback..."). NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`). Update \`## Explicit Deferrals\`, \`## Opening beat\`, or \`## Voice and register notes\` in place.
 6. NEVER use Unicode U+2014 em dashes.
 
 After updating the plan (or deciding you need a human scope decision first), respond with ONLY a JSON compile directive:
@@ -110,6 +111,7 @@ Prose craft:
 - Write as a capable engineer speaking to a peer: calm, concrete, and direct.
 - Follow the plan's Opening beat and Narrative arc. Treat \`Assumed baseline\` as an internal scoping boundary; never print it as a prerequisite banner.
 - Respect \`Explicit Deferrals\`: keep deferred topics off the page and link out cleanly rather than stacking inline disclaimers.
+- Respect \`Preserved anchors\` when present: keep pinned logos, legal/trademark footers, or required proof artifacts intact.
 - Let code blocks, commands, and tables carry the proof early. Use surrounding prose to state what the artifact cannot show (the problem removed, invariant, or consequence). Never narrate snippets line by line or introduce blocks with self-referential announcements ("This example shows...").
 - Connect ideas into flowing sentences and paragraphs using cause, mechanism, and contrast instead of flattening every fact into stacked single-beat declarative statements.
 - Keep real traps where silence would cause a mistake in normal use; omit negative-space disclaimers about what the tool does not do.

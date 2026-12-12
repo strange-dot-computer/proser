@@ -36,11 +36,18 @@ export interface DocConfig {
 
 export interface ProserConfig {
   defaults: {
-    provider: string;
-    model: string;
+    provider?: string;
+    model?: string;
   };
   roles: Record<RoleName, RoleModelConfig>;
   docs: Record<string, DocConfig>;
+}
+
+export type InitMode = "adopt" | "fresh";
+
+export interface ModelOverrideOptions {
+  provider?: string;
+  model?: string;
 }
 
 export interface DocStateEntry {
@@ -197,11 +204,12 @@ export interface LlmClient {
   complete(request: LlmRequest): Promise<LlmResponse>;
 }
 
-export interface ReviseOptions {
+export interface ReviseOptions extends ModelOverrideOptions {
   repoRoot: string;
   doc: string;
   rawUserFeedback: string;
   verifiedFacts?: string;
+  initMode?: InitMode;
   modeOverride?: "full" | "section";
   targetSectionOverride?: string;
   skipVerify?: boolean;
@@ -212,6 +220,7 @@ export interface ReviseResult {
   docSlug: string;
   targetPath: string;
   planPath: string;
+  initMode: InitMode | null;
   directive: CompileDirective;
   manualEditDetected: boolean;
   autoRepairRan: boolean;

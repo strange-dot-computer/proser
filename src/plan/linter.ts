@@ -4,7 +4,8 @@ export interface PlanLintIssue {
     | "missing-section"
     | "imperative-heading"
     | "negative-graveyard"
-    | "core-truth-overflow"
+    | "missing-core-takeaways"
+    | "core-takeaway-overflow"
     | "plan-too-long"
     | "em-dash";
   severity: "error" | "warning";
@@ -21,7 +22,7 @@ export interface PlanLintResult {
 const REQUIRED_H2_PREFIXES = [
   "reader and job",
   "opening beat",
-  "narrative arc and core truths",
+  "narrative arc and core takeaways",
   "explicit deferrals",
   "voice and register notes",
   "verified facts and snippets",
@@ -116,20 +117,34 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
 
   const foundH2s = new Set<string>();
   let inNarrativeArc = false;
-  let currentH3: { title: string; line: number; coreTruthCount: number } | null = null;
-  let inCoreTruthsList = false;
+  let currentH3: {
+    title: string;
+    line: number;
+    hasTakeawaysBlock: boolean;
+    takeawayCount: number;
+  } | null = null;
+  let inTakeawaysList = false;
 
   const flushH3 = () => {
-    if (currentH3 && currentH3.coreTruthCount > 4) {
-      issues.push({
-        code: "core-truth-overflow",
-        severity: "error",
-        line: currentH3.line,
-        message: `Section "${currentH3.title}" has ${currentH3.coreTruthCount} Core Truths (max 4). Split the section or move details to Explicit Deferrals.`,
-      });
+    if (currentH3) {
+      if (!currentH3.hasTakeawaysBlock || currentH3.takeawayCount === 0) {
+        issues.push({
+          code: "missing-core-takeaways",
+          severity: "error",
+          line: currentH3.line,
+          message: `Section "${currentH3.title}" must include a "- **Core takeaways:**" list with 1 to 4 takeaways.`,
+        });
+      } else if (currentH3.takeawayCount > 4) {
+        issues.push({
+          code: "core-takeaway-overflow",
+          severity: "error",
+          line: currentH3.line,
+          message: `Section "${currentH3.title}" has ${currentH3.takeawayCount} Core Takeaways (max 4). Split the section or move details to Explicit Deferrals.`,
+        });
+      }
     }
     currentH3 = null;
-    inCoreTruthsList = false;
+    inTakeawaysList = false;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -151,7 +166,7 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
       const title = h2Match[1].trim();
       const lower = title.toLowerCase();
       foundH2s.add(lower);
-      inNarrativeArc = lower.startsWith("narrative arc and core truths");
+      inNarrativeArc = lower.startsWith("narrative arc and core takeaways");
 
       if (GRAVEYARD_HEADING_PATTERNS.some((re) => re.test(title))) {
         issues.push({
@@ -169,7 +184,7 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
       if (h3Match) {
         flushH3();
         const title = h3Match[1].trim();
-        currentH3 = { title, line: lineNum, coreTruthCount: 0 };
+        currentH3 = { title, line: lineNum, hasTakeawaysBlock: false, takeawayCount: 0 };
         if (isImperativeHeading(title)) {
           issues.push({
             code: "imperative-heading",
@@ -182,17 +197,16 @@ export function lintPlan(markdown: string, options?: { maxLines?: number }): Pla
       }
 
       if (currentH3) {
-        if (/^-\s+\*\*Core truths?:\*\*/i.test(line.trim())) {
-          inCoreTruthsList = true;
+        if (/^-\s+\*\*Core takeaways?:\*\*/i.test(line.trim())) {
+          currentH3.hasTakeawaysBlock = true;
+          inTakeawaysList = true;
           continue;
         }
-        if (inCoreTruthsList) {
+        if (inTakeawaysList) {
           if (/^\s{2,}-\s+\S/.test(line)) {
-            currentH3.coreTruthCount += 1;
-          } else if (/^-\s+\*\*/.test(line.trim()) || line.trim() === "") {
-            if (/^-\s+\*\*/.test(line.trim())) {
-              inCoreTruthsList = false;
-            }
+            currentH3.takeawayCount += 1;
+          } else if (/^-\s+\*\*/.test(line.trim())) {
+            inTakeawaysList = false;
           }
         }
       }

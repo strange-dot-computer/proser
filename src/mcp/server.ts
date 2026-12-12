@@ -45,6 +45,10 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
         .string()
         .optional()
         .describe("Optional high-level verified behavioral changes from recent code work."),
+      init_mode: z
+        .enum(["adopt", "fresh"])
+        .optional()
+        .describe("When no plan exists yet: adopt preserves an existing doc's structure/anchors; fresh drafts from scratch."),
       mode: z
         .enum(["full", "section"])
         .optional()
@@ -54,17 +58,22 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
         .optional()
         .describe("Exact H2 heading to synthesize when mode is section."),
       skip_verify: z.boolean().optional().describe("Skip post-compile Verifier and Cold-Reader."),
+      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
+      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, raw_user_feedback, verified_facts, mode, target_section, skip_verify, cwd }) => {
+    async ({ doc, raw_user_feedback, verified_facts, init_mode, mode, target_section, skip_verify, provider, model, cwd }) => {
       const result = await reviseDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         rawUserFeedback: raw_user_feedback,
         verifiedFacts: verified_facts,
+        initMode: init_mode,
         modeOverride: mode,
         targetSectionOverride: target_section,
         skipVerify: skip_verify,
+        provider,
+        model,
         llm,
       });
       return {
@@ -80,14 +89,20 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
       doc: z.string().describe("Document slug or repo-relative path."),
       raw_user_feedback: z.string().describe("Verbatim user editorial feedback."),
       verified_facts: z.string().optional().describe("Optional verified behavioral deltas."),
+      init_mode: z.enum(["adopt", "fresh"]).optional().describe("Initial plan mode when no plan exists yet."),
+      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
+      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, raw_user_feedback, verified_facts, cwd }) => {
+    async ({ doc, raw_user_feedback, verified_facts, init_mode, provider, model, cwd }) => {
       const result = await planDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         rawUserFeedback: raw_user_feedback,
         verifiedFacts: verified_facts,
+        initMode: init_mode,
+        provider,
+        model,
         llm,
       });
       return {
@@ -103,14 +118,18 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
       doc: z.string().describe("Document slug or repo-relative path."),
       mode: z.enum(["full", "section"]).optional().describe("Compile mode (default: full)."),
       target_section: z.string().optional().describe("Exact H2 heading when mode is section."),
+      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
+      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, mode, target_section, cwd }) => {
+    async ({ doc, mode, target_section, provider, model, cwd }) => {
       const result = await compileDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         mode,
         targetSection: target_section,
+        provider,
+        model,
         llm,
       });
       return {
@@ -124,12 +143,16 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
     "Run the read-only Factual Verifier against <doc>.md and the repository.",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
+      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
+      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, cwd }) => {
+    async ({ doc, provider, model, cwd }) => {
       const result = await verifyDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
+        provider,
+        model,
         llm,
       });
       return {
@@ -143,12 +166,16 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
     "Run the Blind Cold-Reader Critic on <doc>.md (plan-blind and code-blind).",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
+      provider: z.string().optional().describe("Provider ID when not configured in .proser/config.json."),
+      model: z.string().optional().describe("Model ID when not configured in .proser/config.json."),
       cwd: z.string().optional().describe("Optional repository root directory."),
     },
-    async ({ doc, cwd }) => {
+    async ({ doc, provider, model, cwd }) => {
       const result = await coldReadDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
+        provider,
+        model,
         llm,
       });
       return {
