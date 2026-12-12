@@ -26,6 +26,8 @@ const IGNORED_DIRS = new Set([
 export interface StaticScanOptions {
   forbidEmDash?: boolean;
   bannedPatterns?: string[];
+  include?: string[];
+  exclude?: string[];
 }
 
 export function githubAnchorSlug(heading: string): string {
@@ -98,10 +100,93 @@ function compileBannedPatterns(patterns: string[] | undefined): Array<{ raw: str
   return compiled;
 }
 
+interface CompiledPathPattern {
+  matches(relPath: string): boolean;
+  couldMatchInsideDir(relDir: string): boolean;
+}
+
+function normalizeScanPattern(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function globToRegExp(pattern: string): RegExp {
+  let regex = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern.startsWith("/**/", i)) {
+      regex += "(?:/.*)?/";
+      i += 4;
+    } else if (pattern.startsWith("/**", i) && i + 3 === pattern.length) {
+      regex += "(?:/.*)?";
+      i += 3;
+    } else if (pattern.startsWith("**/", i)) {
+      regex += "(?:.*/)?";
+      i += 3;
+    } else if (pattern.startsWith("**", i)) {
+      regex += ".*";
+      i += 2;
+    } else if (pattern[i] === "*") {
+      regex += "[^/]*";
+      i += 1;
+    } else if (pattern[i] === "?") {
+      regex += "[^/]";
+      i += 1;
+    } else {
+      regex += pattern[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+function compilePathPatterns(patterns: string[] | undefined): CompiledPathPattern[] {
+  if (!patterns || patterns.length === 0) return [];
+  const compiled: CompiledPathPattern[] = [];
+
+  for (const raw of patterns) {
+    const normalized = normalizeScanPattern(raw);
+    if (!normalized) continue;
+
+    const hasGlob = /[*?]/.test(normalized);
+    if (!hasGlob) {
+      compiled.push({
+        matches: (relPath) => relPath === normalized || relPath.startsWith(`${normalized}/`),
+        couldMatchInsideDir: (relDir) =>
+          relDir === normalized ||
+          relDir.startsWith(`${normalized}/`) ||
+          normalized.startsWith(`${relDir}/`),
+      });
+      continue;
+    }
+
+    const segments = normalized.split("/");
+    const firstWildcardIdx = segments.findIndex((seg) => /[*?]/.test(seg));
+    const staticPrefix = firstWildcardIdx > 0 ? segments.slice(0, firstWildcardIdx).join("/") : "";
+    const regex = globToRegExp(normalized);
+
+    compiled.push({
+      matches: (relPath) => regex.test(relPath),
+      couldMatchInsideDir: (relDir) => {
+        if (!staticPrefix) return true;
+        return (
+          relDir === staticPrefix ||
+          relDir.startsWith(`${staticPrefix}/`) ||
+          staticPrefix.startsWith(`${relDir}/`)
+        );
+      },
+    });
+  }
+
+  return compiled;
+}
+
 async function collectMarkdownFiles(
   repoRoot: string,
   dir: string,
   out: string[],
+  includePatterns: CompiledPathPattern[],
+  excludePatterns: CompiledPathPattern[],
 ): Promise<void> {
   let entries;
   try {
@@ -111,11 +196,22 @@ async function collectMarkdownFiles(
   }
 
   for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    const relPath = path.relative(repoRoot, fullPath).replace(/\\/g, "/");
+
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      await collectMarkdownFiles(repoRoot, path.join(dir, entry.name), out);
+      if (excludePatterns.some((p) => p.matches(relPath))) continue;
+      if (includePatterns.length > 0 && !includePatterns.some((p) => p.couldMatchInsideDir(relPath))) {
+        continue;
+      }
+      await collectMarkdownFiles(repoRoot, fullPath, out, includePatterns, excludePatterns);
     } else if (entry.isFile() && /\.mdx?$/i.test(entry.name)) {
-      out.push(path.relative(repoRoot, path.join(dir, entry.name)).replace(/\\/g, "/"));
+      if (excludePatterns.some((p) => p.matches(relPath))) continue;
+      if (includePatterns.length > 0 && !includePatterns.some((p) => p.matches(relPath))) {
+        continue;
+      }
+      out.push(relPath);
     }
   }
 }
@@ -223,6 +319,7 @@ async function lintTargetMarkdown(
     while ((match = linkRegex.exec(line)) !== null) {
       const href = match[1];
       if (
+        href.startsWith("/") ||
         href.startsWith("http://") ||
         href.startsWith("https://") ||
         href.startsWith("mailto:") ||
@@ -276,8 +373,11 @@ export async function runStaticScan(
     readPackageMetadata(repoRoot),
   ]);
 
+  const includePatterns = compilePathPatterns(options?.include);
+  const excludePatterns = compilePathPatterns(options?.exclude);
+
   const mdPaths: string[] = [];
-  await collectMarkdownFiles(repoRoot, repoRoot, mdPaths);
+  await collectMarkdownFiles(repoRoot, repoRoot, mdPaths, includePatterns, excludePatterns);
   mdPaths.sort();
 
   const markdownDocs: DocInventoryEntry[] = [];
@@ -292,6 +392,10 @@ export async function runStaticScan(
 
   const normalizedTarget = targetPath.replace(/\\/g, "/").replace(/^\.\//, "");
   const targetContent = await readTextIfExists(path.join(repoRoot, normalizedTarget));
+  if (targetContent !== null && !docInventoryMap.has(normalizedTarget)) {
+    const { anchors } = extractHeadingAnchors(targetContent);
+    docInventoryMap.set(normalizedTarget, new Set(anchors.map((a) => a.toLowerCase())));
+  }
   const lintIssues =
     targetContent !== null
       ? await lintTargetMarkdown(

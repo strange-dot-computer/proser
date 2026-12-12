@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runStaticScan } from "../src/scanner/static-scanner.js";
+import { createDefaultConfig, resolveStaticScanOptions } from "../src/workspace/config.js";
 
 const tempDirs: string[] = [];
 
@@ -86,5 +87,69 @@ describe("runStaticScan", () => {
     const banned = snapshot.lintIssues.filter((i) => i.kind === "banned-pattern");
     expect(banned).toHaveLength(2);
     expect(banned.every((i) => i.line === 3)).toBe(true);
+  });
+
+  it("ignores site-root-relative links while still flagging broken relative links", async () => {
+    const repo = await makeTempRepo();
+    await mkdir(path.join(repo, "docs"), { recursive: true });
+    await writeFile(
+      path.join(repo, "docs", "intro.md"),
+      [
+        "# Introduction",
+        "",
+        "See [Quickstart](/docs/quickstart), [CLI](/docs/reference/cli/run#flags), and [Missing](./missing.md).",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const snapshot = await runStaticScan(repo, "docs/intro.md");
+    const broken = snapshot.lintIssues.filter((i) => i.kind === "broken-link");
+    expect(broken).toHaveLength(1);
+    expect(broken[0]?.detail).toBe("./missing.md");
+  });
+
+  it("scopes markdownDocs inventory using configured scan include and exclude patterns", async () => {
+    const repo = await makeTempRepo();
+    await mkdir(path.join(repo, "packages", "site", "content", "guides"), { recursive: true });
+    await mkdir(path.join(repo, "packages", "site", "content", "internal"), { recursive: true });
+    await mkdir(path.join(repo, "docs", "research"), { recursive: true });
+
+    await writeFile(
+      path.join(repo, "packages", "site", "content", "intro.md"),
+      "# Intro\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, "packages", "site", "content", "guides", "setup.mdx"),
+      "# Setup\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, "packages", "site", "content", "internal", "draft.md"),
+      "# Draft\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, "docs", "research", "secret.md"),
+      "# Secret\n",
+      "utf8",
+    );
+
+    const cfg = createDefaultConfig();
+    cfg.scan = {
+      include: ["packages/site/content"],
+      exclude: ["packages/site/content/internal/**"],
+    };
+
+    const snapshot = await runStaticScan(
+      repo,
+      "packages/site/content/intro.md",
+      resolveStaticScanOptions(cfg),
+    );
+
+    expect(snapshot.markdownDocs.map((d) => d.path)).toEqual([
+      "packages/site/content/guides/setup.mdx",
+      "packages/site/content/intro.md",
+    ]);
   });
 });

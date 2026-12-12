@@ -49,6 +49,11 @@ export interface ProserLintConfig {
   bannedPatterns?: string[];
 }
 
+export interface ProserScanConfig {
+  include?: string[];
+  exclude?: string[];
+}
+
 export interface ProserReviewConfig {
   coldReader?: boolean;
   verifier?: boolean;
@@ -112,6 +117,7 @@ export interface ProserConfig {
   writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;
   lint?: ProserLintConfig;
+  scan?: ProserScanConfig;
 }
 
 export interface WriterGap {

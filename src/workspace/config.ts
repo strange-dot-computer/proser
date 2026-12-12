@@ -123,6 +123,14 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
+  const mergedScan =
+    base.scan || override.scan
+      ? {
+          ...(base.scan ?? {}),
+          ...(override.scan ?? {}),
+        }
+      : undefined;
+
   const mergedReview =
     base.review || override.review
       ? {
@@ -182,6 +190,7 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
     ...(mergedWriter ? { writer: mergedWriter } : {}),
     ...(mergedGuides ? { guides: mergedGuides } : {}),
     ...(mergedLint ? { lint: mergedLint } : {}),
+    ...(mergedScan ? { scan: mergedScan } : {}),
   };
 }
 
@@ -352,6 +361,8 @@ export function resolveStaticScanOptions(config: ProserConfig): StaticScanOption
   return {
     forbidEmDash: config.lint?.forbidEmDash ?? true,
     ...(config.lint?.bannedPatterns ? { bannedPatterns: config.lint.bannedPatterns } : {}),
+    ...(config.scan?.include ? { include: config.scan.include } : {}),
+    ...(config.scan?.exclude ? { exclude: config.scan.exclude } : {}),
   };
 }
 
