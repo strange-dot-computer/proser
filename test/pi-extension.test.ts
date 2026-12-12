@@ -112,6 +112,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("proser_list_docs");
     expect(h.getActiveTools()).toContain("proser_read_doc");
     expect(h.getActiveTools()).toContain("proser_git_diff");
+    expect(h.getActiveTools()).toContain("proser_set_workspace");
     expect(h.getActiveTools()).toContain("proser_dispatch_writer");
     expect(h.getActiveTools()).toContain("proser_critique_doc");
     expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
@@ -440,5 +441,199 @@ describe("Proser interactive Pi extension", () => {
     await h.tools.get("proser_git_diff").execute("tc-diff", {}, undefined, undefined, ctx);
     expect(diffCalls[0]).toContain("*.md");
     expect(diffCalls[0]).toContain("*.mdx");
+  });
+
+  it("supports switching workspace worktree, advertises available Pi models, honors per-call model overrides, and blocks self-delegation", async () => {
+    const rootRepo = await makeTempRepo();
+    const worktreeDir = path.join(rootRepo, ".claude", "worktrees", "feat-docs");
+    await mkdir(worktreeDir, { recursive: true });
+    await initWorkspace(worktreeDir, {
+      targetDoc: "README.md",
+      surface: "readme",
+      provider: "google-ai-ultra",
+      model: "gemini-4-hydrogen",
+    });
+    await writeFile(path.join(worktreeDir, "README.md"), "# Worktree Doc\n\nOld body.\n", "utf8");
+
+    const llmCalls: LlmRequest[] = [];
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        llmCalls.push(req);
+        if (req.role === "critic") {
+          return {
+            text: JSON.stringify({ status: "pass", summary: "Clean.", findings: [] }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: "# Worktree Doc\n\nUpdated in worktree.\n",
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const paseoCalls: string[][] = [];
+    const fakeExec = async (command: string, args: string[]) => {
+      if (command === "paseo") {
+        paseoCalls.push(args);
+        return { stdout: "Done.", stderr: "" };
+      }
+      if (command === "git" && args[0] === "rev-parse") {
+        return { stdout: "feat/docs\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: rootRepo,
+      enablePaseo: true,
+      llmOverride: fakeLlm,
+      execOverride: fakeExec,
+    });
+
+    const ctx = {
+      ...h.makeCtx(rootRepo),
+      model: {
+        id: "gemini-4-hydrogen",
+        provider: "google-ai-ultra",
+        api: "google-generative-ai" as const,
+        reasoning: true,
+      },
+      modelRegistry: {
+        find(provider: string, modelId: string) {
+          if (provider === "google-ai-ultra") {
+            return {
+              id: modelId,
+              provider,
+              api: "google-generative-ai" as const,
+              reasoning: true,
+            };
+          }
+          return undefined;
+        },
+        getAvailable() {
+          return [
+            {
+              id: "gemini-4-hydrogen",
+              provider: "google-ai-ultra",
+              api: "google-generative-ai" as const,
+              reasoning: true,
+            },
+            {
+              id: "gemini-4-neon",
+              provider: "google-ai-ultra",
+              api: "google-generative-ai" as const,
+              reasoning: true,
+            },
+          ];
+        },
+        streamSimple() {
+          throw new Error("not used with llmOverride");
+        },
+      },
+    };
+
+    const beforeOut = await (h.handlers.get("before_agent_start") ?? [])[0](
+      { systemPrompt: "" },
+      ctx,
+    );
+    expect(beforeOut.systemPrompt).toContain("proser_set_workspace");
+    expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-hydrogen");
+    expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-neon");
+    expect(beforeOut.systemPrompt).toContain("AGENTS.md");
+
+    // Rejects nonexistent workspace path
+    const badSwitch = await h.tools.get("proser_set_workspace").execute(
+      "tc-ws-bad",
+      { path: ".claude/worktrees/does-not-exist" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(badSwitch.content[0].text).toContain("Directory not found");
+
+    // Switches into the worktree and writes there (not rootRepo)
+    const okSwitch = await h.tools.get("proser_set_workspace").execute(
+      "tc-ws-ok",
+      { path: ".claude/worktrees/feat-docs" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(okSwitch.content[0].text).toContain("feat-docs");
+
+    await h.tools.get("proser_dispatch_writer").execute(
+      "tc-w-override",
+      {
+        doc: "README.md",
+        lifecycle: "fresh_doc",
+        steer_prompt: "Tighten the opening.",
+        model: "google-ai-ultra/gemini-4-neon",
+        reasoning: "medium",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(await readFile(path.join(worktreeDir, "README.md"), "utf8")).toContain(
+      "Updated in worktree.",
+    );
+    expect(await readFile(path.join(rootRepo, "README.md"), "utf8")).toContain("Initial text.");
+    const writerReq = llmCalls.find((c) => c.role === "writer");
+    expect(writerReq?.provider).toBe("google-ai-ultra");
+    expect(writerReq?.model).toBe("gemini-4-neon");
+    expect(writerReq?.reasoning).toBe("medium");
+
+    // Per-call override on proser_critique_doc
+    await h.tools.get("proser_critique_doc").execute(
+      "tc-c-override",
+      {
+        doc: "README.md",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        reasoning: "high",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const criticReq = llmCalls.find((c) => c.role === "critic");
+    expect(criticReq?.provider).toBe("google-ai-ultra");
+    expect(criticReq?.model).toBe("gemini-4-neon");
+    expect(criticReq?.reasoning).toBe("high");
+
+    // Paseo delegation forwards model + thinking and refuses self-delegation to proser
+    const selfDelegate = await h.tools.get("proser_delegate_paseo").execute(
+      "tc-self",
+      { task: "Orient workspace", provider: "proser" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(selfDelegate.content[0].text).toContain("coding provider");
+
+    await h.tools.get("proser_delegate_paseo").execute(
+      "tc-paseo-model",
+      {
+        task: "Check repo conventions",
+        provider: "codex",
+        model: "gpt-5.4",
+        thinking: "high",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const lastPaseo = paseoCalls.at(-1) ?? [];
+    expect(lastPaseo).toContain("--provider");
+    expect(lastPaseo).toContain("codex");
+    expect(lastPaseo).toContain("--model");
+    expect(lastPaseo).toContain("gpt-5.4");
+    expect(lastPaseo).toContain("--thinking");
+    expect(lastPaseo).toContain("high");
   });
 });

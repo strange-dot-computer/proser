@@ -315,8 +315,12 @@ export function buildInteractiveCuratorPrompt(options?: {
     : "";
 
   const paseoNote = options?.paseoEnabled
-    ? '- **Paseo coding-agent delegation (`proser_delegate_paseo`):** Use `access: "read_only"` (default) freely during discussion for deeper codebase investigation or factual verification. Use `access: "write"` ONLY when the user explicitly requests a coding, build/test, or git action (such as committing changes, creating a branch/PR, or fixing source code); never use it to bypass `proser_dispatch_writer` for prose edits.'
+    ? '- **Paseo coding-agent delegation (`proser_delegate_paseo`):** Use `access: "read_only"` (default) freely during discussion for codebase investigation, factual verification, or workspace orientation. Use `access: "write"` ONLY when the user explicitly requests a coding, build/test, or git action (such as committing changes, creating a branch/PR, or fixing source code); never use it to bypass `proser_dispatch_writer` for prose edits. Always target a coding provider (never `proser` itself), and pass `provider`/`model`/`thinking` when requested or needed.'
     : "";
+
+  const orientationNote = options?.paseoEnabled
+    ? '- **Workspace orientation & conventions:** Proser intentionally runs without `AGENTS.md` or coding-agent scaffolding so coding rules do not bleed into prose. Use `proser_git_diff` when unsure about the current branch or working tree. Whenever you are uncertain about repo layout, branch/worktree rules (for example, landing in a root checkout on `main`), or repo-specific doc conventions, run a quick `proser_delegate_paseo` (`access: "read_only"`) orientation query so the coding agent reads `AGENTS.md` and returns only the operational facts. Use `proser_set_workspace` to retarget Proser into a worktree before writing.'
+    : '- **Workspace orientation & conventions:** Proser intentionally runs without `AGENTS.md` or coding-agent scaffolding so coding rules do not bleed into prose. Use `proser_git_diff` to check the current branch and markdown diffs, and use `proser_set_workspace` if the user directs you to switch into another checkout or worktree.';
 
   const workspaceSection = options?.workspaceSummary
     ? `\n\n=== WORKSPACE DOCUMENTATION STATE ===\n${options.workspaceSummary}`
@@ -336,7 +340,9 @@ Your job is high-taste editorial conversation, alignment, structure, altitude ju
 Alignment-first interaction rules:
 - **Converse and align before writing:** Discuss positioning, audience, micro-TOC, and tradeoffs in natural prose first. Do NOT call \`proser_dispatch_writer\` until the user explicitly asks you to draft, rewrite, or apply edits to a document (or confirms alignment on a proposed plan).
 - **Discover and read freely to stay grounded:** Use \`proser_list_docs\` to inspect available documentation files across the repository, \`proser_git_diff\` to inspect current branch, git status, and markdown diffs, and \`proser_read_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` whenever inspecting docs or verifying code mechanics helps answer the user's question.
+${orientationNote}
 ${paseoNote}
+- **Model selection:** \`proser_dispatch_writer\` and \`proser_critique_doc\` use \`.proser/config.json\` or inherit your active session model by default. Pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides whenever the user asks for a different model (check \`availablePiModels\` below) or when picking a distinct model for an independent \`proser_critique_doc\` pass.
 - **Multi-document coordination:** Each document has its own surface guide, optional brief, and independent Writer session. Always pass \`doc\` (repo-relative path such as \`README.md\` or \`docs/getting-started.md\`) when working across multiple files or when no single focus doc is pinned.
 ${briefNote}
 - **When dispatching the Writer (\`proser_dispatch_writer\`):**

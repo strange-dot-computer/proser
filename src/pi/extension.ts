@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -33,6 +34,7 @@ import type {
   ProserConfig,
   ProserState,
   ReasoningEffort,
+  RoleName,
   WriterLifecycleMode,
 } from "../types.js";
 import {
@@ -81,6 +83,7 @@ export interface PiModelLike {
 
 export interface PiModelRegistryLike {
   find(provider: string, modelId: string): PiModelLike | undefined;
+  getAvailable?: () => PiModelLike[];
   streamSimple(
     model: PiModelLike,
     context: Context,
@@ -132,6 +135,7 @@ const CORE_PROSER_TOOLS = [
   "proser_list_docs",
   "proser_read_doc",
   "proser_git_diff",
+  "proser_set_workspace",
   "proser_read_plan",
   "proser_write_plan",
   "proser_investigate_code",
@@ -419,11 +423,89 @@ async function discoverWorkspaceDocs(
   return results;
 }
 
+function getAvailablePiModelIds(ctx: PiExtensionContextLike): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (provider: string, id: string) => {
+    const key = `${provider}/${id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  };
+  if (ctx.model) {
+    push(ctx.model.provider, ctx.model.id);
+  }
+  const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+  for (const m of available) {
+    push(m.provider, m.id);
+  }
+  return out;
+}
+
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "none",
+  "low",
+  "medium",
+  "high",
+]);
+
+function applyPerCallRoleOverride(
+  config: ProserConfig,
+  roles: RoleName[],
+  params: Record<string, unknown>,
+  ctx: PiExtensionContextLike,
+): ProserConfig {
+  let provider =
+    typeof params.provider === "string" && params.provider.trim()
+      ? params.provider.trim()
+      : undefined;
+  let model =
+    typeof params.model === "string" && params.model.trim() ? params.model.trim() : undefined;
+  const rawReasoning =
+    typeof params.reasoning === "string" && params.reasoning.trim()
+      ? (params.reasoning.trim() as ReasoningEffort)
+      : undefined;
+  const reasoning =
+    rawReasoning && VALID_REASONING_EFFORTS.has(rawReasoning) ? rawReasoning : undefined;
+
+  if (!provider && model && model.includes("/")) {
+    const slashIdx = model.indexOf("/");
+    const candProvider = model.slice(0, slashIdx);
+    const candModel = model.slice(slashIdx + 1);
+    const available = getAvailablePiModelIds(ctx);
+    if (
+      ctx.modelRegistry?.find(candProvider, candModel) ||
+      available.includes(`${candProvider}/${candModel}`)
+    ) {
+      provider = candProvider;
+      model = candModel;
+    }
+  }
+
+  if (!provider && !model && !reasoning) {
+    return config;
+  }
+
+  const nextRoles = { ...config.roles };
+  for (const role of roles) {
+    nextRoles[role] = {
+      ...nextRoles[role],
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoning ? { reasoning } : {}),
+    };
+  }
+  return { ...config, roles: nextRoles };
+}
+
 export function registerProserPiExtension(
   pi: PiExtensionApiLike,
   options?: ProserPiExtensionOptions,
 ): void {
   const fallbackClient = new PiAiClient();
+  let repoRootOverride: string | undefined =
+    options?.defaultRepoRoot?.trim() || process.env.PROSER_REPO_ROOT?.trim() || undefined;
   let focusedDoc: string | undefined =
     options?.defaultDoc?.trim() || process.env.PROSER_DOC?.trim() || undefined;
   let paseoEnabledOverride: boolean | undefined =
@@ -433,7 +515,7 @@ export function registerProserPiExtension(
       : undefined);
 
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
-    path.resolve(options?.defaultRepoRoot ?? process.env.PROSER_REPO_ROOT ?? ctx.cwd);
+    path.resolve(repoRootOverride ?? ctx.cwd);
 
   const resolveWorkspace = async (ctx: PiExtensionContextLike) => {
     const repoRoot = getRepoRoot(ctx);
@@ -519,8 +601,16 @@ export function registerProserPiExtension(
     const state = await loadState(repoRoot);
     const docs = await discoverWorkspaceDocs(repoRoot, config, state);
 
+    const availableModels = getAvailablePiModelIds(ctx);
     const summaryLines: string[] = [
+      `workspaceRoot: ${repoRoot}`,
       `mode: ${focusedResolved ? `focused (${focusedResolved.entry.target}, multi-doc enabled)` : "workspace-wide (multi-doc)"}`,
+      `activeSessionModel: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "configured via .proser/config.json"}`,
+      ...(availableModels.length > 0
+        ? [
+            `availablePiModels: ${availableModels.slice(0, 20).join(", ")}${availableModels.length > 20 ? `, ... (+${availableModels.length - 20} more)` : ""}`,
+          ]
+        : []),
       `paseoDelegationEnabled: ${paseoEnabled}`,
     ];
 
@@ -711,6 +801,75 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
+    name: "proser_set_workspace",
+    label: "Switch Workspace / Worktree",
+    description:
+      "Switch Proser's active repository root to another directory or git worktree (absolute path or relative to the current workspace root). Use when moving off a root checkout on main into a branch worktree.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description:
+            "Target workspace or worktree directory (e.g. .claude/worktrees/feat-docs or /abs/path).",
+        },
+      },
+      required: ["path"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const rawPath = String(params.path ?? "").trim();
+      if (!rawPath) {
+        return {
+          content: [{ type: "text", text: "Provide a non-empty directory `path`." }],
+          details: { ok: false },
+        };
+      }
+      const resolved = path.resolve(getRepoRoot(ctx), rawPath);
+      try {
+        const info = await stat(resolved);
+        if (!info.isDirectory()) {
+          return {
+            content: [{ type: "text", text: `Directory not found (path is not a directory): ${resolved}` }],
+            details: { ok: false, path: resolved },
+          };
+        }
+      } catch {
+        return {
+          content: [{ type: "text", text: `Directory not found: ${resolved}` }],
+          details: { ok: false, path: resolved },
+        };
+      }
+
+      repoRootOverride = resolved;
+      focusedDoc = undefined;
+      const { config, paseoEnabled } = await resolveWorkspace(ctx);
+      syncActiveTools(paseoEnabled);
+      ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
+
+      const exec = options?.execOverride ?? defaultGitExec;
+      let branch = "unknown";
+      try {
+        const res = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: resolved });
+        branch = res.stdout.trim() || "unknown";
+      } catch {
+        // Non-git directory
+      }
+
+      const state = await loadState(resolved);
+      const docs = await discoverWorkspaceDocs(resolved, config, state);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Switched Proser workspace to ${resolved} (branch: ${branch}, ${docs.length} docs discovered).`,
+          },
+        ],
+        details: { ok: true, workspaceRoot: resolved, branch, docCount: docs.length },
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "proser_read_plan",
     label: "Read Editorial Brief",
     description: "Read the optional editorial brief/plan for a document.",
@@ -852,7 +1011,18 @@ export function registerProserPiExtension(
             "Delegation scope: 'read_only' (default) for non-mutating research/verification, or 'write' ONLY for explicit user-requested git/coding actions.",
         },
         doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
-        provider: { type: "string", description: "Optional Paseo provider override (e.g. codex/gpt-5.4 or claude/sonnet)." },
+        provider: {
+          type: "string",
+          description: "Optional Paseo coding provider override (e.g. codex or antigravity; never proser).",
+        },
+        model: {
+          type: "string",
+          description: "Optional model override for the Paseo coding agent (e.g. gpt-5.4).",
+        },
+        thinking: {
+          type: "string",
+          description: "Optional thinking/reasoning level for the Paseo coding agent (e.g. low, medium, high).",
+        },
         mode: { type: "string", description: "Optional Paseo agent mode (e.g. plan or auto)." },
         workspace: { type: "string", description: "Optional Paseo workspace ID." },
         structured_fact_card: {
@@ -872,14 +1042,37 @@ export function registerProserPiExtension(
       const task = String(params.task ?? "").trim();
       const access: PaseoDelegationAccess =
         params.access === "write" ? "write" : "read_only";
-      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
       const mergedPaseo = {
         ...(config.paseo ?? {}),
         ...(config.investigator?.paseo ?? {}),
-        ...(typeof params.provider === "string" ? { provider: params.provider } : {}),
-        ...(typeof params.mode === "string" ? { mode: params.mode } : {}),
-        ...(typeof params.workspace === "string" ? { workspace: params.workspace } : {}),
+        ...(typeof params.provider === "string" && params.provider.trim()
+          ? { provider: params.provider.trim() }
+          : {}),
+        ...(typeof params.model === "string" && params.model.trim()
+          ? { model: params.model.trim() }
+          : {}),
+        ...(typeof params.thinking === "string" && params.thinking.trim()
+          ? { thinking: params.thinking.trim() }
+          : {}),
+        ...(typeof params.mode === "string" && params.mode.trim()
+          ? { mode: params.mode.trim() }
+          : {}),
+        ...(typeof params.workspace === "string" && params.workspace.trim()
+          ? { workspace: params.workspace.trim() }
+          : {}),
       };
+      if (mergedPaseo.provider?.toLowerCase() === "proser") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: 'Cannot delegate to provider "proser" from inside Proser. Pass a coding provider such as "codex" or "antigravity".',
+            },
+          ],
+          details: { error: "invalid_delegate_provider", provider: mergedPaseo.provider },
+        };
+      }
+      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
       const structured =
         typeof params.structured_fact_card === "boolean"
           ? params.structured_fact_card
@@ -944,6 +1137,20 @@ export function registerProserPiExtension(
           items: { type: "string" },
           description: "Optional repo-relative peer doc paths to include in Writer context.",
         },
+        provider: {
+          type: "string",
+          description: "Optional LLM provider override for this Writer pass (e.g. google-ai-ultra).",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model override for this Writer pass (model ID or provider/model from availablePiModels).",
+        },
+        reasoning: {
+          type: "string",
+          enum: ["none", "low", "medium", "high"],
+          description: "Optional reasoning effort override for this Writer pass.",
+        },
       },
       required: ["lifecycle", "steer_prompt"],
     },
@@ -958,7 +1165,8 @@ export function registerProserPiExtension(
           details: { error: "missing_doc", availableDocs: target.availableDocs },
         };
       }
-      const { repoRoot, config, slug, entry } = target;
+      const { repoRoot, slug, entry } = target;
+      const config = applyPerCallRoleOverride(target.config, ["writer"], params, ctx);
       const lifecycle = String(params.lifecycle) as WriterLifecycleMode;
       const peerDocs = Array.isArray(params.peer_docs)
         ? params.peer_docs.map(String)
@@ -1050,6 +1258,20 @@ export function registerProserPiExtension(
           enum: ["editorial", "cold_read", "both"],
           description: "Review lens to run (default: editorial).",
         },
+        provider: {
+          type: "string",
+          description: "Optional LLM provider override for this critique pass.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model override for this critique pass (model ID or provider/model from availablePiModels).",
+        },
+        reasoning: {
+          type: "string",
+          enum: ["none", "low", "medium", "high"],
+          description: "Optional reasoning effort override for this critique pass.",
+        },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {
@@ -1063,7 +1285,13 @@ export function registerProserPiExtension(
           details: { error: "missing_doc", availableDocs: target.availableDocs },
         };
       }
-      const { repoRoot, config, slug, entry } = target;
+      const { repoRoot, slug, entry } = target;
+      const config = applyPerCallRoleOverride(
+        target.config,
+        ["critic", "coldReader"],
+        params,
+        ctx,
+      );
       const mode = typeof params.mode === "string" ? params.mode : "editorial";
       const llm = getLlm(ctx);
 
@@ -1095,6 +1323,34 @@ export function registerProserPiExtension(
         ],
         details: { target: entry.target, critic, coldRead },
       };
+    },
+  });
+
+  pi.registerCommand("proser-cwd", {
+    description: "Show or switch Proser's active workspace/worktree root (/proser-cwd [path])",
+    async handler(args, ctx) {
+      const next = args.trim();
+      if (!next) {
+        ctx.ui?.notify?.(`Active Proser workspace: ${getRepoRoot(ctx)}`, "info");
+        return;
+      }
+      const resolved = path.resolve(getRepoRoot(ctx), next);
+      try {
+        const info = await stat(resolved);
+        if (!info.isDirectory()) {
+          ctx.ui?.notify?.(`Not a directory: ${resolved}`, "error");
+          return;
+        }
+      } catch {
+        ctx.ui?.notify?.(`Directory not found: ${resolved}`, "error");
+        return;
+      }
+      repoRootOverride = resolved;
+      focusedDoc = undefined;
+      const { paseoEnabled } = await resolveWorkspace(ctx);
+      syncActiveTools(paseoEnabled);
+      ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
+      ctx.ui?.notify?.(`Switched Proser workspace to ${resolved}`, "info");
     },
   });
 
