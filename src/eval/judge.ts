@@ -140,8 +140,8 @@ export async function calibrateJudge(options: Pick<PairwiseOptions, "llm" | "jud
   ) => ReturnType<typeof judgePairwise>;
 }) {
   const judges = eligibleJudges(options.judges, options.generatorModels);
-  const pairs = options.pairs.filter((pair) => pair.split === "holdout");
-  if (!pairs.length) throw new Error("Calibration requires at least one holdout pair.");
+  const pairs = options.pairs.filter((pair) => pair.split === "holdout" && pair.generalizability === "durable_taste");
+  if (!pairs.length) throw new Error("Calibration requires at least one durable_taste holdout pair.");
   const outcomes = [];
   const tags = new Map<string, { hits: number; total: number }>();
   let hits = 0;

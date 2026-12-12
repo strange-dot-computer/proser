@@ -62,6 +62,8 @@ it("scores only holdout pairs and reports the blind spot without showing critiqu
     pair,
     { ...pair, id: "miss", rejectedExcerpt: "Wrong", acceptedExcerpt: "Right", failureTags: ["cadence"] },
     { ...pair, id: "dev", split: "dev" },
+    { ...pair, id: "project", generalizability: "project_specific" },
+    { ...pair, id: "fact", generalizability: "one_off_fact" },
   ] });
   expect(calls).toBe(8);
   expect(report).toMatchObject({
@@ -157,6 +159,25 @@ it("resumes a partially funded judge swap without charging the completed orderin
   expect(result.value.winner).toBe("A");
   expect(calls).toBe(2);
   expect(resumed.cost).toMatchObject({ requests: 1, cacheHits: 1 });
+});
+
+it("reconciles reservedTokens down to reported provider usage", async () => {
+  const { createEvalBudget } = await import("../src/eval/runner.js");
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), "proser-eval-reconcile-"));
+  roots.push(cacheDir);
+  const llm: LlmClient = {
+    async complete() {
+      return { ...verdict("A+"), usage: { input: 350, output: 150, totalTokens: 500 } };
+    },
+  };
+  const budget = createEvalBudget(llm, 10_000);
+  await budget.forStage(cacheDir, "reconcile").run((client) =>
+    client.complete({
+      role: "critic", provider: "openai", model: "gpt-test", reasoning: "low",
+      systemPrompt: "x".repeat(4000), maxTokens: 1600,
+      messages: [{ role: "user", content: "Compare." }],
+    }));
+  expect(budget.cost).toMatchObject({ reservedTokens: 500, uncachedTokens: 500, requests: 1 });
 });
 
 it("continues the v0.2 Writer session across critiques while the compressed Reviewer uses fresh drafts", async () => {

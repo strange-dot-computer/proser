@@ -136,7 +136,7 @@ export function createEvalBudget(llm: LlmClient, maxTokens?: number) {
           const used = tokens(response, reservation);
           cost.uncachedTokens += used;
           modelTokens += used;
-          cost.reservedTokens += Math.max(0, used - reservation);
+          cost.reservedTokens += used - reservation;
           if (response.stopReason === "stop" && response.toolCalls.length === 0) {
             await saveJson(file, { response, reservation });
           }
