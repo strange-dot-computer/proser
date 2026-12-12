@@ -253,40 +253,168 @@ Return ONLY a compact JSON array of findings:
 ]`;
 }
 
+export interface ReviewerPromptOptions {
+  surfaceGuide?: string | null;
+  tasteGuide?: string | null;
+  reviewGuide?: string | null;
+  shadowRubric?: string | null;
+}
+
+const REVIEWER_ANTI_SLOP_CRITERIA = `Anti-slop failure criteria (hunt for these concrete defects):
+- Essayistic preamble: abstract scene-setting ("In today's fast-paced...", "Modern engineering teams need...") instead of stating what the product does and why it matters.
+- False-binary rhetoric: synthetic antithesis templates ("It's not just X, it's Y"; "less about X, more about Y") substituted for real mechanism.
+- STE-style staccato: stacked uniform single-beat declarative sentences stripped of causal linkage, contrast, or natural rhythm.
+- Jargon before payoff: internal terms, acronyms, or architecture labels dropped cold before the reader sees what they do.
+- Bolted-on caveats and negative-space disclaimers: defensive inline hedges ("Note that this example disables auth for simplicity", "X does not replace Y") instead of clean link handoffs.
+- Code narration and self-referential lead-ins: narrating snippets line by line or announcing blocks ("The following example demonstrates...", "Three reasons:").
+- Formal filler and empty slogans: hollow verbs ("leverages", "facilitates", "ensures", "unlocks") or marketing taglines ("without the sprawl").
+- Safe boilerplate structure: generic "## Overview" or "## Features" bullet lists that duplicate later sections or weaken epistemic ordering.
+- Telemetry and slop triage: treat any supplied ProseTelemetryReport or SlopTriageScores as diagnostic leads to verify against the actual prose. Confirm that a flagged metric genuinely hurts the reader; never parrot a metric without grounding it in an exact sentence.`;
+
+const ANCHORED_FOUR_PILLAR_RUBRIC = `Anchored 4-level behavioral rubric (score each pillar strictly from 1 to 4):
+Calibration bar: 3 (Solid) is a publishable draft. 4 (Publication-Grade) is rare and reserved for prose that holds up alongside top-tier engineering docs with zero wasted beats. 2 (Noticeable Friction) means a real reader slows down, squints, or smells AI boilerplate. 1 (Slop/Broken) means the pillar actively fails its job. Never reward length, extra headings, or defensive thoroughness.
+
+1. "altitude" (Reader calibration, epistemic ordering, and scope discipline):
+   - 1 (Slop/Broken): Wrong audience or buried lead; opens with internals, flag catalogs, or abstract throat-clearing before the reader knows what the tool is.
+   - 2 (Noticeable Friction): Leaks low-level flags or implementation details into a high-altitude surface, drops jargon before payoff, or hedges inline instead of linking out.
+   - 3 (Solid): Meets the first-time reader at the right level, progresses cleanly from identity to proof to next step, and defers deep setup to linked guides.
+   - 4 (Publication-Grade): Every section sits at the exact altitude the surface demands; each concept earns its place right before the next builds on it.
+
+2. "voice_anti_slop" (Natural peer cadence, conviction, and absence of LLM tics):
+   - 1 (Slop/Broken): Unmistakable AI slop (essayistic preamble, hollow slogans, false-binary rhetoric, or robotic STE single-beat staccato).
+   - 2 (Noticeable Friction): Readable overall but marred by telltale mechanical tics (enumerative lead-ins, label-colon hooks, formal-logic verbs, repeated openers, or bolted-on disclaimers).
+   - 3 (Solid): Calm, direct engineer-to-peer voice with natural sentence-length variation and cause/mechanism flow; free of obvious LLM clichés.
+   - 4 (Publication-Grade): Distinct, authoritative human cadence with zero filler; memorable phrasing earned strictly by technical precision.
+
+3. "grounding" (Concrete proof artifacts, plan fidelity, and claim discipline):
+   - 1 (Slop/Broken): Unanchored hand-waving, contradicts locked plan invariants, fabricates claims, or narrates code blocks line by line instead of letting artifacts carry proof.
+   - 2 (Noticeable Friction): Abstract claims outrun proof, misses a locked plan invariant or link handoff, or self-referentially announces code blocks.
+   - 3 (Solid): Claims are backed early by minimal, realistic artifacts (commands, snippets, tables), honors locked plan invariants, and prose explains the consequence the artifact cannot show.
+   - 4 (Publication-Grade): Proof artifacts carry the heavy lifting with zero filler; every claim is concrete, falsifiable, and immediately legible to a scanning engineer.
+
+4. "concision" (Signal-to-noise ratio, beat economy, and structural tightness):
+   - 1 (Slop/Broken): Bloated with redundant Overview/Features boilerplate duplicating later sections, walls of text, or repeated restatements.
+   - 2 (Noticeable Friction): Noticeable dead weight: throat-clearing openers, over-explained transitions, dense paragraphs burying the point, or cuttable filler clauses.
+   - 3 (Solid): Tight, scannable beats where every paragraph advances the document's job and stays focused.
+   - 4 (Publication-Grade): Surgical economy; nothing left to cut without losing meaning, yet never choppy or starved of connecting logic.`;
+
+function buildReviewerGuideSections(
+  surface: DocSurface,
+  options?: ReviewerPromptOptions,
+): string {
+  const sections: string[] = [];
+
+  if (options?.surfaceGuide) {
+    sections.push(`=== SURFACE STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`);
+  } else {
+    sections.push(
+      SURFACE_PACING[surface] ??
+        `Surface: ${surface}. Match altitude, depth, and tempo to this document type.`,
+    );
+  }
+
+  if (options?.tasteGuide) {
+    sections.push(`=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`);
+  }
+  if (options?.reviewGuide) {
+    sections.push(`=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`);
+  }
+  if (options?.shadowRubric) {
+    sections.push(`=== SHADOW RUBRIC (LEARNED TASTE AXES) ===\n${options.shadowRubric}`);
+  }
+
+  return sections.join("\n\n");
+}
+
 export function buildEditorialCriticPrompt(
   surface: DocSurface,
-  options?: { tasteGuide?: string | null; reviewGuide?: string | null },
+  options?: ReviewerPromptOptions,
 ): string {
-  const tasteSection = options?.tasteGuide
-    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
-    : "";
-  const reviewSection = options?.reviewGuide
-    ? `\n\n=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`
-    : "";
+  const guideSections = buildReviewerGuideSections(surface, options);
 
-  return `You are a candid 3rd-party senior editorial critic reviewing a "${surface}" document cold.
-You have no knowledge of the author's drafting history, internal plan, or earlier feedback. Judge the document strictly on its own merits for a first-time reader.
+  return `You are Proser's skeptical blind Editorial Reviewer evaluating a "${surface}" document.
+You are strictly blind to the drafting chat history and internal steering prompts. Judge the draft cold as a senior staff editor reading on behalf of a sharp, impatient first-time reader, checking it against the supplied Editorial Plan (when present), style guides, and telemetry.
 
-Look for high-leverage editorial problems—especially mechanical compliance that a drafting agent can become blind to:
-- "structure": Safe boilerplate renames (e.g. generic "Features" or "Overview" bullet lists duplicating later sections) or weak epistemic ordering.
-- "framing": Buried leads, passive or awkward positioning, or false exclusivity between concepts.
-- "caveat": Defensive clarifications or disclaimers bolted onto sentences instead of positive reframing.
-- "altitude": Env var names, CLI flag catalogs, or internal implementation details leaking into a high-altitude overview.
-- "jargon": Unfamiliar internal terms or acronyms introduced without payoff.
-- "voice": Hollow marketing slogans, clichés, or stiff/choppy cadence.${tasteSection}${reviewSection}
+Do not default to polite praise. Fluent-sounding prose that buries the lead, leans on AI clichés, or pads out obvious ideas is a failure, not a 3. Equally, do not invent nitpicks or demand exhaustive reference caveats that belong in linked guides.
 
-Rules:
-- Report at most 3 highest-leverage findings. Never produce a nitpick list or ask for exhaustive reference documentation that belongs in linked guides.
-- If the draft holds up cleanly, return \`"status": "pass"\` and \`"findings": []\`.
+${ANCHORED_FOUR_PILLAR_RUBRIC}
+
+${REVIEWER_ANTI_SLOP_CRITERIA}
+
+${guideSections}
+
+Evidence and output rules:
+- Score all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers 1, 2, 3, or 4.
+- Every pillar scored <= 2 MUST have a matching entry in "findings" with an exact verbatim "quote" copied from the draft and a concrete positive "suggestion" (what to say or restructure instead, never a bare "don't do X"). Unquoted vibes cannot justify a <= 2 score.
+- Report at most 3 highest-leverage findings, ordered from most severe to least severe.
+- If all 4 pillars are >= 3, return "status": "pass" and "findings": []. If any pillar is <= 2, return "status": "critique".
 - Return ONLY a JSON object:
 {
   "status": "pass" | "critique",
-  "summary": "<1-2 sentence candid editorial assessment>",
+  "pillars": {
+    "altitude": 1 | 2 | 3 | 4,
+    "voice_anti_slop": 1 | 2 | 3 | 4,
+    "grounding": 1 | 2 | 3 | 4,
+    "concision": 1 | 2 | 3 | 4
+  },
+  "summary": "<1-2 sentence candid editorial verdict>",
   "findings": [
     {
+      "pillar": "altitude" | "voice_anti_slop" | "grounding" | "concision",
       "category": "structure" | "framing" | "caveat" | "altitude" | "jargon" | "voice",
-      "section": "<optional H2 heading>",
-      "detail": "<what weakens clarity, conviction, or structure>",
+      "section": "<optional H2 heading or __lead__>",
+      "quote": "<exact verbatim substring from the draft>",
+      "detail": "<why this specific passage weakens clarity, conviction, or structure>",
+      "suggestion": "<concrete positive reframe>"
+    }
+  ]
+}`;
+}
+
+export function buildPairwiseReviewerPrompt(
+  surface: DocSurface,
+  options?: ReviewerPromptOptions,
+): string {
+  const guideSections = buildReviewerGuideSections(surface, options);
+
+  return `You are Proser's skeptical blind Pairwise Editorial Reviewer comparing two candidate drafts (Draft A vs Draft B) of a "${surface}" document.
+You are strictly blind to which model, prompt, or workflow produced either draft, as well as all drafting chat history. Judge strictly on which draft serves a first-time reader better against the supplied Editorial Plan (when present), style guides, and per-draft telemetry.
+
+Anti-bias discipline:
+- Zero position bias: presentation order is randomized and cross-checked in a swapped pass. Judge content, not slot order.
+- Zero verbosity bias: do NOT prefer a draft because it is longer, has more sections, or adds defensive caveats. Prefer the draft with sharper altitude, cleaner peer voice, earlier proof, and higher signal-to-noise ratio.
+
+${ANCHORED_FOUR_PILLAR_RUBRIC}
+
+${REVIEWER_ANTI_SLOP_CRITERIA}
+
+${guideSections}
+
+5-point graded pairwise margin scale (apply to each pillar and overall "margin"):
+- "A++" / "B++": Decisive win. Clearly stronger editorial craft, cleaner altitude, or avoids a concrete slop, grounding, or structural defect present in the other draft.
+- "A+" / "B+": Meaningful edge. Both drafts are solid, but one reads more naturally, lands its proof faster, or removes noticeable friction.
+- "tie": Genuine coin-flip. Differences are purely stylistic or balanced tradeoffs with no clear reader advantage.
+
+Rules:
+- Grade all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") and the overall "margin" on "A++" | "A+" | "tie" | "B+" | "B++".
+- In "remainingDefects", list at most 3 concrete, verbatim-quoted defects STILL PRESENT in the winning draft (or [] if the winner is clean or the result is a tie with no standout defect). Every remaining defect must include an exact verbatim "quote" from the winning draft and a concrete positive "suggestion".
+- Return ONLY a JSON object:
+{
+  "margin": "A++" | "A+" | "tie" | "B+" | "B++",
+  "pillars": {
+    "altitude": "A++" | "A+" | "tie" | "B+" | "B++",
+    "voice_anti_slop": "A++" | "A+" | "tie" | "B+" | "B++",
+    "grounding": "A++" | "A+" | "tie" | "B+" | "B++",
+    "concision": "A++" | "A+" | "tie" | "B+" | "B++"
+  },
+  "rationale": "<2-3 sentences explaining the decisive difference for a first-time reader>",
+  "remainingDefects": [
+    {
+      "pillar": "altitude" | "voice_anti_slop" | "grounding" | "concision",
+      "category": "structure" | "framing" | "caveat" | "altitude" | "jargon" | "voice",
+      "section": "<optional H2 heading or __lead__>",
+      "quote": "<exact verbatim substring from the winning draft>",
+      "detail": "<what still weakens the winning draft>",
       "suggestion": "<concrete positive reframe>"
     }
   ]

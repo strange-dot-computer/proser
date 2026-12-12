@@ -266,17 +266,59 @@ export type EditorialCritiqueCategory =
   | "jargon"
   | "voice";
 
+export type ReviewerPillar =
+  | "altitude"
+  | "voice_anti_slop"
+  | "grounding"
+  | "concision";
+
+export type RubricTier = 1 | 2 | 3 | 4;
+
+export type ReviewerPillarScores = Record<ReviewerPillar, RubricTier>;
+
+export type PairwiseMargin = "A++" | "A+" | "tie" | "B+" | "B++";
+
+export type SlopTriageDefectKind =
+  | "essay_preamble"
+  | "false_binary"
+  | "ste_staccato"
+  | "jargon_before_payoff"
+  | "bolted_on_caveat";
+
+export interface SlopTriageFlaggedParagraph {
+  paragraphIndex: number;
+  labels: Partial<Record<SlopTriageDefectKind, number>>;
+  excerpt?: string;
+}
+
+export interface SlopTriageScores {
+  scores: Partial<Record<SlopTriageDefectKind, number>>;
+  flaggedParagraphs?: SlopTriageFlaggedParagraph[];
+}
+
 export interface EditorialCritiqueFinding {
   category: EditorialCritiqueCategory;
+  pillar?: ReviewerPillar;
   section?: string;
+  quote?: string;
   detail: string;
   suggestion: string;
 }
 
 export interface EditorialCritique {
   status: "pass" | "critique";
+  pillars: ReviewerPillarScores;
   summary: string;
   findings: EditorialCritiqueFinding[];
+}
+
+export interface PairwiseReviewResult {
+  winner: "A" | "B" | "tie";
+  margin: PairwiseMargin;
+  positionSwappedAgreement: boolean;
+  pillars: Record<ReviewerPillar, PairwiseMargin>;
+  rationale: string;
+  remainingDefects: EditorialCritiqueFinding[];
 }
 
 export interface VerdictRecord {
