@@ -46,7 +46,7 @@ export function createDefaultConfig(): ProserConfig {
     roles: {
       researcher: { reasoning: "medium" },
       planner: { reasoning: "medium" },
-      writer: { reasoning: "low" },
+      writer: {},
       verifier: { reasoning: "medium" },
       coldReader: { reasoning: "low" },
       critic: { reasoning: "medium" },
@@ -522,4 +522,36 @@ export async function initWorkspace(
 
   await saveConfig(repoRoot, config);
   return { config, docSlug };
+}
+
+export function resolveCrossFamilyRoleConfig(
+  config: ProserConfig,
+  role: "writer" | "critic",
+  avoidProvider: string | readonly string[] | undefined,
+  availablePiModels: readonly { provider: string; id: string }[],
+  surface?: DocSurface,
+): ResolvedRoleModelConfig {
+  const pinned = config.roles[role];
+  const family = (provider: string) => {
+    const normalized = provider.toLowerCase();
+    if (/^azure(?:-|$)/.test(normalized)) return "openai";
+    return normalized.split("-")[0];
+  };
+  const avoided = typeof avoidProvider === "string" ? [avoidProvider] : avoidProvider ?? [];
+  const alternative = !pinned?.provider && !pinned?.model
+    ? availablePiModels.find((model) => avoided.length > 0 &&
+        !avoided.some((provider) => family(provider) === family(model.provider)))
+      ?? availablePiModels.find((model) => model.provider === config.defaults.provider &&
+        model.id === config.defaults.model)
+      ?? (!config.defaults.provider || !config.defaults.model ? availablePiModels[0] : undefined)
+    : undefined;
+  const resolved = resolveRoleConfig(config, role, alternative && {
+    provider: alternative.provider,
+    model: alternative.id,
+  });
+  if (!pinned?.reasoning && role === "writer" &&
+      (surface === "landing" || surface === "readme" || surface === "start-here")) {
+    resolved.reasoning = "medium";
+  }
+  return resolved;
 }
