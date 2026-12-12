@@ -313,7 +313,8 @@ export function resolvePlanLintOptions(
     forbidImperativeHeadings: lint.forbidImperativeHeadings ?? false,
     requireCoreTakeaways: lint.requireCoreTakeaways ?? false,
     maxTakeawaysPerSection: lint.maxTakeawaysPerSection ?? 4,
-    forbidEmDash: lint.forbidEmDash ?? false,
+    // Output prose em-dash rules do not need to reject internal briefs unless explicitly requested.
+    forbidEmDash: lint.forbidPlanEmDash ?? false,
     maxPlanLines: lint.maxPlanLines ?? 140,
     ...(lint.bannedPatterns ? { bannedPatterns: lint.bannedPatterns } : {}),
   };

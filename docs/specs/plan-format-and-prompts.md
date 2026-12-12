@@ -22,7 +22,7 @@ When the Curator writes a brief and no custom `PLANS.md` is configured, Proser t
 
 - **Always-on invariant:** Negative-constraint graveyard headings (`## Feedback history`, `## Adjustments`, `## Rules to avoid`, `## Do not ...`) are rejected deterministically on `write_plan`. Reconcile feedback in place instead.
 - **Opt-in strict checks (`lint` in `.proser/config.json`):** `requireFrontmatter`, `requireDefaultSections`, `forbidImperativeHeadings`, `requireCoreTakeaways`, `maxTakeawaysPerSection`, `forbidEmDash`, and `maxPlanLines` default to relaxed values so freeform briefs pass without ceremony, and can be enabled per repository when a stricter schema is desired.
-- **Output-prose checks (`lint.forbidEmDash`, `lint.bannedPatterns`):** Applied deterministically by the Static Scanner to the rendered `<doc>.md` (outside fenced code blocks) on every run.
+- **Output-prose checks (`lint.forbidEmDash`, `lint.bannedPatterns`):** Applied deterministically by the Static Scanner to the rendered `<doc>.md` (outside fenced code blocks) on every run. `lint.forbidEmDash` applies to rendered output prose and does not reject internal `.plan.md` briefs unless `lint.forbidPlanEmDash: true` is explicitly set.
 
 ### Named guidance files and composable layering
 
@@ -68,7 +68,8 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
     "summary": "1-2 sentence summary of editorial decision."
   }
   ```
-- **Steering discipline:** `steerPrompt` carries only the current forward-looking delta and editorial intent, never a cumulative log of past mistakes. When Writer telemetry shows 2+ consecutive tonal fixes, a review regression, a manual edit, or a structural pivot, the Curator selects `fresh_section` or `fresh_doc` instead of `continue`.
+- **Steering discipline:** `steerPrompt` positively frames editorial intent and structure rather than forwarding numbered `"Do not imply X; clarify Y"` diff checklists (reserving verbatim wording notes only when the user explicitly specified exact phrasing). When feedback requests a structural adjustment, spans 3+ conceptual reframes, follows 2+ consecutive tonal fixes, follows a manual edit, or exceeds ~3 Writer turns, the Curator selects `fresh_section` or `fresh_doc` instead of `continue` (which is reserved for 1 to 2 localized surgical polishes).
+- **Non-binding guidance proposals (`suggestedGuidance`):** When user feedback surfaces a reusable craft principle, the Curator may return `{ target, principle, rationale }` entries in `suggestedGuidance` for human approval without modifying guidance files automatically.
 
 ### Role 2: Managed-Lifecycle Writer
 
@@ -78,6 +79,7 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
   - **`fresh_section`:** Starts a brand-new Writer session for `targetSection`, providing frozen preceding and following sections for voice continuity and splicing the result in place.
 - **Allowed tools:** None by default. When `writer.allowCodeRead: true` is opted in, grants bounded read-only repo tools (`read_file`, `glob_files`, `grep_files`).
 - **Forbidden inputs:** Coding-agent system prompts, STE reference rules, and Curator multi-turn debug history.
+- **Positive re-synthesis & brief latitude:** When responding to editorial direction, the Writer reconsiders the underlying intent and positively rewrites affected beats in one cohesive voice rather than bolting defensive clarifications onto existing sentences (unless verbatim wording was requested). The Writer has explicit latitude to tighten or drop clunky brief phrasing while preserving verified facts and anchors.
 - **Missing-information escape hatch:** If critical facts, links, or snippets are missing, the Writer outputs a fenced `proser-needs-info` JSON block without modifying `<doc>.md`. Trailing advisory `<!-- proser:gaps [...] -->` comments are stripped before writing and surfaced in the result.
 
 ### Role 3: Optional Review Passes (non-blocking by default)

@@ -513,6 +513,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
         verdicts: null,
         researchQuestions: directive.researchQuestions ?? [],
         openQuestions: directive.questions ?? [],
+        suggestedGuidance: directive.suggestedGuidance ?? [],
       };
     }
 
@@ -547,6 +548,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
     let writerGapResolutionRan = false;
     let openQuestions: string[] = [...(directive.questions ?? [])];
     let researchQuestions: string[] = [...(directive.researchQuestions ?? [])];
+    const suggestedGuidance = [...(directive.suggestedGuidance ?? [])];
 
     // Bounded 1-cycle gap resolution when Writer flags blocking missing info.
     if (compileResult.status === "needs_info") {
@@ -575,6 +577,9 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       if (gapPlan.directive.researchQuestions?.length) {
         researchQuestions = [...researchQuestions, ...gapPlan.directive.researchQuestions];
       }
+      if (gapPlan.directive.suggestedGuidance?.length) {
+        suggestedGuidance.push(...gapPlan.directive.suggestedGuidance);
+      }
 
       const gapNorm = normalizeDirectiveLifecycle(gapPlan.directive);
       if (gapNorm.kind === "none" || gapNorm.kind === "needs_research") {
@@ -596,6 +601,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
           verdicts: null,
           researchQuestions,
           openQuestions,
+          suggestedGuidance,
         };
       }
 
@@ -644,6 +650,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
             ...openQuestions,
             ...compileResult.gaps.map((g) => g.question),
           ],
+          suggestedGuidance,
         };
       }
     }
@@ -810,6 +817,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       verdicts,
       researchQuestions,
       openQuestions,
+      suggestedGuidance,
     };
   });
 }

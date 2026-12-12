@@ -43,6 +43,7 @@ export interface ProserLintConfig {
   requireCoreTakeaways?: boolean;
   maxTakeawaysPerSection?: number;
   forbidEmDash?: boolean;
+  forbidPlanEmDash?: boolean;
   maxPlanLines?: number;
   bannedPatterns?: string[];
 }
@@ -206,6 +207,12 @@ export type CompileDirectiveMode =
   | "none"
   | "needs_research";
 
+export interface SuggestedGuidance {
+  target: "taste" | "curator" | "writer" | "review" | `surface:${string}`;
+  principle: string;
+  rationale: string;
+}
+
 export interface CompileDirective {
   mode: CompileDirectiveMode;
   anchored?: boolean;
@@ -215,6 +222,7 @@ export interface CompileDirective {
   peerDocs?: string[];
   researchQuestions?: string[];
   questions?: string[];
+  suggestedGuidance?: SuggestedGuidance[];
   summary?: string;
   tonalCorrection?: boolean;
 }
@@ -314,4 +322,5 @@ export interface ReviseResult {
   verdicts: VerdictRecord | null;
   researchQuestions: string[];
   openQuestions: string[];
+  suggestedGuidance: SuggestedGuidance[];
 }

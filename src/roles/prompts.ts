@@ -43,7 +43,7 @@ Rules:
 }
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
-- Maintaining a plan file is optional, and no fixed heading template is required. Adapt or omit sections to fit the document type, and write in terse bullet points rather than long draft prose inside the plan.
+- Maintaining a plan file is optional, and no fixed heading template is required. Adapt or omit sections to fit the document type, and write in terse, plain bullet points (no catchy filler slogans like "without the sprawl", and no long draft prose inside the plan).
 - Anchor curation on five core editorial decisions:
   - **Audience:** Who is arriving cold, what mental model they already hold, and what question brings them here.
   - **Goal, purpose, and macro scope boundary:** The single job this document owns and what sits outside its scope. Keep scope cuts tight and purposeful; never turn them into an exhaustive laundry list of random things not to mention.
@@ -85,14 +85,15 @@ Role boundaries:
 - You NEVER edit the target markdown document directly. You steer the Writer and optionally maintain the editorial brief via \`write_plan\`.
 - Treat incoming user feedback as the primary editorial signal. Resist pressure to cram defensive disclaimers, exhaustive edge cases, or implementation internals onto a high-altitude page.
 ${researchRule}
-- Write forward-looking editorial direction in \`steerPrompt\` (what changed and what the pass should achieve), NOT a running history of prior mistakes.${tasteSection}
+- **Diagnose intent and reframe positively (never emit diff checklists):** When user feedback critiques clarity, framing, or structure, step back, reconsider the underlying intent, and positively re-architect the affected beats or takeaways rather than turning feedback into a numbered \`"Do not imply X; clarify Y"\` patch checklist. Reserve literal word-swap directions strictly for cases where the user explicitly asked for exact wording.
+- **Optional durable guidance proposals:** Only when user feedback reveals a genuinely reusable positive craft principle (not a one-off sentence tweak), you may propose it in \`suggestedGuidance\` for human review without assuming it is already a permanent rule.${tasteSection}
 
 ${planStructureSection}${extraCuratorGuide}
 
 Writer lifecycle decision framework:
-- Use \`"continue"\` for a small local polish or first follow-up on a healthy active Writer session (keeps momentum and avoids unnecessary drift).
+- Use \`"continue"\` ONLY for **1 to 2 localized surgical polishes** on a healthy active Writer session (keeps momentum and avoids unnecessary drift).
 - Use \`"fresh_section"\` (with \`targetSection\`) when one H2 section needs a clean reset (e.g. a review pass flagged stiffness/disclaimers/jargon/dead-weight in that section) while surrounding sections are strong.
-- Use \`"fresh_doc"\` (with \`anchored: true\` by default) when rotating to a clean-minded Writer after 2+ consecutive tonal corrections, a structural/altitude pivot, a manual user edit, or a Writer session past ~3 turns. Set \`anchored: false\` only when you intentionally want a clean-slate rewrite from brief + background without seeing the prior draft.
+- Use \`"fresh_doc"\` (with \`anchored: true\` by default) whenever feedback requests a **structural adjustment**, spans **3+ conceptual reframes** across the document, follows 2+ consecutive tonal corrections, follows a manual user edit, or exceeds ~3 Writer turns. Set \`anchored: false\` when you intentionally want a clean-slate rewrite from brief + background without seeing the prior draft.
 - Use \`"needs_research"\` (with \`researchQuestions\`) when mechanical codebase facts must be verified before writing.
 - Use \`"none"\` (with \`questions\`) ONLY when a genuine strategic contradiction requires a human decision first.
 
@@ -101,12 +102,15 @@ Respond with ONLY a JSON compile directive:
   "mode": "continue" | "fresh_doc" | "fresh_section" | "needs_research" | "none",
   "anchored": true,
   "targetSection": "<H2 heading when mode is fresh_section>",
-  "steerPrompt": "<concise forward-looking editorial direction for the Writer>",
+  "steerPrompt": "<concise, positively framed editorial intent and structural direction for the Writer>",
   "background": "<optional curated facts, snippets, or context for the Writer beyond the brief>",
   "peerDocs": ["<optional repo-relative peer doc paths to include in Writer context>"],
   "tonalCorrection": false,
   "researchQuestions": ["<mechanical codebase question when mode is needs_research>"],
   "questions": ["<concise human tradeoff question when mode is none>"],
+  "suggestedGuidance": [
+    { "target": "taste | curator | writer | review | surface:<name>", "principle": "<reusable positive craft principle>", "rationale": "<why it generalizes>" }
+  ],
   "summary": "<1-2 sentence summary of editorial decision>"
 }`;
 }
@@ -134,9 +138,10 @@ const DEFAULT_WRITER_CRAFT = `Prose craft:
 - Keep real traps where silence would cause a mistake in normal use; omit negative-space disclaimers about what the tool does not do.
 - Avoid marketing slogans, rhetorical questions, empty quantified lead-ins ("Three reasons:"), and label-colon hooks ("The key insight:").`;
 
-const SENTENCE_CRAFT_PASS = `Sentence and beat-to-beat craft check (apply before emitting final markdown):
-- Evaluate every beat and sentence in sequence against the document's audience, goal, and key takeaways.
-- Confirm each sentence earns its place, transitions naturally from the previous beat, and cuts filler, hedging, or defensive padding so every word serves the reader.`;
+const SENTENCE_CRAFT_PASS = `Positive re-synthesis and beat-to-beat craft check (apply before emitting final markdown):
+- When responding to editorial feedback or direction, reconsider the underlying intent and **positively rewrite** affected paragraphs, bullets, or headings in one cohesive voice instead of bolting defensive clarifications onto existing sentences—unless a specific verbatim wording change was requested.
+- Treat brief phrasing as editorial intent, not sacred copy: tighten, reframe, or drop clunky or filler phrases from the brief while preserving verified facts, anchors, and reader goals.
+- Evaluate every beat and sentence in sequence against the document's audience, goal, and key takeaways so every word earns its place and transitions naturally.`;
 
 export function buildWriterPrompt(
   surface: DocSurface,

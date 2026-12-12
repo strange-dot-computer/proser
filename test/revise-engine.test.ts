@@ -4,7 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { reviseDocument } from "../src/engine/revise.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
-import { initWorkspace, MissingModelConfigError } from "../src/workspace/config.js";
+import {
+  initWorkspace,
+  MissingModelConfigError,
+  resolvePlanLintOptions,
+  resolveStaticScanOptions,
+} from "../src/workspace/config.js";
 import { DocLockError, withDocLock } from "../src/workspace/fs.js";
 import { loadState } from "../src/workspace/state.js";
 
@@ -542,5 +547,54 @@ describe("Proser v0.2 writing harness engine", () => {
 
     expect(coldReq.systemPrompt).toContain("COLD_REVIEW_TOKEN");
     expect(coldReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+  });
+
+  it("surfaces Curator suggestedGuidance without mutating files and scopes lint.forbidEmDash to output prose", async () => {
+    const repo = await makeTempRepo();
+    const cfgPath = path.join(repo, ".proser", "config.json");
+    const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+    cfg.lint = { forbidEmDash: true };
+    await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+
+    expect(resolvePlanLintOptions(cfg).forbidEmDash).toBe(false);
+    expect(resolveStaticScanOptions(cfg).forbidEmDash).toBe(true);
+
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        if (req.role === "planner") {
+          return {
+            text: JSON.stringify({
+              mode: "fresh_doc",
+              steerPrompt: "Reframe overview around capabilities.",
+              suggestedGuidance: [
+                {
+                  target: "surface:readme",
+                  principle: "Describe capabilities rather than env vars in cold-read READMEs.",
+                  rationale: "Avoids overwhelming first-time readers with config flags.",
+                },
+              ],
+              summary: "Reframed README.",
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: "# Demo\n\nClear capability overview.\n",
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const res = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Talk about features, not env var flags",
+      llm: fakeLlm,
+    });
+
+    expect(res.suggestedGuidance).toHaveLength(1);
+    expect(res.suggestedGuidance[0].target).toBe("surface:readme");
   });
 });
