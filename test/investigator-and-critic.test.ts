@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { critiqueDocument } from "../src/engine/revise.js";
-import { runInvestigator, type CommandExecutor } from "../src/roles/investigator.js";
+import { runInvestigator, runPaseoDelegation, type CommandExecutor } from "../src/roles/investigator.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import { initWorkspace, loadConfig, saveConfig } from "../src/workspace/config.js";
 import { loadFactCards } from "../src/workspace/state.js";
@@ -44,9 +44,14 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
     };
     await saveConfig(repo, cfg);
 
+    let workspaceCwd = path.dirname(repo);
     let capturedCmd = "";
     let capturedArgs: string[] = [];
     const fakeExec: CommandExecutor = async (cmd, args) => {
+      if (cmd === "git") return { stdout: "feat/docs", stderr: "" };
+      if (args[0] === "workspace") {
+        return { stdout: JSON.stringify([{ workspaceId: "wks_demo", cwd: workspaceCwd }]), stderr: "" };
+      }
       capturedCmd = cmd;
       capturedArgs = args;
       return {
@@ -61,7 +66,7 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
       };
     };
 
-    const card = await runInvestigator({
+    const investigate = () => runInvestigator({
       repoRoot: repo,
       docSlug: "readme",
       question: "Does AUTH_MODE=none disable tokens?",
@@ -69,6 +74,10 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
       scan: null,
       exec: fakeExec,
     });
+    await expect(investigate()).rejects.toThrow("does not match the active workspace");
+    expect(capturedCmd).toBe("");
+    workspaceCwd = repo;
+    const card = await investigate();
 
     expect(capturedCmd).toBe("paseo");
     expect(capturedArgs[0]).toBe("run");
@@ -90,6 +99,54 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
     const saved = await loadFactCards(repo, "readme");
     expect(saved).toHaveLength(1);
     expect(saved[0].provenance).toEqual(["src/server.ts"]);
+  });
+
+  it("discovers and caches a coding provider and recovers the final reply from Paseo logs", async () => {
+    const repo = await makeTempRepo();
+    const reply = JSON.stringify({ id: "port", answer: "Listens on 8080.", provenance: ["src/server.ts"] });
+    const calls: string[][] = [];
+    const exec: CommandExecutor = async (command, args, { cwd }) => {
+      expect(cwd).toBe(repo);
+      if (command === "git") return { stdout: "feat/docs\n", stderr: "" };
+      calls.push(args);
+      switch (args[0]) {
+        case "provider":
+          return { stderr: "", stdout: JSON.stringify([
+            { provider: "proser", enabled: "Enabled", status: "available" },
+            { provider: "pi", enabled: "Enabled", status: "available" },
+            { provider: "codex", enabled: "Disabled", status: "available" },
+            { provider: "claude", enabled: "Enabled", status: "available" },
+          ]) };
+        case "run":
+          return { stderr: "", stdout: JSON.stringify({ agentId: "agent-1", status: "completed" }) };
+        case "logs":
+          return { stderr: "", stdout: JSON.stringify({ items: [
+            { type: "assistant_message", text: "I'll inspect the server." },
+            { type: "tool_call", text: "shell output" },
+            { type: "assistant_message", text: reply },
+            { type: "reasoning", text: "internal discussion" },
+          ] }) };
+        default:
+          throw new Error(`Unexpected command: ${args.join(" ")}`);
+      }
+    };
+
+    const config = await loadConfig(repo);
+    config.investigator = { type: "paseo", paseo: { host: "example.test:7777" } };
+    const card = await runInvestigator({
+      repoRoot: repo, docSlug: "readme", question: "Default port?", config, scan: null, exec,
+    });
+    const delegation = await runPaseoDelegation({
+      repoRoot: repo, question: "Default port?", paseoConfig: config.investigator.paseo, exec,
+    });
+    expect(card.answer).toBe("Listens on 8080.");
+    expect(delegation.rawOutput).toBe(reply);
+    expect(calls.filter(([cmd]) => cmd === "provider")).toHaveLength(1);
+    expect(calls[1]).toContain("--cwd");
+    expect(calls[1]).toContain(repo);
+    expect(calls[1]).toContain("claude");
+    expect(calls[1].at(-1)).toContain(`[workspace: ${repo} @ feat/docs]`);
+    expect(calls[2]).toEqual(["logs", "agent-1", "--json", "--filter", "assistant_message", "--host", "example.test:7777"]);
   });
 
   it("supports custom command investigator templates", async () => {

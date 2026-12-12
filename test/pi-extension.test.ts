@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -28,6 +28,7 @@ function createHarness() {
   const commands = new Map<string, any>();
   let activeTools: string[] = ["read", "write", "edit", "bash"];
   const statuses: string[] = [];
+  const entries: unknown[] = [];
   const notices: string[] = [];
 
   const fakePi: PiExtensionApiLike = {
@@ -49,10 +50,14 @@ function createHarness() {
       return [...activeTools];
     },
     sendUserMessage() {},
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ type: "custom", customType, data });
+    },
   };
 
   return {
     fakePi,
+    entries,
     handlers,
     tools,
     commands,
@@ -62,6 +67,7 @@ function createHarness() {
     makeCtx(repo: string) {
       return {
         cwd: repo,
+        sessionManager: { getBranch: () => entries },
         ui: {
           notify: (msg: string) => notices.push(msg),
           setStatus: (_id: string, text: string | undefined) => {
@@ -81,6 +87,56 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("lists 100 docs in a compact table and exposes full records in JSON mode", async () => {
+    const repo = await makeTempRepo();
+    await mkdir(path.join(repo, "docs"));
+    await Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        writeFile(path.join(repo, "docs", `guide-${i}.md`), "# Guide\n"),
+      ),
+    );
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi);
+    const list = (params: object) =>
+      h.tools.get("proser_list_docs").execute("list", params, undefined, undefined, h.makeCtx(repo));
+
+    const table = (await list({ directory: "docs" })).content[0].text;
+    expect(Buffer.byteLength(table)).toBeLessThan(10_000);
+    expect(table.split("\n")).toHaveLength(101);
+    expect(table).toContain("path\tsurface\tbrief\twriterTurns\tflags");
+    const json = (await list({ directory: "docs", format: "json" })).content[0].text;
+    expect(JSON.parse(json)).toHaveLength(100);
+  });
+
+  it("writes allowed editorial guides in the active worktree and rejects unsafe edits", async () => {
+    const root = await makeTempRepo();
+    const worktree = await makeTempRepo();
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: worktree });
+    const ctx = h.makeCtx(root);
+    const update = (file: string, content: string) =>
+      h.tools.get("proser_update_guide").execute("guide", { file, content }, undefined, undefined, ctx);
+
+    expect((await update("TASTE.md", "# Taste\n\nLead with the reader's task.")).details.ok).toBe(true);
+    const guide = path.join(worktree, ".proser", "TASTE.md");
+    expect(await readFile(guide, "utf8")).toContain("Lead with the reader's task.");
+    await expect(readFile(path.join(root, ".proser", "TASTE.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    for (const file of ["README.md", "../TASTE.md", "surfaces/../../README.md"]) {
+      expect((await update(file, "Changed")).details.ok).toBe(false);
+    }
+    expect((await update("TASTE.md", "### Feedback history\n\nAvoid this.")).details.ok).toBe(false);
+    expect((await update("TASTE.md", "Use short paragraphs \u2014 when helpful.")).details.ok).toBe(false);
+    expect(await readFile(guide, "utf8")).toContain("Lead with the reader's task.");
+
+    const surface = await update("surfaces/guide.md", Array(41).fill("Use examples.").join("\n"));
+    expect(surface.details.warnings).toHaveLength(1);
+    expect(await readFile(path.join(worktree, ".proser", "surfaces", "guide.md"), "utf8")).toContain("Use examples.");
+    await rm(path.join(worktree, ".proser", "surfaces"), { recursive: true });
+    await symlink(root, path.join(worktree, ".proser", "surfaces"));
+    expect((await update("surfaces/README.md", "Changed")).details.ok).toBe(false);
+    expect(await readFile(path.join(root, "README.md"), "utf8")).toContain("Initial text.");
+  });
+
   it("replaces coding-agent system prompt with conversational Curator prompt, gates optional Paseo tool, and dispatches Writer on demand", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();
@@ -235,7 +291,7 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).not.toContain('collaborating directly with the author on "README.md"');
 
     // proser_list_docs returns all workspace markdown docs and excludes Proser guidance files like TASTE.md
-    const listRes = await h.tools.get("proser_list_docs").execute("tc-list", {}, undefined, undefined, ctx);
+    const listRes = await h.tools.get("proser_list_docs").execute("tc-list", { format: "json" }, undefined, undefined, ctx);
     const listedDocs = listRes.details?.docs as Array<{ path: string; surface: string }>;
     expect(listedDocs.map((d) => d.path)).toEqual([
       "README.md",
@@ -315,6 +371,9 @@ describe("Proser interactive Pi extension", () => {
       if (command === "git" && args[0] === "diff") {
         return { stdout: "diff --git a/README.md b/README.md\n-Old\n+New\n", stderr: "" };
       }
+      if (command === "paseo" && args[0] === "provider") {
+        return { stdout: JSON.stringify([{ provider: "codex", enabled: "Enabled" }]), stderr: "" };
+      }
       if (command === "paseo") {
         const hasSchema = args.includes("--output-schema");
         if (hasSchema) {
@@ -362,7 +421,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    expect(diffRes.content[0].text).toContain("feat/docs-refresh");
+    expect(diffRes.content[0].text).toContain(`[workspace: ${repo} @ feat/docs-refresh]`);
     expect(diffRes.content[0].text).toContain("+New");
     const diffCall = calls.find((c) => c.command === "git" && c.args[0] === "diff");
     expect(diffCall?.args).toContain("*.md");
@@ -386,7 +445,7 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(roRes.content[0].text).toContain("Listens on 8080.");
-    const roCall = calls.find((c) => c.command === "paseo");
+    const roCall = calls.find((c) => c.command === "paseo" && c.args[0] === "run");
     expect(roCall?.args).toContain("--output-schema");
     expect(roCall?.args.at(-1)).toContain("DO NOT edit");
 
@@ -447,7 +506,7 @@ describe("Proser interactive Pi extension", () => {
 
     const listRes = await h.tools
       .get("proser_list_docs")
-      .execute("tc-list", {}, undefined, undefined, ctx);
+      .execute("tc-list", { format: "json" }, undefined, undefined, ctx);
     const listedDocs = listRes.details?.docs as Array<{ path: string }>;
     expect(listedDocs.map((d) => d.path)).toEqual(["site/docs/intro.md", "site/docs/mapping.mdx"]);
 
@@ -569,6 +628,7 @@ describe("Proser interactive Pi extension", () => {
     expect(badSwitch.content[0].text).toContain("Directory not found");
 
     // Switches into the worktree and writes there (not rootRepo)
+    await h.commands.get("proser-paseo").handler("off", ctx);
     const okSwitch = await h.tools.get("proser_set_workspace").execute(
       "tc-ws-ok",
       { path: ".claude/worktrees/feat-docs" },
@@ -578,10 +638,34 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(okSwitch.content[0].text).toContain("feat-docs");
 
-    await h.tools.get("proser_dispatch_writer").execute(
+    h.entries.push({
+      type: "message",
+      message: { role: "toolResult", toolName: "proser_set_workspace", details: okSwitch.details },
+    });
+    await h.handlers.get("session_start")![0]({}, ctx);
+    expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
+
+    await h.commands.get("proser-doc").handler("README.md", ctx);
+    const reloaded = createHarness();
+    registerProserPiExtension(reloaded.fakePi, {
+      defaultRepoRoot: rootRepo,
+      enablePaseo: true,
+      llmOverride: fakeLlm,
+      execOverride: fakeExec,
+    });
+    await reloaded.handlers.get("session_start")![0]({}, ctx);
+    expect(reloaded.getActiveTools()).not.toContain("proser_delegate_paseo");
+    const prompt = await reloaded.handlers.get("before_agent_start")![0]({}, ctx);
+    expect(prompt.systemPrompt).toContain(`Native Pi tools run from ${rootRepo}`);
+    const brief = await reloaded.tools.get("proser_write_plan").execute(
+      "brief", { content: "Lead with the reader's task." }, undefined, undefined, ctx,
+    );
+    expect(brief.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
+    await expect(readFile(path.join(rootRepo, ".proser", "plans", "readme.plan.md")))
+      .rejects.toMatchObject({ code: "ENOENT" });
+    const writer = await reloaded.tools.get("proser_dispatch_writer").execute(
       "tc-w-override",
       {
-        doc: "README.md",
         lifecycle: "fresh_doc",
         steer_prompt: "Tighten the opening.",
         model: "google-ai-ultra/gemini-4-neon",
@@ -591,6 +675,9 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
+    expect(writer.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
+    expect(writer.content[0].text).toContain(path.join(worktreeDir, "README.md"));
+    expect(writer.content[0].text).not.toContain("Updated in worktree.");
 
     expect(await readFile(path.join(worktreeDir, "README.md"), "utf8")).toContain(
       "Updated in worktree.",
