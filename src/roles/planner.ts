@@ -18,8 +18,8 @@ import {
 import { readTextIfExists, writeFileAtomic } from "../workspace/fs.js";
 import { appendSessionMessages, loadSessionMessages } from "../workspace/session.js";
 import { loadFactCards, loadVerdicts } from "../workspace/state.js";
+import { runInvestigator } from "./investigator.js";
 import { buildPlannerPrompt, extractJsonBlock } from "./prompts.js";
-import { runCodeResearcher } from "./researcher.js";
 
 const MAX_PLANNER_STEPS = 12;
 
@@ -223,7 +223,7 @@ export async function runEditorialPlanner(params: {
           if (!question) {
             throw new Error("research_code requires a non-empty question.");
           }
-          const card = await runCodeResearcher({
+          const card = await runInvestigator({
             repoRoot: params.repoRoot,
             docSlug: params.docSlug,
             question,

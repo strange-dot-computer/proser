@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   coldReadDocument,
   compileDocument,
+  critiqueDocument,
   getWorkspaceStatus,
   planDocument,
   reviseDocument,
@@ -238,6 +239,29 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
     },
     async ({ doc, provider, model, cwd }) => {
       const result = await coldReadDocument({
+        repoRoot: cwd ?? defaultRepoRoot,
+        doc,
+        provider,
+        model,
+        llm,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "proser_critique",
+    "Run a 3rd-party senior editorial critic on <doc>.md (blind to Curator chat history and brief; max 3 high-leverage findings).",
+    {
+      doc: z.string().describe("Document slug or repo-relative path."),
+      provider: z.string().optional(),
+      model: z.string().optional(),
+      cwd: z.string().optional(),
+    },
+    async ({ doc, provider, model, cwd }) => {
+      const result = await critiqueDocument({
         repoRoot: cwd ?? defaultRepoRoot,
         doc,
         provider,

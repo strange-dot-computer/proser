@@ -39,8 +39,9 @@ Proser strips away coding-agent scaffolding while keeping you in direct control 
 
 ## Surfaces
 
-- **MCP server (`proser mcp`):** Lets host coding agents drive `proser_revise`, answer `needs_research` yields, and override Writer lifecycle (`continue`, `fresh`, `clean_slate`, `section`).
-- **CLI (`proser`):** Runs `proser init`, `proser scan`, `proser plan`, `proser compile`, `proser revise`, `proser verify`, and `proser cold-read`.
+- **Interactive Pi TUI (`proser pi [doc] [--paseo]`):** Launches `pi` with all built-in coding tools, skills, and context files stripped, loading Proser's alignment-first Curator extension (`dist/pi/extension.js`) so you can debate positioning and micro-TOC before dispatching the Writer (`/proser-write`, `/proser-fresh`, `/proser-critique`, `/proser-paseo`). Inherits Pi's active provider auth (including `google-ai-ultra` OAuth).
+- **MCP server (`proser mcp`):** Lets host coding agents drive `proser_revise`, answer `needs_research` yields, run `proser_critique`, and override Writer lifecycle (`continue`, `fresh`, `clean_slate`, `section`).
+- **CLI (`proser`):** Runs `proser init`, `proser scan`, `proser plan`, `proser compile`, `proser revise`, `proser verify`, `proser cold-read`, `proser critique`, and `proser pi`.
 
 ## Architecture and specifications
 

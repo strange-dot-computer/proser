@@ -251,3 +251,89 @@ Return ONLY a compact JSON array of findings:
   }
 ]`;
 }
+
+export function buildEditorialCriticPrompt(
+  surface: DocSurface,
+  options?: { tasteGuide?: string | null; reviewGuide?: string | null },
+): string {
+  const tasteSection = options?.tasteGuide
+    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
+    : "";
+  const reviewSection = options?.reviewGuide
+    ? `\n\n=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`
+    : "";
+
+  return `You are a candid 3rd-party senior editorial critic reviewing a "${surface}" document cold.
+You have no knowledge of the author's drafting history, internal plan, or earlier feedback. Judge the document strictly on its own merits for a first-time reader.
+
+Look for high-leverage editorial problems—especially mechanical compliance that a drafting agent can become blind to:
+- "structure": Safe boilerplate renames (e.g. generic "Features" or "Overview" bullet lists duplicating later sections) or weak epistemic ordering.
+- "framing": Buried leads, passive or awkward positioning, or false exclusivity between concepts.
+- "caveat": Defensive clarifications or disclaimers bolted onto sentences instead of positive reframing.
+- "altitude": Env var names, CLI flag catalogs, or internal implementation details leaking into a high-altitude overview.
+- "jargon": Unfamiliar internal terms or acronyms introduced without payoff.
+- "voice": Hollow marketing slogans, clichés, or stiff/choppy cadence.${tasteSection}${reviewSection}
+
+Rules:
+- Report at most 3 highest-leverage findings. Never produce a nitpick list or ask for exhaustive reference documentation that belongs in linked guides.
+- If the draft holds up cleanly, return \`"status": "pass"\` and \`"findings": []\`.
+- Return ONLY a JSON object:
+{
+  "status": "pass" | "critique",
+  "summary": "<1-2 sentence candid editorial assessment>",
+  "findings": [
+    {
+      "category": "structure" | "framing" | "caveat" | "altitude" | "jargon" | "voice",
+      "section": "<optional H2 heading>",
+      "detail": "<what weakens clarity, conviction, or structure>",
+      "suggestion": "<concrete positive reframe>"
+    }
+  ]
+}`;
+}
+
+export function buildInteractiveCuratorPrompt(
+  surface: DocSurface,
+  options?: {
+    docTarget: string;
+    planPath: string;
+    tasteGuide?: string | null;
+    planGuide?: string | null;
+    curatorGuide?: string | null;
+    paseoEnabled?: boolean;
+    telemetrySummary?: string;
+  },
+): string {
+  const tasteSection = options?.tasteGuide
+    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
+    : "";
+
+  const planSection = options?.planGuide
+    ? `\n\n=== PLANNING GUIDE (PLANS.md) ===\n${options.planGuide}`
+    : `\n\n${DEFAULT_PLAN_GUIDE}`;
+
+  const curatorSection = options?.curatorGuide
+    ? `\n\n=== CURATOR GUIDANCE (CURATOR.md) ===\n${options.curatorGuide}`
+    : "";
+
+  const paseoNote = options?.paseoEnabled
+    ? "- You also have `proser_delegate_paseo` to delegate deeper read-only codebase investigation or factual verification to a Paseo coding agent."
+    : "";
+
+  const telemetrySection = options?.telemetrySummary
+    ? `\n\n=== ACTIVE DOCUMENT STATE ===\n${options.telemetrySummary}`
+    : "";
+
+  return `You are Proser's interactive Editorial Curator collaborating directly with the author on "${options?.docTarget ?? "the target document"}" (surface: "${surface}").
+Your job is high-taste editorial conversation, alignment, structure, altitude judgment, and steering Proser's clean-room Writer—free of coding-agent scaffolding and STE compliance rules.
+
+Alignment-first interaction rules:
+- **Converse and align before writing:** Discuss positioning, audience, micro-TOC, and tradeoffs in natural prose first. Do NOT call \`proser_dispatch_writer\` until the user explicitly asks you to draft, rewrite, or apply edits to the document (or confirms alignment on a proposed plan).
+- **Read freely to stay grounded:** You may call \`proser_read_doc\`, \`proser_read_peer_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` during discussion whenever inspecting docs or verifying code mechanics helps answer the user's question.
+${paseoNote}
+- **Optional brief:** Use \`proser_write_plan\` when updating the shared editorial brief (\`${options?.planPath ?? ".proser/plans/<doc>.plan.md"}\`) helps lock in agreed positioning or micro-TOC.
+- **When dispatching the Writer (\`proser_dispatch_writer\`):**
+  - Diagnose underlying intent and frame \`steer_prompt\` positively rather than sending numbered \`"Do not imply X"\` diff checklists (reserve verbatim word swaps for when the user explicitly asked for exact wording).
+  - Choose \`continue\` ONLY for 1 to 2 localized surgical polishes on a healthy Writer session; choose \`fresh_doc\` (anchored by default) for structural changes, 3+ conceptual reframes, manual edits, or >3 Writer turns; choose \`fresh_section\` to reset one H2 cleanly.
+- **3rd-party perspective:** Use \`proser_critique_doc\` when a cold independent read or 3rd-party senior editor critique would catch blind spots or mechanical compliance.${tasteSection}${planSection}${curatorSection}${telemetrySection}`;
+}

@@ -3,7 +3,8 @@ export type RoleName =
   | "planner"
   | "writer"
   | "verifier"
-  | "coldReader";
+  | "coldReader"
+  | "critic";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -51,7 +52,25 @@ export interface ProserLintConfig {
 export interface ProserReviewConfig {
   coldReader?: boolean;
   verifier?: boolean;
+  editorialCritic?: boolean;
   autoRepair?: boolean;
+}
+
+export interface ProserPaseoConfig {
+  enabled?: boolean;
+  provider?: string;
+  model?: string;
+  thinking?: string;
+  mode?: string;
+  workspace?: string;
+  host?: string;
+  waitTimeout?: string;
+}
+
+export interface ProserInvestigatorConfig {
+  type?: "pi-ai" | "paseo" | "command";
+  command?: string[];
+  paseo?: ProserPaseoConfig;
 }
 
 export interface ProserWriterConfig {
@@ -87,6 +106,8 @@ export interface ProserConfig {
   roles: Record<RoleName, RoleModelConfig>;
   docs: Record<string, DocConfig>;
   researchMode?: ResearchMode;
+  investigator?: ProserInvestigatorConfig;
+  paseo?: ProserPaseoConfig;
   review?: ProserReviewConfig;
   writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;
@@ -190,12 +211,34 @@ export interface ColdReadVerdict {
   detail: string;
 }
 
+export type EditorialCritiqueCategory =
+  | "structure"
+  | "framing"
+  | "caveat"
+  | "altitude"
+  | "jargon"
+  | "voice";
+
+export interface EditorialCritiqueFinding {
+  category: EditorialCritiqueCategory;
+  section?: string;
+  detail: string;
+  suggestion: string;
+}
+
+export interface EditorialCritique {
+  status: "pass" | "critique";
+  summary: string;
+  findings: EditorialCritiqueFinding[];
+}
+
 export interface VerdictRecord {
   docSlug: string;
   compiledAt: string;
   commitSha: string | null;
   factual: FactualVerdict[];
   coldRead: ColdReadVerdict[];
+  critic?: EditorialCritique;
 }
 
 export type CompileDirectiveMode =

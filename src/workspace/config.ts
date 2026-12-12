@@ -22,6 +22,7 @@ export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   writer: "low",
   verifier: "medium",
   coldReader: "low",
+  critic: "medium",
 };
 
 export class MissingModelConfigError extends Error {
@@ -47,6 +48,7 @@ export function createDefaultConfig(): ProserConfig {
       writer: { reasoning: "low" },
       verifier: { reasoning: "medium" },
       coldReader: { reasoning: "low" },
+      critic: { reasoning: "medium" },
     },
     docs: {},
   };
@@ -137,6 +139,30 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
+  const mergedPaseo =
+    base.paseo || override.paseo
+      ? {
+          ...(base.paseo ?? {}),
+          ...(override.paseo ?? {}),
+        }
+      : undefined;
+
+  const mergedInvestigator =
+    base.investigator || override.investigator
+      ? {
+          ...(base.investigator ?? {}),
+          ...(override.investigator ?? {}),
+          ...(base.investigator?.paseo || override.investigator?.paseo
+            ? {
+                paseo: {
+                  ...(base.investigator?.paseo ?? {}),
+                  ...(override.investigator?.paseo ?? {}),
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
   const researchMode = override.researchMode ?? base.researchMode;
 
   return {
@@ -150,6 +176,8 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
       ...(override.docs ?? {}),
     },
     ...(researchMode ? { researchMode } : {}),
+    ...(mergedInvestigator ? { investigator: mergedInvestigator } : {}),
+    ...(mergedPaseo ? { paseo: mergedPaseo } : {}),
     ...(mergedReview ? { review: mergedReview } : {}),
     ...(mergedWriter ? { writer: mergedWriter } : {}),
     ...(mergedGuides ? { guides: mergedGuides } : {}),

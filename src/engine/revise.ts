@@ -1,5 +1,6 @@
 import path from "node:path";
 import { runBlindColdReader } from "../roles/cold-reader.js";
+import { runEditorialCritic } from "../roles/critic.js";
 import { runEditorialPlanner } from "../roles/planner.js";
 import { runFactualVerifier } from "../roles/verifier.js";
 import { runZeroContextWriter } from "../roles/writer.js";
@@ -7,6 +8,7 @@ import { runStaticScan } from "../scanner/static-scanner.js";
 import type {
   CompileDirective,
   DocStateEntry,
+  EditorialCritique,
   InitMode,
   LifecycleOverride,
   LlmClient,
@@ -448,6 +450,35 @@ export async function coldReadDocument(
   };
   await saveVerdicts(params.repoRoot, slug, record);
   return record;
+}
+
+export async function critiqueDocument(
+  params: {
+    repoRoot: string;
+    doc: string;
+    llm: LlmClient;
+  } & ModelOverrideOptions,
+): Promise<EditorialCritique> {
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
+  const { slug, entry } = resolveDocEntry(config, params.doc);
+  const critique = await runEditorialCritic({
+    repoRoot: params.repoRoot,
+    docConfig: entry,
+    config,
+    llm: params.llm,
+  });
+
+  const existing = await loadVerdicts(params.repoRoot, slug);
+  const record: VerdictRecord = {
+    docSlug: slug,
+    compiledAt: new Date().toISOString(),
+    commitSha: existing?.commitSha ?? null,
+    factual: existing?.factual ?? [],
+    coldRead: existing?.coldRead ?? [],
+    critic: critique,
+  };
+  await saveVerdicts(params.repoRoot, slug, record);
+  return critique;
 }
 
 export async function reviseDocument(options: ReviseOptions): Promise<ReviseResult> {

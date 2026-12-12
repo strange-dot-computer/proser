@@ -8,4 +8,7 @@ export * from "./llm/pi-ai-client.js";
 export * from "./plan/linter.js";
 export * from "./markdown/sections.js";
 export * from "./scanner/static-scanner.js";
+export * from "./roles/investigator.js";
+export * from "./roles/critic.js";
 export * from "./engine/revise.js";
+export * from "./pi/extension.js";

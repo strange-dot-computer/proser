@@ -1,11 +1,14 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import { fileURLToPath } from "node:url";
 import type { AuthInteraction, AuthType } from "@earendil-works/pi-ai";
 import {
   coldReadDocument,
   compileDocument,
+  critiqueDocument,
   getWorkspaceStatus,
   planDocument,
   reviseDocument,
@@ -84,6 +87,8 @@ Usage:
   proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--research-mode host|local|auto] [--verify] [--cold-read] [--auto-repair] [--provider <id>] [--model <id>]
   proser verify <doc> [--provider <id>] [--model <id>]
   proser cold-read <doc> [--provider <id>] [--model <id>]
+  proser critique <doc> [--provider <id>] [--model <id>]
+  proser pi [doc] [--paseo] [-- <extra pi CLI flags>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
   proser mcp [--cwd <repo-root>]
 
@@ -195,6 +200,43 @@ async function main(): Promise<void> {
 
   if (command === "mcp") {
     await startMcpStdioServer(repoRoot);
+    return;
+  }
+
+  if (command === "pi") {
+    const rawArgs = process.argv.slice(2);
+    const sepIdx = rawArgs.indexOf("--");
+    const extraPiArgs = sepIdx !== -1 ? rawArgs.slice(sepIdx + 1) : [];
+    const targetDoc = positionals[1];
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const extPath = path.join(thisDir, "pi", "extension.js");
+    const sessionDir = path.join(repoRoot, ".proser", "pi-sessions");
+    const piArgs = [
+      "--no-builtin-tools",
+      "--no-extensions",
+      "--no-skills",
+      "--no-context-files",
+      "--no-mcp",
+      "-e",
+      extPath,
+      "--session-dir",
+      sessionDir,
+      ...extraPiArgs,
+    ];
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PROSER_REPO_ROOT: repoRoot,
+      ...(targetDoc ? { PROSER_DOC: targetDoc } : {}),
+      ...(flags.paseo ? { PROSER_ENABLE_PASEO: "1" } : {}),
+    };
+    const child = spawn("pi", piArgs, { cwd: repoRoot, env, stdio: "inherit" });
+    await new Promise<void>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (code) => {
+        if (code && code !== 0) process.exitCode = code;
+        resolve();
+      });
+    });
     return;
   }
 
@@ -347,6 +389,14 @@ async function main(): Promise<void> {
     const doc = positionals[1];
     if (!doc) throw new Error("Usage: proser cold-read <doc>");
     const result = await coldReadDocument({ repoRoot, doc, provider, model, llm });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (command === "critique") {
+    const doc = positionals[1];
+    if (!doc) throw new Error("Usage: proser critique <doc>");
+    const result = await critiqueDocument({ repoRoot, doc, provider, model, llm });
     console.log(JSON.stringify(result, null, 2));
     return;
   }
