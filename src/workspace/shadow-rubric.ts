@@ -1,12 +1,14 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ShadowRubricEntry, ShadowRubricMutation } from "../types.js";
+import type { DocSurface, ShadowRubricEntry, ShadowRubricMutation } from "../types.js";
 import { getProserDir } from "./config.js";
 import { readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_ACTIVE_CHECKS = 15;
+export const DEFAULT_REVIEWER_RUBRIC_LIMIT = 8;
+export const MIN_REVIEWER_RUBRIC_LIMIT = 5;
 
 function normalize(value: string | undefined): string {
   return value?.trim().replace(/\s+/g, " ").toLowerCase() ?? "";
@@ -96,6 +98,140 @@ export function selectActiveShadowChecks(entries: readonly ShadowRubricEntry[]):
     .slice(0, MAX_ACTIVE_CHECKS);
 }
 
+function tokenizeForOverlap(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((token) => token.length >= 4),
+  );
+}
+
+export function selectRelevantShadowChecks(
+  entries: readonly ShadowRubricEntry[],
+  options: {
+    surface: DocSurface;
+    opening?: string;
+    maxEntries?: number;
+    relevanceScores?: ReadonlyMap<string, number>;
+  },
+): ShadowRubricEntry[] {
+  const limit = Math.max(
+    MIN_REVIEWER_RUBRIC_LIMIT,
+    Math.min(DEFAULT_REVIEWER_RUBRIC_LIMIT, options.maxEntries ?? DEFAULT_REVIEWER_RUBRIC_LIMIT),
+  );
+  const active = entries
+    .filter((entry) => entry.status === "active")
+    .sort((a, b) => b.evidenceCount - a.evidenceCount ||
+      b.confidence - a.confidence || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+
+  if (active.length <= limit) {
+    return active;
+  }
+
+  const normalizedSurface = normalize(options.surface);
+  const openingTokens = options.opening ? tokenizeForOverlap(options.opening) : new Set<string>();
+
+  const scoreEntry = (entry: ShadowRubricEntry): number => {
+    const classifierScore = options.relevanceScores?.get(entry.id);
+    const surfaces = (entry.surfaces ?? []).map((s) => normalize(s)).filter(Boolean);
+    const surfaceBonus =
+      surfaces.length === 0
+        ? 1
+        : surfaces.includes(normalizedSurface)
+          ? 3
+          : 0;
+
+    let overlapBonus = 0;
+    if (openingTokens.size > 0) {
+      const entryTokens = tokenizeForOverlap(
+        `${entry.axis} ${entry.targetSweetSpot} ${entry.lowPoleRejected ?? ""} ${entry.highPoleRejected ?? ""}`,
+      );
+      let hits = 0;
+      for (const token of entryTokens) {
+        if (openingTokens.has(token)) hits++;
+      }
+      overlapBonus = Math.min(1, hits * 0.2);
+    }
+
+    if (classifierScore !== undefined && Number.isFinite(classifierScore)) {
+      return classifierScore * 4 + surfaceBonus * 0.5 + entry.confidence * 0.5;
+    }
+
+    return surfaceBonus * 2 + Math.min(entry.evidenceCount, 10) * 0.5 + entry.confidence + overlapBonus;
+  };
+
+  return [...active]
+    .sort((a, b) =>
+      scoreEntry(b) - scoreEntry(a) ||
+      b.evidenceCount - a.evidenceCount ||
+      b.confidence - a.confidence ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      a.id.localeCompare(b.id),
+    )
+    .slice(0, limit);
+}
+
+export function renderShadowRubricForReviewer(entries: readonly ShadowRubricEntry[]): string {
+  if (entries.length === 0) return "";
+  return entries
+    .flatMap((entry) => [
+      `- **${entry.axis}** (${entry.evidenceCount} evidence): ${entry.targetSweetSpot}`,
+      ...(entry.lowPoleRejected ? [`  - Low pole rejected: ${entry.lowPoleRejected}`] : []),
+      ...(entry.highPoleRejected ? [`  - High pole rejected: ${entry.highPoleRejected}`] : []),
+      ...(entry.conflicts ?? []).map((reason) => `  - Conflict: ${reason}`),
+    ])
+    .join("\n");
+}
+
+export function listShadowRubricEntries(entries: readonly ShadowRubricEntry[]): Array<{
+  entry: ShadowRubricEntry;
+  readyForPromotion: boolean;
+}> {
+  return entries
+    .filter((entry) => entry.status !== "promoted")
+    .sort((a, b) =>
+      b.evidenceCount - a.evidenceCount ||
+      b.confidence - a.confidence ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      a.id.localeCompare(b.id),
+    )
+    .map((entry) => ({
+      entry,
+      readyForPromotion: entry.evidenceCount >= 2,
+    }));
+}
+
+export function dismissShadowEntry(
+  entries: readonly ShadowRubricEntry[],
+  id: string,
+): { entries: ShadowRubricEntry[]; removed: ShadowRubricEntry | null } {
+  const targetId = id.trim();
+  const removed = entries.find((entry) => entry.id === targetId) ?? null;
+  if (!removed) {
+    return { entries: [...entries], removed: null };
+  }
+  return {
+    entries: entries.filter((entry) => entry.id !== targetId),
+    removed,
+  };
+}
+
+export function markShadowEntryPromoted(
+  entries: readonly ShadowRubricEntry[],
+  id: string,
+  updatedAt = new Date().toISOString(),
+): { entries: ShadowRubricEntry[]; promoted: ShadowRubricEntry | null } {
+  const targetId = id.trim();
+  let promoted: ShadowRubricEntry | null = null;
+  const next = entries.map((entry) => {
+    if (entry.id !== targetId) return entry;
+    promoted = { ...entry, status: "promoted", updatedAt };
+    return promoted;
+  });
+  return { entries: next, promoted };
+}
+
 export function renderShadowRubric(entries: readonly ShadowRubricEntry[]): string {
   const sections = ["# Shadow Rubric"];
   const active = selectActiveShadowChecks(entries);
@@ -130,6 +266,22 @@ export async function saveShadowRubric(
   await withDocLock(repoRoot, "shadow-rubric.json", async () => {
     await writeFileAtomic(path.join(dir, "shadow-rubric.json"), `${JSON.stringify(entries, null, 2)}\n`);
     await writeFileAtomic(path.join(dir, "shadow-rubric.md"), renderShadowRubric(entries));
+  });
+}
+
+export async function mutateShadowRubric(
+  repoRoot: string,
+  mutations: readonly ShadowRubricMutation[],
+  updatedAt = new Date().toISOString(),
+): Promise<ShadowRubricEntry[]> {
+  const dir = getProserDir(repoRoot);
+  return withDocLock(repoRoot, "shadow-rubric.json", async () => {
+    const raw = await readTextIfExists(path.join(dir, "shadow-rubric.json"));
+    const current = raw === null ? [] : (JSON.parse(raw) as ShadowRubricEntry[]);
+    const next = applyShadowMutations(current, mutations, updatedAt);
+    await writeFileAtomic(path.join(dir, "shadow-rubric.json"), `${JSON.stringify(next, null, 2)}\n`);
+    await writeFileAtomic(path.join(dir, "shadow-rubric.md"), renderShadowRubric(next));
+    return next;
   });
 }
 

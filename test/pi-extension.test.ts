@@ -1,10 +1,11 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerProserPiExtension, type PiExtensionApiLike } from "../src/pi/extension.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import { initWorkspace, loadConfig, saveConfig } from "../src/workspace/config.js";
+import { loadShadowRubric, saveShadowRubric } from "../src/workspace/shadow-rubric.js";
 import { loadState, saveState } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
@@ -916,5 +917,187 @@ describe("Proser interactive Pi extension", () => {
     const tonalPrompt = await h.handlers.get("before_agent_start")![0]({}, tonalCtx);
     expect(tonalPrompt.systemPrompt).toContain("/proser-recalibrate");
     expect(h.notices.some((n) => n.includes("2 consecutive tonal revisions"))).toBe(true);
+  });
+
+  it("supports /proser-taste list, promote (TASTE.md and exemplars with hygiene guard), and dismiss", async () => {
+    const repo = await makeTempRepo();
+    await saveShadowRubric(repo, [
+      {
+        id: "opening-register",
+        axis: "Opening register",
+        status: "active",
+        lowPoleRejected: "Clipped staccato fragments",
+        highPoleRejected: "Throat-clearing essay preamble",
+        targetSweetSpot: "Open directly on the reader's concrete job in connected prose.",
+        source: "chat_critique",
+        evidenceCount: 3,
+        confidence: 0.75,
+        surfaces: ["readme"],
+        updatedAt: "2026-12-13T00:02:00.000Z",
+      },
+      {
+        id: "caveat-restraint",
+        axis: "Caveat restraint",
+        status: "active",
+        highPoleRejected: "Bolted-on security disclaimers in quickstarts",
+        targetSweetSpot: "Keep quickstarts focused on the happy path and link out to hardening guides.",
+        source: "manual_ide_diff",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        surfaces: ["quickstart"],
+        updatedAt: "2026-12-13T00:01:00.000Z",
+      },
+      {
+        id: "em-dash-unsafe",
+        axis: "Cadence",
+        status: "active",
+        highPoleRejected: "Run-on sentences",
+        targetSweetSpot: "Use short clauses \u2014 when helpful.",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-13T00:00:30.000Z",
+      },
+      {
+        id: "single-sample",
+        axis: "Verbosity",
+        status: "hypothesis",
+        highPoleRejected: "Padded paragraphs",
+        targetSweetSpot: "Trim filler words.",
+        source: "chat_critique",
+        evidenceCount: 1,
+        confidence: 0.5,
+        updatedAt: "2026-12-13T00:00:00.000Z",
+      },
+    ]);
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    const ctx = h.makeCtx(repo);
+    const tasteCmd = h.commands.get("proser-taste");
+    expect(tasteCmd).toBeDefined();
+
+    // list ranks by evidenceCount and flags evidenceCount >= 2 as ready to promote
+    await tasteCmd.handler("list", ctx);
+    const listNotice = h.notices.at(-1) ?? "";
+    expect(listNotice).toContain("opening-register");
+    expect(listNotice).toContain("[ready to promote]");
+    expect(listNotice.indexOf("opening-register")).toBeLessThan(listNotice.indexOf("single-sample"));
+    expect(listNotice).not.toContain("single-sample (hypothesis, evidence=1, conf=50%) [ready to promote]");
+
+    // promote blocks single-sample hypothesis without --force
+    await tasteCmd.handler("promote single-sample", ctx);
+    expect(h.notices.at(-1)).toContain("needs >= 2");
+
+    // promote blocks em-dash violation via guide hygiene guard without marking promoted
+    await tasteCmd.handler("promote em-dash-unsafe", ctx);
+    expect(h.notices.at(-1)).toContain("hygiene guard");
+    expect((await loadShadowRubric(repo)).find((e) => e.id === "em-dash-unsafe")?.status).toBe("active");
+
+    // promote into TASTE.md
+    await tasteCmd.handler("promote opening-register", ctx);
+    expect(h.notices.at(-1)).toContain("TASTE.md");
+    const tasteFile = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
+    expect(tasteFile).toContain("**Opening register:** Open directly on the reader's concrete job in connected prose.");
+    expect(tasteFile).not.toContain("Clipped staccato");
+    expect((await loadShadowRubric(repo)).find((e) => e.id === "opening-register")?.status).toBe("promoted");
+
+    // promote into exemplars/<surface>.md
+    await tasteCmd.handler("promote caveat-restraint exemplar", ctx);
+    expect(h.notices.at(-1)).toContain(path.join(".proser", "exemplars", "quickstart.md"));
+    const exemplarFile = await readFile(path.join(repo, ".proser", "exemplars", "quickstart.md"), "utf8");
+    expect(exemplarFile).toContain("## Caveat restraint");
+    expect(exemplarFile).toContain("Keep quickstarts focused on the happy path");
+    expect((await loadShadowRubric(repo)).find((e) => e.id === "caveat-restraint")?.status).toBe("promoted");
+
+    // dismiss removes false-positive entry from shadow-rubric.json
+    await tasteCmd.handler("dismiss single-sample", ctx);
+    expect(h.notices.at(-1)).toContain('Dismissed Shadow Rubric entry "single-sample"');
+    const finalEntries = await loadShadowRubric(repo);
+    expect(finalEntries.find((e) => e.id === "single-sample")).toBeUndefined();
+  });
+
+  it("runs async TasteObserver non-blockingly on before_agent_start and feeds filtered Shadow Rubric to proser_critique_doc", async () => {
+    const repo = await makeTempRepo();
+    const llmRequests: LlmRequest[] = [];
+
+    const fakeLlm: LlmClient = {
+      async complete(req): Promise<LlmResponse> {
+        llmRequests.push(req);
+        if (req.role === "tasteObserver") {
+          return {
+            text: JSON.stringify({
+              mutations: [
+                {
+                  kind: "add_hypothesis",
+                  entry: {
+                    id: "direct-opening",
+                    axis: "Direct opening",
+                    highPoleRejected: "Essayistic preamble",
+                    targetSweetSpot: "Lead with the concrete job immediately.",
+                  },
+                },
+              ],
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: JSON.stringify({
+            status: "pass",
+            pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+            summary: "Looks sharp.",
+            findings: [],
+          }),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: fakeLlm,
+    });
+    const ctx = h.makeCtx(repo);
+
+    const beforeOut = await h.handlers.get("before_agent_start")![0](
+      { prompt: "This opening is way too essayistic and full of throat-clearing." },
+      ctx,
+    );
+    expect(beforeOut.systemPrompt).toContain("Editorial Curator");
+
+    await vi.waitFor(async () => {
+      const observed = await loadShadowRubric(repo);
+      expect(observed.find((e) => e.id === "direct-opening")).toMatchObject({
+        axis: "Direct opening",
+        status: "hypothesis",
+        evidenceCount: 1,
+      });
+    });
+
+    // Seed 10 active entries and confirm proser_critique_doc caps Shadow Rubric to 8 entries
+    await saveShadowRubric(
+      repo,
+      Array.from({ length: 10 }, (_, idx) => ({
+        id: `active-${idx}`,
+        axis: `Active Check ${idx}`,
+        status: "active" as const,
+        highPoleRejected: `Bad ${idx}`,
+        targetSweetSpot: `Good target ${idx}`,
+        source: "chat_critique" as const,
+        evidenceCount: idx + 2,
+        confidence: (idx + 2) / (idx + 3),
+        updatedAt: `2026-12-13T00:${String(idx).padStart(2, "0")}:00.000Z`,
+      })),
+    );
+
+    await h.tools.get("proser_critique_doc").execute("tc-crit", { doc: "README.md" }, undefined, undefined, ctx);
+    const criticReq = llmRequests.find((r) => r.role === "critic");
+    expect(criticReq?.systemPrompt).toContain("=== SHADOW RUBRIC (LEARNED TASTE AXES) ===");
+    expect(criticReq?.systemPrompt.match(/^- \*\*Active Check /gm)).toHaveLength(8);
   });
 });
