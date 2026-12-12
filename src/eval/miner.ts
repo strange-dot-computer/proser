@@ -15,7 +15,8 @@ const REPOS: readonly CorpusRepo[] = ["verdict", "Protorip", "PuddleDB"];
 const DOC_PATH = /[\w.@+-][\w.@+/\\-]*\.(?:mdx?|astro)\b(?![/\\-]|\.\w)/gi;
 const WRITE_SIGNAL = /\b(?:writ(?:e|ing)|rewrit\w*|draft\w*|revis\w*|polish\w*|edit\w*|prose|copy|wording|voice|tone|pacing|structure|readme)\b/i;
 const CRITIQUE = /\b(?:prose|wording|voice|tone|pacing|rhythm|structure|framing|headline|paragraph|jargon|stiff|verbose|terse|staccato|rewrite|rephrase|shorten|tighten|reads? like|too (?:long|short|dry|formal|wordy))\b/i;
-const WINDOW_BYTES = 4000;
+const REVISION_REQUEST = /\b(?:instead|rather than|remove|replace|rename|drop|avoid|too much|less|more direct|should(?:n't| not)|don't|doesn't|misleading|unclear|redundant|feedback|rework|simplify|clarify|expand|reorder|emphasize|lead with|move (?:up|down|before|after))\b/i;
+const WINDOW_BYTES = 12_000;
 const MIN_DRAFT_BYTES = 64;
 const REQUEST_OVERHEAD = 256;
 const SYSTEM_PROMPT = [
@@ -41,6 +42,14 @@ interface Turn {
   role: "user" | "assistant" | "boundary";
   text: string;
   index: number;
+  edits?: DocEdit[];
+}
+
+interface DocEdit {
+  docPath: string;
+  before?: string;
+  after?: string;
+  readOnly?: boolean;
 }
 
 function corpusPath(repoRoot: string, file: string): string {
@@ -96,10 +105,105 @@ function isNoise(text: string): boolean {
     || /^\s*<(?:environment_context|user_instructions|system-reminder)>/i.test(text);
 }
 
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function docTarget(value: unknown): string | undefined {
+  const target = string(value).replaceAll("\\", "/").replace(/^\.\//, "");
+  return /\.(?:mdx?|astro)$/i.test(target) ? target : undefined;
+}
+
+function diffEdits(diff: string, target?: string): DocEdit[] {
+  const edits: DocEdit[] = [];
+  let docPath = target;
+  let inHunk = false;
+  let before: string[] = [];
+  let after: string[] = [];
+  let changed = false;
+  function flush() {
+    if (docPath && changed) edits.push({ docPath, before: before.join("\n"), after: after.join("\n") });
+    before = [];
+    after = [];
+    changed = false;
+  }
+  for (const line of diff.split(/\r?\n/)) {
+    const header = /^(?:\*\*\* (?:Update|Add|Delete) File: |diff --git a\/.* b\/)(.+)$/.exec(line);
+    if (header || line === "*** End Patch") {
+      flush();
+      docPath = docTarget(header?.[1]);
+      inHunk = Boolean(header && line.startsWith("*** Add File:"));
+    } else if (line.startsWith("@@")) {
+      flush();
+      inHunk = true;
+    } else if (inHunk) {
+      const prefix = line[0];
+      const text = line.slice(1);
+      if (prefix === "-" || prefix === " ") before.push(text);
+      if (prefix === "+" || prefix === " ") after.push(text);
+      changed ||= prefix === "-" || prefix === "+";
+    }
+  }
+  flush();
+  return edits;
+}
+
+function antigravityEdits(row: Record<string, unknown>): DocEdit[] {
+  const edits: DocEdit[] = [];
+  for (const item of Array.isArray(row.tool_calls) ? row.tool_calls : []) {
+    const call = object(item);
+    const raw = object(call.args);
+    const args = string(raw.Path).startsWith('"')
+      ? Object.fromEntries(Object.entries(raw).map(([name, value]) => [name, parseJson(string(value)) ?? value]))
+      : raw;
+    const docPath = docTarget(args.Path);
+    if (!docPath) continue;
+    if (call.name === "write_file" && typeof args.Content === "string") {
+      edits.push({ docPath, after: args.Content });
+    } else if (call.name === "edit_file") {
+      const batch = typeof args.Edits === "string" ? parseJson(args.Edits) : args.Edits;
+      for (const entry of Array.isArray(batch) ? batch.map(object) : [args]) {
+        if (typeof entry.Target === "string" && typeof entry.Replacement === "string") {
+          edits.push({ docPath, before: entry.Target, after: entry.Replacement });
+        }
+      }
+    }
+  }
+  return edits;
+}
+
+function transcriptEdits(source: TranscriptSource, row: Record<string, unknown>): DocEdit[] {
+  const message = source === "codex" ? object(row.payload) : object(row.message);
+  if (source === "antigravity" && row.type === "PLANNER_RESPONSE") return antigravityEdits(row);
+  if (source === "codex" && row.type === "response_item"
+    && ["function_call", "custom_tool_call"].includes(string(message.type)) && message.name === "apply_patch") {
+    const input = string(message.input) || string(message.arguments);
+    const patch = object(parseJson(input)).patch;
+    return diffEdits(typeof patch === "string" ? patch : input);
+  }
+  if (source === "pi" && row.type === "message" && message.role === "toolResult" && !message.isError) {
+    const details = object(message.details);
+    const target = docTarget(details.target);
+    if (message.toolName === "proser_dispatch_writer") {
+      const text = messageText(message.content);
+      const diff = /(?:^|\n)(?:Diff:\r?\n)?--- a\/(.+)\r?\n\+\+\+ b\//.exec(text);
+      return diff ? diffEdits(text.slice(diff.index), target ?? docTarget(diff[1])) : [];
+    }
+    if (message.toolName === "proser_read_doc" && target) {
+      return [{ docPath: target, after: messageText(message.content), readOnly: true }];
+    }
+  }
+  return [];
+}
+
 function parseTurn(source: TranscriptSource, row: Record<string, unknown>, index: number): Turn | undefined {
   if (source === "antigravity") {
     if (row.type === "PLANNER_RESPONSE") {
-      return { role: "assistant", text: messageText(row.content), index };
+      return { role: "assistant", text: messageText(row.content) || messageText(row.response), index };
     }
     if (row.type !== "USER_INPUT") return;
     const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(string(row.content));
@@ -128,6 +232,7 @@ async function readTranscript(file: string, source: TranscriptSource) {
   let nativeId = "";
   let cwd = "";
   const inferredRepos = new Set<CorpusRepo>();
+  const editedRepos = new Map<CorpusRepo, Set<string>>();
   const turns: Turn[] = [];
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
   let index = 0;
@@ -153,15 +258,29 @@ async function readTranscript(file: string, source: TranscriptSource) {
         for (const repo of pathEvidence(JSON.stringify(call))) inferredRepos.add(repo);
       }
     }
-    const turn = parseTurn(source, row, index);
+    const edits = transcriptEdits(source, row);
+    if (source === "antigravity") {
+      for (const edit of edits) {
+        const repo = repoFromPath(edit.docPath);
+        if (!repo) continue;
+        const paths = editedRepos.get(repo) ?? new Set<string>();
+        paths.add(edit.docPath);
+        editedRepos.set(repo, paths);
+      }
+    }
+    const turn = parseTurn(source, row, index)
+      ?? (edits.length ? { role: "assistant" as const, text: "", index } : undefined);
     if (!turn) continue;
     if (turn.role === "user" && isNoise(turn.text)) {
       turns.push({ role: "boundary", text: "", index });
-    } else if (turn.role === "boundary" || (turn.text.trim() && !isNoise(turn.text))) {
-      turns.push(turn);
+    } else if (turn.role === "boundary" || (turn.text.trim() && !isNoise(turn.text)) || edits.length) {
+      turns.push(edits.length ? { ...turn, edits } : turn);
     }
   }
-  const repo = cwd ? repoFromPath(cwd) : inferredRepos.size === 1 ? [...inferredRepos][0] : undefined;
+  const rankedRepos = [...editedRepos].sort((a, b) => b[1].size - a[1].size);
+  const primaryEditedRepo = rankedRepos[0] && rankedRepos[0][1].size > (rankedRepos[1]?.[1].size ?? 0)
+    ? rankedRepos[0][0] : undefined;
+  const repo = cwd ? repoFromPath(cwd) : primaryEditedRepo ?? (inferredRepos.size === 1 ? [...inferredRepos][0] : undefined);
   const fallbackId = source === "antigravity" ? path.basename(path.resolve(file, "..", "..", "..")) : path.basename(file);
   return { repo, sessionId: `${source}:${nativeId || fallbackId}`, turns };
 }
@@ -185,7 +304,7 @@ export async function indexCorpus(options: IndexCorpusOptions): Promise<CorpusIn
       const { repo, sessionId, turns } = await readTranscript(transcriptPath, source);
       if (!repo || !repos.has(repo)) continue;
       const users = turns.filter((turn) => turn.role === "user");
-      const docMentions = turns.reduce((sum, turn) => sum + docPaths(turn.text).length, 0);
+      const docMentions = turns.reduce((sum, turn) => sum + docPaths(turn.text).length + (turn.edits?.length ?? 0), 0);
       if (users.length < 3 || docMentions < 2) continue;
       const writeSignalDensity = users.filter((turn) => WRITE_SIGNAL.test(turn.text)).length / users.length;
       sessions.push({ repo, sessionId, source, transcriptPath, userTurns: users.length, docMentions, writeSignalDensity });
@@ -213,24 +332,77 @@ function boundedExcerpt(text: string, maxBytes: number, tail: boolean): string {
   return low === 0 ? "" : (tail ? characters.slice(-low) : characters.slice(0, low)).join("");
 }
 
-function draftNear(turns: Turn[], index: number, direction: -1 | 1): string {
-  let draft = "";
-  for (let cursor = index + direction; turns[cursor]?.role === "assistant"; cursor += direction) {
-    draft = turns[cursor].text;
-    if (direction === -1) break;
+function sameDoc(first: string, second: string): boolean {
+  return first === second || (first.startsWith("/") && first.endsWith("/" + second))
+    || (second.startsWith("/") && second.endsWith("/" + first));
+}
+
+function companionDoc(docPath: string): boolean {
+  return /(?:^|\/)(?:plans?|peers?)\/|\.(?:plan|brief)\.mdx?$|(?:^|\/)docs\/internal\//i.test(docPath);
+}
+
+function chooseDoc(paths: readonly string[], current?: string): string | undefined {
+  const unique = [...new Set(paths)];
+  if (unique.length === 1) return current && sameDoc(unique[0], current) ? current : unique[0];
+  const matching = unique.filter((candidate) => current && sameDoc(candidate, current));
+  if (matching.length === 1) return current;
+  const publicPaths = unique.filter((candidate) => !companionDoc(candidate));
+  return publicPaths.length === 1 ? publicPaths[0] : undefined;
+}
+
+function responseTo(turns: readonly Turn[], index: number) {
+  const edits: DocEdit[] = [];
+  let text = "";
+  for (let cursor = index + 1; turns[cursor]?.role === "assistant"; cursor++) {
+    edits.push(...(turns[cursor].edits ?? []));
+    if (turns[cursor].text) text = turns[cursor].text;
   }
-  return draft;
+  return { edits, text };
+}
+
+function latestDraft(drafts: Map<string, string>, docPath: string): string | undefined {
+  if (drafts.has(docPath)) return drafts.get(docPath);
+  const candidates = [...drafts].filter(([candidate]) => sameDoc(candidate, docPath));
+  return candidates.length === 1 ? candidates[0][1] : undefined;
 }
 
 export async function sliceFeedbackWindows(sessions: readonly IndexedSession[]): Promise<FeedbackWindow[]> {
   const windows: FeedbackWindow[] = [];
   for (const session of sessions) {
     const { turns } = await readTranscript(session.transcriptPath, session.source);
-    let docPath: string | undefined;
+    let activeDoc: string | undefined;
+    const drafts = new Map<string, string>();
     for (const [index, turn] of turns.entries()) {
-      const mentioned = [...new Set(docPaths(turn.text))];
-      if (mentioned.length) docPath = mentioned.length === 1 ? mentioned[0] : undefined;
-      if (!docPath || turn.role !== "user" || !CRITIQUE.test(turn.text)) continue;
+      if (turn.role === "boundary") {
+        activeDoc = undefined;
+        drafts.clear();
+        continue;
+      }
+      if (turn.role !== "user") continue;
+      const response = responseTo(turns, index);
+      const localEdits = response.edits.filter(({ docPath }) => {
+        const editRepo = docPath.startsWith("/") ? repoFromPath(docPath) : undefined;
+        return !editRepo || editRepo === session.repo;
+      });
+      const mentioned = docPaths(turn.text);
+      const explicit = mentioned.length ? chooseDoc(mentioned, activeDoc) : undefined;
+      const writes = localEdits.filter((edit) => !edit.readOnly);
+      const edited = chooseDoc(writes.map((edit) => edit.docPath), explicit ?? activeDoc);
+      const docPath = explicit ?? edited ?? activeDoc ?? chooseDoc(docPaths(response.text));
+      const matching = localEdits.filter((edit) => docPath && sameDoc(edit.docPath, docPath));
+      const firstWrite = matching.findIndex((edit) => !edit.readOnly);
+      const paired = matching.find((edit) => edit.before?.trim() && edit.after?.trim());
+      const priorRead = matching.slice(0, firstWrite < 0 ? matching.length : firstWrite)
+        .findLast((edit) => edit.after?.trim());
+      const before = paired?.before ?? priorRead?.after ?? (docPath && latestDraft(drafts, docPath));
+      const written = paired?.after ?? matching.findLast((edit) => !edit.readOnly && edit.after?.trim())?.after;
+      const after = written ?? (writes.length === 0 ? response.text : "");
+      if (docPath && after) drafts.set(docPath, after);
+      for (const edit of localEdits) {
+        if (edit.after?.trim()) drafts.set(edit.docPath, edit.after);
+      }
+      activeDoc = docPath;
+      if (!docPath || !(CRITIQUE.test(turn.text) || (written && REVISION_REQUEST.test(turn.text)))) continue;
       const window: FeedbackWindow = {
         id: sha256(JSON.stringify([session.sessionId, turn.index, turn.text])),
         sessionId: session.sessionId,
@@ -241,10 +413,8 @@ export async function sliceFeedbackWindows(sessions: readonly IndexedSession[]):
         userCritiqueVerbatim: turn.text,
         draftAfterExcerpt: "",
       };
-      const before = draftNear(turns, index, -1);
-      const after = draftNear(turns, index, 1);
       const available = WINDOW_BYTES - Buffer.byteLength(JSON.stringify(window));
-      if (!before || !after || available < MIN_DRAFT_BYTES * 2) continue;
+      if (!before?.trim() || !after?.trim() || before === after || available < MIN_DRAFT_BYTES * 2) continue;
       const beforeBytes = Math.min(Buffer.byteLength(JSON.stringify(before)) - 2,
         Math.max(Math.floor(available / 2), available - (Buffer.byteLength(JSON.stringify(after)) - 2)));
       window.draftBeforeExcerpt = boundedExcerpt(before, beforeBytes + 2, true);
@@ -275,8 +445,8 @@ export function resolveMiningLimits(options: Partial<MiningLimits> & { tier?: Ex
 }
 
 export function estimateExtractionInputTokens(window: FeedbackWindow): number {
-  // Reserve a token per UTF-8 byte, plus message framing headroom.
-  return Buffer.byteLength(SYSTEM_PROMPT) + Buffer.byteLength(JSON.stringify(window)) + REQUEST_OVERHEAD;
+  const inputBytes = Buffer.byteLength(SYSTEM_PROMPT) + Buffer.byteLength(JSON.stringify(window));
+  return Math.ceil(inputBytes / 4) + REQUEST_OVERHEAD;
 }
 
 async function loadExtractionState(repoRoot: string) {
@@ -348,6 +518,7 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
         systemPrompt: SYSTEM_PROMPT,
         messages: [{ role: "user", content }],
       });
+      reservedInputTokens += Math.max(0, (response.usage?.input ?? 0) - cost);
       if (response.stopReason !== "stop" || response.toolCalls.length) {
         throw new Error(`Incomplete extraction for window ${window.id}: ${response.stopReason}`);
       }

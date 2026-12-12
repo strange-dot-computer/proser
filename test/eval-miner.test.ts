@@ -43,7 +43,7 @@ async function nativeSessions() {
   await transcript(".gemini/antigravity-cli/brain/agy/.system_generated/logs/transcript.jsonl",
     turns.map(([role, message], index) => role === "user"
       ? { type: "USER_INPUT", source: "USER_EXPLICIT", content: `<USER_REQUEST>${message}</USER_REQUEST>${index === 0 ? "<ADDITIONAL_METADATA>/work/Protorip/protorip</ADDITIONAL_METADATA>" : ""}` }
-      : { type: "PLANNER_RESPONSE", content: message }));
+      : index === 5 ? { type: "PLANNER_RESPONSE", response: message } : { type: "PLANNER_RESPONSE", content: message }));
   await transcript(".pi/agent/sessions/repo/pi.jsonl", [
     { type: "session", id: "pi", cwd: "/work/PuddleDB/docs" },
     ...turns.map(([role, content]) => ({ type: "message", message: { role, content } })),
@@ -59,7 +59,7 @@ it("indexes all three native schemas while excluding automated turns", async () 
   expect(JSON.parse(await readFile(path.join(root, ".proser/evals/corpus/index.json"), "utf8"))).toEqual(index);
   const windows = await sliceFeedbackWindows(index.sessions);
   expect(windows).toHaveLength(3);
-  expect(windows[0]).toMatchObject({
+  for (const window of windows) expect(window).toMatchObject({
     docPath: "docs/guide.md", userCritiqueVerbatim: critique,
     draftBeforeExcerpt: "The system provides an interface.",
     draftAfterExcerpt: "Start with your first project.",
@@ -80,7 +80,9 @@ it("bounds serialized windows and excludes revisions beyond the next user turn",
     sessionId: "pi", repo: "PuddleDB", source: "pi", transcriptPath: path.join(root, "pi.jsonl"),
     userTurns: 3, docMentions: 2, writeSignalDensity: 1,
   }]);
-  expect(Buffer.byteLength(JSON.stringify(window))).toBeLessThanOrEqual(4000);
+  expect(Buffer.byteLength(JSON.stringify(window))).toBeLessThanOrEqual(12_000);
+  expect(Buffer.byteLength(JSON.stringify(window))).toBeGreaterThan(4_000);
+  expect(estimateExtractionInputTokens(window)).toBeLessThan(4_000);
   expect(window.userCritiqueVerbatim).toBe(critique);
   expect(window.draftAfterExcerpt).toMatch(/^After 📝/);
   expect(window.draftAfterExcerpt).not.toContain("Unrelated");
@@ -133,4 +135,78 @@ it("spreads the session cap across repositories while keeping each repo's rank",
   });
   expect(result.processedWindowIds).toEqual(["verdict-first", "protorip-first"]);
   expect(complete).toHaveBeenCalledTimes(2);
+});
+
+const target = "docs/introduction.md";
+const rejected = "Our system provides a set of comprehensive capabilities.";
+const revised = "Start with a single project.";
+const commentary = "Updated docs/introduction.md and docs/internal/guides/introduction.md.";
+const patch = [
+  "*** Begin Patch", `*** Update File: ${target}`, "@@", `-${rejected}`, `+${revised}`, "*** End Patch",
+].join("\n");
+
+it.each([
+  {
+    source: "antigravity" as const,
+    user: (content: string) => ({ type: "USER_INPUT", source: "USER_EXPLICIT", content: `<USER_REQUEST>${content}</USER_REQUEST>` }),
+    assistant: (response: string) => ({ type: "PLANNER_RESPONSE", response }),
+    edit: { type: "PLANNER_RESPONSE", tool_calls: [
+      { name: "edit_file", args: { Path: JSON.stringify("/work/protorip/docs/introduction.md"), Target: JSON.stringify(rejected), Replacement: JSON.stringify(revised) } },
+    ] },
+  },
+  {
+    source: "codex" as const,
+    user: (content: string) => ({ type: "response_item", payload: { type: "message", role: "user", content } }),
+    assistant: (content: string) => ({ type: "response_item", payload: { type: "message", role: "assistant", content } }),
+    edit: { type: "response_item", payload: { type: "function_call", name: "apply_patch", arguments: JSON.stringify({ patch }) } },
+  },
+  {
+    source: "pi" as const,
+    user: (content: string) => ({ type: "message", message: { role: "user", content } }),
+    assistant: (content: string) => ({ type: "message", message: { role: "assistant", content } }),
+    edit: { type: "message", message: {
+      role: "toolResult", toolName: "proser_dispatch_writer", details: { status: "ok", target },
+      content: [{ type: "text", text: `Updated ${target}.\nDiff:\n--- a/${target}\n+++ b/${target}\n@@ -1,1 +1,1 @@\n-${rejected}\n+${revised}` }],
+    } },
+  },
+])("recovers $source tool drafts without losing the selected document", async ({ source, user, assistant, edit }) => {
+  await transcript("session.jsonl", [
+    user(`Revise ${target}.`), assistant(commentary),
+    user(critique), edit, assistant(commentary),
+    user("Thanks."), assistant("Unrelated."),
+  ]);
+  const windows = await sliceFeedbackWindows([{
+    source, sessionId: source, repo: "Protorip", transcriptPath: path.join(root, "session.jsonl"),
+    userTurns: 3, docMentions: 2, writeSignalDensity: 1,
+  }]);
+  expect(windows).toEqual([expect.objectContaining({
+    docPath: target,
+    userCritiqueVerbatim: critique,
+    draftBeforeExcerpt: rejected,
+    draftAfterExcerpt: revised,
+  })]);
+});
+
+it("uses consecutive Antigravity writes as draft snapshots despite cross-repo references", async () => {
+  const user = (content: string) => ({
+    type: "USER_INPUT", source: "USER_EXPLICIT",
+    content: `<USER_REQUEST>${content}</USER_REQUEST><ADDITIONAL_METADATA>/work/PuddleDB/reference.md</ADDITIONAL_METADATA>`,
+  });
+  const write = (draft: string) => ({
+    type: "PLANNER_RESPONSE", content: commentary,
+    tool_calls: [{
+      name: "write_file",
+      args: { Path: JSON.stringify(`/work/Protorip/${target}`), Content: JSON.stringify(draft) },
+    }],
+  });
+  await transcript(".gemini/antigravity-cli/brain/writes/.system_generated/logs/transcript.jsonl", [
+    user(`Draft ${target}.`), write(rejected),
+    user(critique), write(revised),
+    user("Thanks."),
+  ]);
+  const index = await indexCorpus({ repoRoot: root, homeDir: root });
+  expect(index.sessions.map(({ repo }) => repo)).toEqual(["Protorip"]);
+  expect(await sliceFeedbackWindows(index.sessions)).toEqual([expect.objectContaining({
+    docPath: target, draftBeforeExcerpt: rejected, draftAfterExcerpt: revised,
+  })]);
 });
