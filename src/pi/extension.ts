@@ -27,6 +27,11 @@ import {
   type PiClassifierResultLike,
   type ToolCallEventLike,
 } from "./intent-guard.js";
+import {
+  filterShadowRubricForReviewer,
+  observeManualIdeDiff,
+  observeUserCritique,
+} from "../roles/taste-observer.js";
 import { runZeroContextWriter } from "../roles/writer.js";
 import { listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
@@ -53,6 +58,14 @@ import {
   slugifyDoc,
 } from "../workspace/config.js";
 import { fileExists, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import {
+  captureManualIdeDiff,
+  dismissShadowEntry,
+  listShadowRubricEntries,
+  loadShadowRubric,
+  markShadowEntryPromoted,
+  saveShadowRubric,
+} from "../workspace/shadow-rubric.js";
 import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
 export interface PiToolResult {
@@ -229,6 +242,7 @@ const PROSER_GUIDANCE_ROOT_FILES = new Set([
 ]);
 
 const EDITORIAL_GUIDE_PATH = /^(?:(?:TASTE|WRITER|REVIEW|CURATOR|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
+const SAFE_EXEMPLAR_SURFACE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export interface WorkspaceDocSummary {
   path: string;
@@ -671,6 +685,76 @@ export function registerProserPiExtension(
 
   const intentGuard = createToolCallIntentGuard();
   const discoveredNativeTools = new Set<string>();
+  const observedDiffHashes = new Map<string, string>();
+  const pendingObservations = new Set<Promise<void>>();
+
+  const trackBackgroundObservation = (task: Promise<unknown>, label: string): void => {
+    const wrapped = task
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.includes("MissingModelConfigError") && !message.includes("Missing provider")) {
+          console.error(`[proser] background ${label} failed: ${message}`);
+        }
+      })
+      .finally(() => {
+        pendingObservations.delete(wrapped);
+      });
+    pendingObservations.add(wrapped);
+  };
+
+  const validateAndWriteProserGuide = async (params: {
+    repoRoot: string;
+    config: ProserConfig;
+    relativeFile: string;
+    content: string;
+  }): Promise<{ ok: true; absolutePath: string; warnings: string[] } | { ok: false; error: string }> => {
+    const guideRoot = path.join(params.repoRoot, ".proser");
+    const absolutePath = path.join(guideRoot, params.relativeFile);
+    if (
+      Object.values(params.config.docs).some(
+        (doc) => path.resolve(params.repoRoot, doc.target) === absolutePath,
+      )
+    ) {
+      return { ok: false, error: "The requested guide path is registered as a target document." };
+    }
+
+    const lint = lintPlan(
+      params.content.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
+      {
+        forbidEmDash: resolveStaticScanOptions(params.config).forbidEmDash,
+      },
+    );
+    if (!lint.valid) {
+      return { ok: false, error: lint.errors.map((issue) => issue.message).join("\n") };
+    }
+
+    const parent = path.dirname(absolutePath);
+    const directories = parent === guideRoot ? [guideRoot] : [guideRoot, parent];
+    for (const directory of directories) {
+      const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (info && !info.isDirectory()) {
+        return { ok: false, error: `Guide directory must be a real directory: ${directory}` };
+      }
+    }
+
+    const warnings: string[] = [];
+    if (params.relativeFile.startsWith("surfaces/")) {
+      if (params.content.trimEnd().split("\n").length > 40) {
+        warnings.push("This surface guide exceeds 40 lines. Keep guidance short enough to reuse across documents.");
+      }
+      const stepHeadings = params.content.match(/^ {0,3}#{1,6}\s+(?:step\s+)?\d+[.):]?\s+/gim);
+      if ((stepHeadings?.length ?? 0) >= 3) {
+        warnings.push("This surface guide prescribes a sequence of sections. Prefer guidance that fits more than one document.");
+      }
+    }
+
+    await writeFileAtomic(absolutePath, `${params.content.trimEnd()}\n`);
+    return { ok: true, absolutePath, warnings };
+  };
 
   const syncActiveTools = (paseoEnabled: boolean) => {
     for (const name of pi.getActiveTools()) {
@@ -705,7 +789,7 @@ export function registerProserPiExtension(
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
   });
 
-  pi.on("before_agent_start", async (_event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
 
@@ -717,6 +801,61 @@ export function registerProserPiExtension(
     );
     const state = await loadState(repoRoot);
     const docs = await discoverWorkspaceDocs(repoRoot, config, state);
+
+    const userPrompt =
+      typeof event?.prompt === "string" && event.prompt.trim()
+        ? event.prompt.trim()
+        : undefined;
+    if (userPrompt) {
+      const observedDoc = focusedResolved?.entry ?? docs.find((d) => d.writerTurnCount > 0);
+      const observedTarget = focusedResolved?.entry.target ?? (observedDoc && "path" in observedDoc ? observedDoc.path : undefined);
+      const observedSurface = focusedResolved?.entry.surface ?? observedDoc?.surface ?? "guide";
+      trackBackgroundObservation(
+        (async () => {
+          const priorDraftExcerpt = observedTarget
+            ? (await readTextIfExists(path.resolve(repoRoot, observedTarget)))?.slice(0, 2_400)
+            : undefined;
+          await observeUserCritique({
+            repoRoot,
+            userMessage: userPrompt,
+            priorDraftExcerpt,
+            surface: observedSurface,
+            docPath: observedTarget,
+            config,
+            llm: getLlm(ctx),
+            ctx,
+          });
+        })(),
+        "taste observation (user critique)",
+      );
+    }
+
+    const editedDoc =
+      (focusedResolved
+        ? docs.find((d) => d.slug === focusedResolved.slug && d.manualEditSinceLastWrite)
+        : undefined) ?? docs.find((d) => d.manualEditSinceLastWrite);
+    if (editedDoc) {
+      trackBackgroundObservation(
+        (async () => {
+          const diff = await captureManualIdeDiff(repoRoot, editedDoc.slug, editedDoc.path);
+          if (!diff) return;
+          const diffKey = `${repoRoot}:${editedDoc.slug}`;
+          const diffHash = sha256(diff);
+          if (observedDiffHashes.get(diffKey) === diffHash) return;
+          observedDiffHashes.set(diffKey, diffHash);
+          await observeManualIdeDiff({
+            repoRoot,
+            unifiedDiff: diff,
+            surface: editedDoc.surface,
+            docPath: editedDoc.path,
+            config,
+            llm: getLlm(ctx),
+            ctx,
+          });
+        })(),
+        "taste observation (manual IDE diff)",
+      );
+    }
 
     const availableModels = getAvailablePiModelIds(ctx);
     const summaryLines: string[] = [
@@ -1131,42 +1270,21 @@ export function registerProserPiExtension(
       if (typeof content !== "string") return reject("Provide the full guide as markdown.");
 
       const { repoRoot, config } = await resolveWorkspace(ctx);
-      const guideRoot = path.join(repoRoot, ".proser");
-      const absolutePath = path.join(guideRoot, file);
-      if (Object.values(config.docs).some((doc) => path.resolve(repoRoot, doc.target) === absolutePath)) {
-        return reject("The requested guide path is registered as a target document.");
-      }
-
-      const lint = lintPlan(content.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"), {
-        forbidEmDash: resolveStaticScanOptions(config).forbidEmDash,
+      const writeResult = await validateAndWriteProserGuide({
+        repoRoot,
+        config,
+        relativeFile: file,
+        content,
       });
-      if (!lint.valid) return reject(lint.errors.map((issue) => issue.message).join("\n"));
-
-      const parent = path.dirname(absolutePath);
-      const directories = parent === guideRoot ? [guideRoot] : [guideRoot, parent];
-      for (const directory of directories) {
-        const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        });
-        if (info && !info.isDirectory()) return reject(`Guide directory must be a real directory: ${directory}`);
-      }
-
-      const warnings: string[] = [];
-      if (file.startsWith("surfaces/")) {
-        if (content.trimEnd().split("\n").length > 40) {
-          warnings.push("This surface guide exceeds 40 lines. Keep guidance short enough to reuse across documents.");
-        }
-        const stepHeadings = content.match(/^ {0,3}#{1,6}\s+(?:step\s+)?\d+[.):]?\s+/gim);
-        if ((stepHeadings?.length ?? 0) >= 3) {
-          warnings.push("This surface guide prescribes a sequence of sections. Prefer guidance that fits more than one document.");
-        }
-      }
-
-      await writeFileAtomic(absolutePath, `${content.trimEnd()}\n`);
+      if (!writeResult.ok) return reject(writeResult.error);
       return {
-        content: [{ type: "text", text: [`Updated editorial guide at ${absolutePath}.`, ...warnings].join("\n") }],
-        details: { ok: true, absolutePath, warnings },
+        content: [
+          {
+            type: "text",
+            text: [`Updated editorial guide at ${writeResult.absolutePath}.`, ...writeResult.warnings].join("\n"),
+          },
+        ],
+        details: { ok: true, absolutePath: writeResult.absolutePath, warnings: writeResult.warnings },
       };
     },
   });
@@ -1390,6 +1508,27 @@ export function registerProserPiExtension(
         ? params.peer_docs.map(String)
         : undefined;
 
+      const preWriteDiff = await captureManualIdeDiff(repoRoot, slug, entry.target).catch(() => "");
+      if (preWriteDiff) {
+        const diffKey = `${repoRoot}:${slug}`;
+        const diffHash = sha256(preWriteDiff);
+        if (observedDiffHashes.get(diffKey) !== diffHash) {
+          observedDiffHashes.set(diffKey, diffHash);
+          trackBackgroundObservation(
+            observeManualIdeDiff({
+              repoRoot,
+              unifiedDiff: preWriteDiff,
+              surface: entry.surface,
+              docPath: entry.target,
+              config,
+              llm: getLlm(ctx),
+              ctx,
+            }),
+            "taste observation (pre-write manual IDE diff)",
+          );
+        }
+      }
+
       const compiled = await runZeroContextWriter({
         repoRoot,
         docSlug: slug,
@@ -1515,9 +1654,27 @@ export function registerProserPiExtension(
       const mode = typeof params.mode === "string" ? params.mode : "editorial";
       const llm = getLlm(ctx);
 
+      let shadowRubric: string | null = null;
+      if (mode === "editorial" || mode === "both") {
+        const [rubricEntries, docText] = await Promise.all([
+          loadShadowRubric(repoRoot),
+          readTextIfExists(path.resolve(repoRoot, entry.target)),
+        ]);
+        if (rubricEntries.length > 0) {
+          const filtered = await filterShadowRubricForReviewer({
+            entries: rubricEntries,
+            surface: entry.surface,
+            opening: docText?.slice(0, 1_200),
+            config,
+            ctx,
+          });
+          shadowRubric = filtered.rendered || null;
+        }
+      }
+
       const [critic, coldRead] = await Promise.all([
         mode === "editorial" || mode === "both"
-          ? runEditorialCritic({ repoRoot, docConfig: entry, config, llm })
+          ? runEditorialCritic({ repoRoot, docConfig: entry, config, llm, shadowRubric })
           : Promise.resolve(undefined),
         mode === "cold_read" || mode === "both"
           ? runBlindColdReader({ repoRoot, docConfig: entry, config, llm })
@@ -1663,6 +1820,134 @@ export function registerProserPiExtension(
           ? `Run proser_critique_doc (mode: 'editorial', doc: '${docArg}') and share your candid reaction before making any edits.`
           : "Run proser_critique_doc (mode: 'editorial') on the document we're discussing and share your candid reaction before making any edits.",
       );
+    },
+  });
+
+  pi.registerCommand("proser-taste", {
+    description:
+      "Inspect, promote, or dismiss learned Shadow Rubric entries (/proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>])",
+    async handler(args, ctx) {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const action = (tokens[0] ?? "list").toLowerCase();
+
+      if (action === "list") {
+        const entries = await loadShadowRubric(repoRoot);
+        const ranked = listShadowRubricEntries(entries);
+        if (ranked.length === 0) {
+          ctx.ui?.notify?.("Shadow Rubric is empty (no active or hypothesis entries).", "info");
+          return;
+        }
+        const lines = ranked.map(({ entry, readyForPromotion }) => {
+          const pct = Math.round(entry.confidence * 100);
+          const badge = readyForPromotion ? " [ready to promote]" : "";
+          const poles = [
+            entry.lowPoleRejected ? `low-rejected="${entry.lowPoleRejected}"` : "",
+            entry.highPoleRejected ? `high-rejected="${entry.highPoleRejected}"` : "",
+          ]
+            .filter(Boolean)
+            .join("; ");
+          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${badge}: ${entry.axis} -> ${entry.targetSweetSpot}${poles ? ` [${poles}]` : ""}`;
+        });
+        ctx.ui?.notify?.(`Shadow Rubric (${ranked.length}):\n${lines.join("\n")}`, "info");
+        return;
+      }
+
+      if (action === "dismiss") {
+        const id = tokens[1]?.trim();
+        if (!id) {
+          ctx.ui?.notify?.("Usage: /proser-taste dismiss <id>", "warning");
+          return;
+        }
+        const entries = await loadShadowRubric(repoRoot);
+        const { entries: next, removed } = dismissShadowEntry(entries, id);
+        if (!removed) {
+          ctx.ui?.notify?.(`Shadow Rubric entry not found: ${id}`, "warning");
+          return;
+        }
+        await saveShadowRubric(repoRoot, next);
+        ctx.ui?.notify?.(`Dismissed Shadow Rubric entry "${removed.id}" (${removed.axis}).`, "info");
+        return;
+      }
+
+      if (action === "promote") {
+        const rest = tokens.slice(1);
+        const force = rest.includes("--force");
+        const positional = rest.filter((token) => token !== "--force");
+        const id = positional[0]?.trim();
+        if (!id) {
+          ctx.ui?.notify?.("Usage: /proser-taste promote <id> [exemplar|taste] [surface]", "warning");
+          return;
+        }
+
+        const entries = await loadShadowRubric(repoRoot);
+        const target = entries.find((entry) => entry.id === id);
+        if (!target) {
+          ctx.ui?.notify?.(`Shadow Rubric entry not found: ${id}`, "warning");
+          return;
+        }
+        if (target.status === "promoted") {
+          ctx.ui?.notify?.(`Shadow Rubric entry "${id}" is already promoted.`, "info");
+          return;
+        }
+        if (target.evidenceCount < 2 && !force) {
+          ctx.ui?.notify?.(
+            `Shadow Rubric entry "${id}" only has ${target.evidenceCount} evidence (needs >= 2 to be cross-verified). Pass --force to promote anyway.`,
+            "warning",
+          );
+          return;
+        }
+
+        const rawMode = positional[1]?.toLowerCase();
+        const promoteAsExemplar = rawMode === "exemplar" || rawMode === "--exemplar";
+        const explicitSurface = positional[2]?.trim().toLowerCase();
+        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
+        const surface = (explicitSurface || target.surfaces?.[0] || focusedSurface || "guide").trim();
+
+        let relativeFile: string;
+        let nextContent: string;
+
+        if (promoteAsExemplar) {
+          if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
+            ctx.ui?.notify?.(`Invalid exemplar surface name: "${surface}".`, "error");
+            return;
+          }
+          relativeFile = `exemplars/${surface}.md`;
+          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+          const snippet = `## ${target.axis}\n\n${target.targetSweetSpot}`;
+          nextContent = existing?.trim()
+            ? `${existing.trimEnd()}\n\n${snippet}`
+            : `# ${surface} voice exemplars\n\n${snippet}`;
+        } else {
+          relativeFile = "TASTE.md";
+          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+          const principleLine = `- **${target.axis}:** ${target.targetSweetSpot}`;
+          nextContent = existing?.trim()
+            ? `${existing.trimEnd()}\n${principleLine}`
+            : `# Taste\n\n${principleLine}`;
+        }
+
+        const writeResult = await validateAndWriteProserGuide({
+          repoRoot,
+          config,
+          relativeFile,
+          content: nextContent,
+        });
+        if (!writeResult.ok) {
+          ctx.ui?.notify?.(`Promotion blocked by guide hygiene guard: ${writeResult.error}`, "error");
+          return;
+        }
+
+        const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
+        await saveShadowRubric(repoRoot, nextEntries);
+        ctx.ui?.notify?.(
+          `Promoted "${target.id}" (${target.axis}) to ${writeResult.absolutePath}.`,
+          "info",
+        );
+        return;
+      }
+
+      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>]", "warning");
     },
   });
 

@@ -4,7 +4,8 @@ export type RoleName =
   | "writer"
   | "verifier"
   | "coldReader"
-  | "critic";
+  | "critic"
+  | "tasteObserver";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -472,6 +473,12 @@ export interface ShadowRubricEntry {
   updatedAt: string;
   conflicts?: string[];
 }
+
+export type TasteSignalClass =
+  | "durable_taste"
+  | "one_off_fact"
+  | "brainstorm"
+  | "logistics";
 
 export type ShadowRubricMutation =
   | {

@@ -23,6 +23,7 @@ export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   verifier: "medium",
   coldReader: "low",
   critic: "medium",
+  tasteObserver: "low",
 };
 
 export class MissingModelConfigError extends Error {
@@ -49,6 +50,7 @@ export function createDefaultConfig(): ProserConfig {
       verifier: { reasoning: "medium" },
       coldReader: { reasoning: "low" },
       critic: { reasoning: "medium" },
+      tasteObserver: { reasoning: "low" },
     },
     docs: {},
   };
