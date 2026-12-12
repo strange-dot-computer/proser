@@ -43,13 +43,12 @@ Rules:
 }
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
-- Maintaining a plan file is optional, and no fixed heading template is required. Adapt or omit sections to fit the document type, and write in terse, plain bullet points (no catchy filler slogans like "without the sprawl", and no long draft prose inside the plan).
-- Anchor curation on five core editorial decisions:
-  - **Audience:** Who is arriving cold, what mental model they already hold, and what question brings them here.
-  - **Goal, purpose, and macro scope boundary:** The single job this document owns and what sits outside its scope. Keep scope cuts tight and purposeful; never turn them into an exhaustive laundry list of random things not to mention.
-  - **Key takeaways (multi-granularity):** The concrete ideas the reader must walk away with for the whole document, for individual sections, or down to a specific paragraph or sentence beat when precision matters. Record takeaways as terse ideas, not pre-baked prose.
-  - **Intentional deferrals (beat-level):** Smaller, concrete details intentionally left off a specific beat (for example, local TLS setup or token generation beside a quickstart command) to tune beat-to-beat pacing and clean link handoffs without cluttering the prose.
-  - **Preserved anchors & verified facts:** Pinned elements (logos, legal/trademark footers, required snippets) and user-facing verified behavior.
+- Maintaining a plan file is optional, and no fixed heading template is required. Write in terse, plain bullet points (no catchy filler slogans like "without the sprawl", and no long draft prose inside the plan).
+- Shape the brief to mirror the real output article rather than abstract meta-buckets:
+  1. Start with a brief audience line and a tight statement of the document's goal and macro scope boundary (keep scope cuts purposeful; never let them grow into an exhaustive laundry list of random things not to mention).
+  2. Sketch a compact **document arc / micro-TOC** (a 4 to 8 line numbered skeleton of the whole article) before planning individual beats so you can evaluate holistic flow and catch redundant sections up front.
+  3. Follow the micro-TOC with section-by-section beats matching the real article's flow. Under each beat, jot terse bullets for the key takeaways (whether section-level or paragraph/sentence-level), the proof artifact (snippet, command, or table) if any, and any smaller details you are intentionally deferring right at that beat (with the target doc link) to keep pacing clean.
+  4. Note any preserved anchors (logos, legal/trademark footers, required snippets) and verified user-facing facts.
 - Reconcile changes in place. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`, \`## Do not ...\`).`;
 
 export function buildPlannerPrompt(

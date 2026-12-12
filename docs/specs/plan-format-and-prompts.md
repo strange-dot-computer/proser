@@ -10,12 +10,11 @@ A document plan is an optional, human-editable editorial brief owned by the Cura
 
 ### Recommended freeform brief concepts (non-binding by default)
 
-When the Curator writes a brief and no custom `PLANS.md` is configured, Proser teaches five core editorial decisions in terse bullet points (never long draft prose inside the plan) without mandating a fixed heading template:
+When the Curator writes a brief and no custom `PLANS.md` is configured, Proser teaches an article-shaped brief in terse, plain bullet points (never long draft prose or rigid meta-buckets):
 
-- **Audience:** Who is arriving cold, what mental model they hold, and what question brings them here.
-- **Goal, purpose, and macro scope boundary:** The single job this document owns and what sits outside its scope. Keep scope cuts tight and purposeful; never turn them into an exhaustive laundry list of random things not to mention.
-- **Key takeaways (multi-granularity):** Concrete ideas the reader must walk away with for the whole document, for individual sections, or down to a specific paragraph or sentence beat where precision matters. State takeaways as terse ideas, not pre-baked prose.
-- **Intentional deferrals (beat-level):** Smaller, concrete details intentionally left off a specific beat (for example, local TLS setup or token generation beside a quickstart command) to tune beat-to-beat pacing and link handoffs without cluttering the prose.
+- **Audience, goal, and macro scope:** Who arrives cold, the single job the document owns, and a tight scope boundary (never an exhaustive laundry list of exclusions).
+- **Document arc (micro-TOC):** A compact 4 to 8 line numbered skeleton of the whole article drafted first so the Curator evaluates holistic flow and eliminates redundant sections before planning individual beats.
+- **Section-by-section beats:** Mirror the real article's sections from the micro-TOC. Under each beat, note terse key takeaways (at section, paragraph, or sentence granularity as needed), proof artifacts, and any smaller details intentionally deferred at that beat (with link handoffs) to keep beat-to-beat pacing clean.
 - **Preserved anchors & verified facts:** Pinned elements (logo HTML, legal/trademark footers, required snippets) and user-facing verified behavior.
 
 ### Plan hygiene rules (freeform by default, strict opt-in)
