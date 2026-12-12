@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { registerProserPiExtension, type PiExtensionApiLike } from "../src/pi/extension.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import { initWorkspace, loadConfig, saveConfig } from "../src/workspace/config.js";
-import { loadState } from "../src/workspace/state.js";
+import { loadState, saveState } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
 
@@ -735,5 +735,186 @@ describe("Proser interactive Pi extension", () => {
     expect(lastPaseo).toContain("gpt-5.4");
     expect(lastPaseo).toContain("--thinking");
     expect(lastPaseo).toContain("high");
+  });
+
+  it("hooks session_before_compact to return an editorial recalibration handoff and save it under .proser/handoffs/", async () => {
+    const repo = await makeTempRepo();
+    await mkdir(path.join(repo, ".proser", "plans"), { recursive: true });
+    await writeFile(
+      path.join(repo, ".proser", "plans", "readme.plan.md"),
+      "## Locked invariants\n- Audience: platform engineers\n- Keep `proser pi` command intact\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(repo, ".proser", "shadow-rubric.md"),
+      "- Axis: tone (too dry <-> too essayistic); sweet spot: direct peer voice.\n",
+      "utf8",
+    );
+
+    const llmCalls: LlmRequest[] = [];
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        llmCalls.push(req);
+        return {
+          text: [
+            "## 1. Locked user invariants & settled product truths",
+            "- Audience: platform engineers.",
+            "- Keep `proser pi` command intact.",
+            "",
+            "## 2. Traps & dead ends from prior thread",
+            "- Oscillated between long essay intros and staccato bullets.",
+            "",
+            "## 3. Current document state & immediate next move",
+            "- Target document: `README.md`",
+            "- Editorial brief: `.proser/plans/readme.plan.md`",
+            "- Next move: dispatch a fresh Writer pass with a crisp lead.",
+          ].join("\n"),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: fakeLlm,
+    });
+    const ctx = h.makeCtx(repo);
+
+    const compactHandlers = h.handlers.get("session_before_compact") ?? [];
+    expect(compactHandlers.length).toBeGreaterThan(0);
+
+    const compactResult = await compactHandlers[0](
+      {
+        reason: "threshold",
+        preparation: {
+          firstKeptEntryId: "entry-9",
+          tokensBefore: 84_200,
+          messagesToSummarize: [
+            { role: "user", content: "Audience is platform engineers. Keep `proser pi`." },
+            { role: "assistant", content: "Locked those invariants." },
+            { role: "user", content: "Too essayistic, then too choppy. Let's reset." },
+          ],
+        },
+      },
+      ctx,
+    );
+
+    expect(llmCalls).toHaveLength(1);
+    expect(llmCalls[0].tools).toEqual([]);
+    expect(llmCalls[0].messages[0].content).toContain("too dry <-> too essayistic");
+    expect(llmCalls[0].messages[0].content).toContain("Audience: platform engineers");
+
+    expect(compactResult?.compaction?.firstKeptEntryId).toBe("entry-9");
+    expect(compactResult?.compaction?.tokensBefore).toBe(84_200);
+    expect(compactResult?.compaction?.summary).toContain("## 1. Locked user invariants & settled product truths");
+    expect(compactResult?.compaction?.summary).toContain("Keep `proser pi` command intact.");
+    expect(compactResult?.compaction?.details?.source).toBe("proser-recalibrator");
+    expect(compactResult?.compaction?.details?.mode).toBe("diagnostic");
+
+    const handoffPath = compactResult?.compaction?.details?.handoffPath as string;
+    expect(handoffPath).toContain(path.join(repo, ".proser", "handoffs", "readme-"));
+    const saved = await readFile(handoffPath, "utf8");
+    expect(saved.trim()).toBe(compactResult.compaction.summary.trim());
+  });
+
+  it("supports /proser-recalibrate (ctx.compact-backed and direct) and emits gentle recalibration suggestions on >80K context or >=2 tonal revisions", async () => {
+    const repo = await makeTempRepo();
+    const llmCalls: LlmRequest[] = [];
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        llmCalls.push(req);
+        return {
+          text: [
+            "## 1. Locked user invariants & settled product truths",
+            "- Preserve settled structure.",
+            "",
+            "## 2. Traps & dead ends from prior thread",
+            "- Prior thread looped on opening cadence.",
+            "",
+            "## 3. Current document state & immediate next move",
+            "- Target document: `README.md`",
+            "- Next move: tighten opening.",
+          ].join("\n"),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: fakeLlm,
+    });
+
+    // 1) /proser-recalibrate with ctx.compact triggers compaction and passes neutral mode + note into session_before_compact
+    const compactCalls: Array<{ customInstructions?: string }> = [];
+    const ctxWithCompact = {
+      ...h.makeCtx(repo),
+      compact(opts?: { customInstructions?: string; onComplete?: () => void }) {
+        compactCalls.push({ customInstructions: opts?.customInstructions });
+      },
+    };
+
+    await h.commands.get("proser-recalibrate").handler("--neutral tighten the opening", ctxWithCompact);
+    expect(compactCalls).toHaveLength(1);
+    expect(compactCalls[0].customInstructions).toBe("tighten the opening");
+
+    const compactOut = await h.handlers.get("session_before_compact")![0](
+      {
+        reason: "manual",
+        customInstructions: compactCalls[0].customInstructions,
+        preparation: {
+          firstKeptEntryId: "entry-3",
+          tokensBefore: 40_000,
+          messagesToSummarize: [{ role: "user", content: "Let's tighten the opening." }],
+        },
+      },
+      ctxWithCompact,
+    );
+    expect(compactOut?.compaction?.details?.mode).toBe("neutral");
+    expect(llmCalls.at(-1)?.systemPrompt).toMatch(/NEUTRAL/i);
+    expect(llmCalls.at(-1)?.messages[0].content).toContain("tighten the opening");
+
+    // 2) /proser-recalibrate without ctx.compact distills and saves handoff directly
+    h.entries.push({
+      type: "message",
+      message: { role: "user", content: "Keep the CLI example above the fold." },
+    });
+    const directCtx = h.makeCtx(repo);
+    await h.commands.get("proser-recalibrate").handler("keep CLI example", directCtx);
+    expect(llmCalls.at(-1)?.systemPrompt).toMatch(/DIAGNOSTIC/i);
+    expect(h.notices.some((n) => n.includes(".proser/handoffs/readme-"))).toBe(true);
+
+    // 3) Gentle suggestion when context > 80K tokens
+    const highTokenCtx = {
+      ...h.makeCtx(repo),
+      getContextUsage: () => ({ tokens: 85_000, contextWindow: 200_000, percent: 42.5 }),
+    };
+    const highTokenPrompt = await h.handlers.get("before_agent_start")![0]({}, highTokenCtx);
+    expect(highTokenPrompt.systemPrompt).toContain("/proser-recalibrate");
+    expect(h.notices.some((n) => n.includes("/proser-recalibrate") && n.includes("85K"))).toBe(true);
+
+    // 4) Gentle suggestion when consecutiveTonalRevisions >= 2 (with low context tokens)
+    const state = await loadState(repo);
+    state.docs["readme"] = {
+      target: "README.md",
+      lastCompiledHash: "abc",
+      lastCompiledAt: new Date().toISOString(),
+      writerTurnCount: 3,
+      consecutiveTonalRevisions: 2,
+    };
+    await saveState(repo, state);
+    const tonalCtx = {
+      ...h.makeCtx(repo),
+      getContextUsage: () => ({ tokens: 12_000, contextWindow: 200_000, percent: 6 }),
+    };
+    const tonalPrompt = await h.handlers.get("before_agent_start")![0]({}, tonalCtx);
+    expect(tonalPrompt.systemPrompt).toContain("/proser-recalibrate");
+    expect(h.notices.some((n) => n.includes("2 consecutive tonal revisions"))).toBe(true);
   });
 });
