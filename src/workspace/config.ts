@@ -189,9 +189,9 @@ export async function loadGuideFile(
 
 export interface ResolvedLayeredGuides {
   taste: string | null;
-  prose: string | null;
-  plan: string | null;
   curator: string | null;
+  plan: string | null;
+  writer: string | null;
   review: string | null;
   surface: string | null;
 }
@@ -253,21 +253,11 @@ export async function resolveLayeredGuides(
       ]
     : [];
 
-  const [taste, prose, plan, curator, review, surfaceGuide] = await Promise.all([
+  const [taste, curator, plan, writer, review, surfaceGuide] = await Promise.all([
     loadLayeredSlot({
       repoRoot,
       autoCandidates: autoNamed("TASTE.md"),
       explicitPaths: normalizeGuidePaths(config.guides?.taste),
-    }),
-    loadLayeredSlot({
-      repoRoot,
-      autoCandidates: autoNamed("PROSE.md"),
-      explicitPaths: normalizeGuidePaths(config.guides?.prose),
-    }),
-    loadLayeredSlot({
-      repoRoot,
-      autoCandidates: autoNamed("PLANS.md"),
-      explicitPaths: normalizeGuidePaths(config.guides?.plan),
     }),
     loadLayeredSlot({
       repoRoot,
@@ -276,6 +266,16 @@ export async function resolveLayeredGuides(
         ...normalizeGuidePaths(config.guides?.curator),
         ...normalizeGuidePaths(config.guides?.planner),
       ],
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("PLANS.md"),
+      explicitPaths: normalizeGuidePaths(config.guides?.plan),
+    }),
+    loadLayeredSlot({
+      repoRoot,
+      autoCandidates: autoNamed("WRITER.md"),
+      explicitPaths: normalizeGuidePaths(config.guides?.writer),
     }),
     loadLayeredSlot({
       repoRoot,
@@ -294,9 +294,9 @@ export async function resolveLayeredGuides(
 
   return {
     taste,
-    prose,
-    plan,
     curator,
+    plan,
+    writer,
     review,
     surface: surfaceGuide,
   };

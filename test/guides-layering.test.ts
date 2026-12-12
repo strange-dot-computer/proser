@@ -20,17 +20,17 @@ afterEach(async () => {
 });
 
 describe("resolveLayeredGuides", () => {
-  it("auto-discovers named guidance files across global, .proser, and repo root and composes layers", async () => {
+  it("auto-discovers shared TASTE.md, per-agent CURATOR/WRITER/REVIEW, optional PLANS, and surface guides", async () => {
     const globalDir = await makeTempDir("proser-global-");
     const repo = await makeTempDir("proser-repo-");
     await mkdir(path.join(repo, ".proser", "surfaces"), { recursive: true });
 
     await writeFile(path.join(globalDir, "TASTE.md"), "Global taste: crisp peer tone.\n", "utf8");
     await writeFile(path.join(repo, "TASTE.md"), "Repo taste: never hedge AUTH_MODE.\n", "utf8");
-    await writeFile(path.join(repo, ".proser", "PROSE.md"), "Prose: cut dead weight.\n", "utf8");
-    await writeFile(path.join(repo, ".proser", "PLANS.md"), "Plans: terse bullets only.\n", "utf8");
     await writeFile(path.join(repo, ".proser", "CURATOR.md"), "Curator: guard altitude.\n", "utf8");
+    await writeFile(path.join(repo, ".proser", "WRITER.md"), "Writer: cut dead weight.\n", "utf8");
     await writeFile(path.join(repo, ".proser", "REVIEW.md"), "Review: flag passive fluff.\n", "utf8");
+    await writeFile(path.join(repo, ".proser", "PLANS.md"), "Plans: terse bullets only.\n", "utf8");
     await writeFile(
       path.join(repo, ".proser", "surfaces", "readme.md"),
       "---\nname: readme-skill\ndescription: skill metadata\n---\n\n# README Surface\nLead with capability.\n",
@@ -47,10 +47,10 @@ describe("resolveLayeredGuides", () => {
       guides.taste!.indexOf("Repo taste"),
     );
 
-    expect(guides.prose).toBe("Prose: cut dead weight.");
-    expect(guides.plan).toBe("Plans: terse bullets only.");
     expect(guides.curator).toBe("Curator: guard altitude.");
+    expect(guides.writer).toBe("Writer: cut dead weight.");
     expect(guides.review).toBe("Review: flag passive fluff.");
+    expect(guides.plan).toBe("Plans: terse bullets only.");
     expect(guides.surface).toContain("# README Surface");
     expect(guides.surface).not.toContain("name: readme-skill");
   });

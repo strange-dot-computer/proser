@@ -470,13 +470,19 @@ describe("Proser v0.2 writing harness engine", () => {
     });
   });
 
-  it("routes TASTE.md to both Curator and Writer while keeping PLANS.md/CURATOR.md, PROSE.md, and REVIEW.md role-scoped", async () => {
+  it("routes TASTE.md to Curator and Writer while scoping CURATOR.md/PLANS.md, WRITER.md/surfaces, and REVIEW.md to their owning agents", async () => {
     const repo = await makeTempRepo();
+    await mkdir(path.join(repo, ".proser", "surfaces"), { recursive: true });
     await writeFile(path.join(repo, "TASTE.md"), "SHARED_TASTE_TOKEN: direct engineering voice.", "utf8");
-    await writeFile(path.join(repo, "PROSE.md"), "WRITER_PROSE_TOKEN: vary sentence cadence.", "utf8");
-    await writeFile(path.join(repo, "PLANS.md"), "CURATOR_PLAN_TOKEN: terse bullets only.", "utf8");
     await writeFile(path.join(repo, "CURATOR.md"), "CURATOR_RULE_TOKEN: reject laundry lists.", "utf8");
+    await writeFile(path.join(repo, "PLANS.md"), "CURATOR_PLAN_TOKEN: terse bullets only.", "utf8");
+    await writeFile(path.join(repo, "WRITER.md"), "WRITER_STYLE_TOKEN: vary sentence cadence.", "utf8");
     await writeFile(path.join(repo, "REVIEW.md"), "COLD_REVIEW_TOKEN: catch dead weight.", "utf8");
+    await writeFile(
+      path.join(repo, ".proser", "surfaces", "readme.md"),
+      "WRITER_SURFACE_TOKEN: lead with capability.",
+      "utf8",
+    );
 
     const captured: LlmRequest[] = [];
     const fakeLlm: LlmClient = {
@@ -521,15 +527,17 @@ describe("Proser v0.2 writing harness engine", () => {
     const coldReq = captured.find((r) => r.role === "coldReader")!;
 
     expect(plannerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
-    expect(plannerReq.systemPrompt).toContain("CURATOR_PLAN_TOKEN");
     expect(plannerReq.systemPrompt).toContain("CURATOR_RULE_TOKEN");
-    expect(plannerReq.systemPrompt).not.toContain("WRITER_PROSE_TOKEN");
+    expect(plannerReq.systemPrompt).toContain("CURATOR_PLAN_TOKEN");
+    expect(plannerReq.systemPrompt).not.toContain("WRITER_STYLE_TOKEN");
+    expect(plannerReq.systemPrompt).not.toContain("WRITER_SURFACE_TOKEN");
     expect(plannerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
 
     expect(writerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
-    expect(writerReq.systemPrompt).toContain("WRITER_PROSE_TOKEN");
-    expect(writerReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+    expect(writerReq.systemPrompt).toContain("WRITER_STYLE_TOKEN");
+    expect(writerReq.systemPrompt).toContain("WRITER_SURFACE_TOKEN");
     expect(writerReq.systemPrompt).not.toContain("CURATOR_RULE_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
     expect(writerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
 
     expect(coldReq.systemPrompt).toContain("COLD_REVIEW_TOKEN");

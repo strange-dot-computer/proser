@@ -27,10 +27,10 @@ export type GuidePathConfig = string | string[];
 
 export interface ProserGuidesConfig {
   taste?: GuidePathConfig;
-  prose?: GuidePathConfig;
-  plan?: GuidePathConfig;
   curator?: GuidePathConfig;
   planner?: GuidePathConfig;
+  plan?: GuidePathConfig;
+  writer?: GuidePathConfig;
   review?: GuidePathConfig;
   coldReader?: GuidePathConfig;
   surfaces?: Record<string, GuidePathConfig>;

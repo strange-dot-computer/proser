@@ -282,7 +282,7 @@ export async function runZeroContextWriter(params: {
 
   const systemPrompt = buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
     tasteGuide: guides.taste,
-    proseGuide: guides.prose,
+    writerGuide: guides.writer,
     surfaceGuide: guides.surface,
     allowCodeRead,
   });

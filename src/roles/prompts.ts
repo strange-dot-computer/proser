@@ -143,7 +143,7 @@ export function buildWriterPrompt(
   lifecycle: WriterLifecycleMode,
   options?: {
     tasteGuide?: string | null;
-    proseGuide?: string | null;
+    writerGuide?: string | null;
     surfaceGuide?: string | null;
     allowCodeRead?: boolean;
   },
@@ -164,8 +164,8 @@ export function buildWriterPrompt(
     );
   }
 
-  if (options?.proseGuide) {
-    styleSections.push(`=== PROSE CRAFT GUIDE (PROSE.md) ===\n${options.proseGuide}`);
+  if (options?.writerGuide) {
+    styleSections.push(`=== WRITER STYLE GUIDE (WRITER.md) ===\n${options.writerGuide}`);
   } else if (!options?.surfaceGuide) {
     styleSections.push(DEFAULT_WRITER_CRAFT);
   }

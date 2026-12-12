@@ -26,16 +26,16 @@ When the Curator writes a brief and no custom `PLANS.md` is configured, Proser t
 
 ### Named guidance files and composable layering
 
-Each editorial concern has its own dedicated filename. Proser auto-discovers these files in deterministic precedence order (`~/.config/proser/<NAME>` -> `.proser/<NAME>` -> `<repo-root>/<NAME>` -> explicit paths in `guides.*`, supporting single paths or arrays), strips YAML frontmatter from external skill files, and composes layers cleanly:
+Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and document surfaces. Proser auto-discovers them in deterministic precedence order (`~/.config/proser/<NAME>` -> `.proser/<NAME>` -> `<repo-root>/<NAME>` -> explicit paths in `guides.*`, supporting single paths or arrays), stripping YAML frontmatter from external skill files:
 
 | Guidance file | Config key | Routed to | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`TASTE.md`** | `guides.taste` | Curator + Writer | Shared brand/editorial taste: voice posture, audience assumptions, terminology, positioning instincts |
-| **`PROSE.md`** | `guides.prose` | Writer | Cross-surface prose craft and sentence/beat-to-beat rhythm guidance |
-| **`PLANS.md`** | `guides.plan` | Curator | Planning philosophy and brief structure (replaces built-in brief teaching when present) |
-| **`CURATOR.md`** | `guides.curator` (alias `guides.planner`) | Curator | Curation behavior, altitude discipline, pushback, and Writer rotation guidance |
-| **`surfaces/<surface>.md`** | `guides.surfaces.<surface>` | Writer | Surface-specific craft (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `blog`, `release`, or custom surfaces such as `writing-product-docs/SKILL.md`) |
-| **`REVIEW.md`** | `guides.review` (alias `guides.coldReader`) | Blind Cold-Reader | Cold-reader and beat-to-beat craft review rubric |
+| **`TASTE.md`** | `guides.taste` | Curator + Writer | Shared voice posture, audience assumptions, terminology, and positioning taste |
+| **`CURATOR.md`** | `guides.curator` (`guides.planner`) | Curator | Curation behavior, altitude discipline, pushback, and Writer rotation guidance |
+| **`WRITER.md`** | `guides.writer` | Writer | Prose-level style guides, sentence craft, and beat-to-beat rhythm |
+| **`REVIEW.md`** | `guides.review` (`guides.coldReader`) | Blind Cold-Reader | Cold-reader and beat-to-beat craft review rubric |
+| **`surfaces/<surface>.md`** | `guides.surfaces.<surface>` | Writer | Document-type craft (`readme`, `guide`, `quickstart`, `tutorial`, `landing`, `blog`, `release`, or external skills such as `writing-product-docs/SKILL.md`) |
+| **`PLANS.md`** *(optional)* | `guides.plan` | Curator | Overrides the built-in brief teaching when a repo wants a custom planning style |
 
 ## 2. Role contracts
 
