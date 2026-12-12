@@ -415,3 +415,33 @@ export interface ReviseResult {
   openQuestions: string[];
   suggestedGuidance: SuggestedGuidance[];
 }
+
+export interface ShadowRubricEntry {
+  id: string;
+  axis: string;
+  status: "hypothesis" | "active" | "promoted";
+  lowPoleRejected?: string;
+  highPoleRejected?: string;
+  targetSweetSpot: string;
+  source: "chat_critique" | "manual_ide_diff" | "blind_ab";
+  evidenceCount: number;
+  confidence: number;
+  surfaces?: string[];
+  updatedAt: string;
+  conflicts?: string[];
+}
+
+export type ShadowRubricMutation =
+  | {
+      kind: "add_hypothesis";
+      entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "conflicts">;
+    }
+  | { kind: "reinforce"; id: string }
+  | {
+      kind: "narrow_axis";
+      id: string;
+      pole: "low" | "high";
+      rejected: string;
+      targetSweetSpot: string;
+    }
+  | { kind: "flag_conflict"; id: string; reason: string };
