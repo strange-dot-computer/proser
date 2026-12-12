@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   extractSectionContext,
@@ -16,7 +18,7 @@ import type {
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
-import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
+import { getProserDir, resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import {
   appendSessionMessages,
@@ -24,6 +26,11 @@ import {
   loadSessionMessages,
   resetSession,
 } from "../workspace/session.js";
+import {
+  getWriterSnapshotPath,
+  loadShadowRubric,
+  selectActiveShadowChecks,
+} from "../workspace/shadow-rubric.js";
 import { loadState, saveState } from "../workspace/state.js";
 import { buildWriterPrompt } from "./prompts.js";
 import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
@@ -132,6 +139,26 @@ export type WriterRunResult =
       gaps: WriterGap[];
     };
 
+async function isShadowRubricPath(
+  repoRoot: string,
+  candidate: string,
+  includeDirectory = false,
+): Promise<boolean> {
+  const dir = path.resolve(getProserDir(repoRoot));
+  const matches = (file: string, root: string) =>
+    (includeDirectory && file === root) ||
+    file === path.join(root, "shadow-rubric.json") ||
+    file === path.join(root, "shadow-rubric.md");
+  if (matches(candidate, dir)) return true;
+  try {
+    const [file, resolvedDir] = await Promise.all([realpath(candidate), realpath(dir)]);
+    return matches(file, resolvedDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
 async function loadPeerDocs(
   repoRoot: string,
   paths: string[],
@@ -148,6 +175,7 @@ async function loadPeerDocs(
     if (resolved !== resolvedRoot && !resolved.startsWith(`${resolvedRoot}${path.sep}`)) {
       continue;
     }
+    if (await isShadowRubricPath(repoRoot, resolved)) continue;
     const content = await readTextIfExists(resolved);
     if (content !== null && content.trim().length > 0) {
       out.push({ path: clean, content: content.trim() });
@@ -201,24 +229,44 @@ export async function runZeroContextWriter(params: {
   background?: string;
   peerDocs?: string[];
   tonalCorrection?: boolean;
+  shadowRubricInWriter?: boolean;
   llm: LlmClient;
 }): Promise<WriterRunResult> {
   const roleCfg = resolveRoleConfig(params.config, "writer");
   const planRelPath = params.docConfig.plan;
   const planPath = planRelPath ? path.resolve(params.repoRoot, planRelPath) : null;
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
+  const snapshotPath = getWriterSnapshotPath(params.repoRoot, params.docSlug);
+  const exemplarPath = params.docConfig.exemplar
+    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
+    : null;
+
+  const guideConfig = params.config.guides;
+  const explicitGuides = [
+    guideConfig?.taste,
+    guideConfig?.writer,
+    guideConfig?.surfaces?.[params.docConfig.surface],
+  ].flatMap((value) => value ?? []).map((file) => file.startsWith("~/")
+    ? path.join(os.homedir(), file.slice(2))
+    : path.resolve(params.repoRoot, file));
+  const inputPaths = [targetPath, planPath, exemplarPath, ...explicitGuides];
+  const restrictedInputs = await Promise.all(inputPaths.map((file) =>
+    file ? isShadowRubricPath(params.repoRoot, file) : false,
+  ));
+  if (restrictedInputs.some(Boolean)) {
+    throw new Error("The shadow rubric cannot be configured as a Writer input file.");
+  }
 
   const [planContent, existingDocRaw, exemplarContent, guides] = await Promise.all([
     planPath ? readTextIfExists(planPath) : Promise.resolve(null),
     readTextIfExists(targetPath),
-    params.docConfig.exemplar
-      ? readTextIfExists(path.resolve(params.repoRoot, params.docConfig.exemplar))
-      : Promise.resolve(null),
+    exemplarPath ? readTextIfExists(exemplarPath) : Promise.resolve(null),
     resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
   ]);
 
   const existingDoc = existingDocRaw ?? "";
-  const writerSessionName = getWriterSessionName(params.docSlug);
+  const sessionName = getWriterSessionName(params.docSlug);
+  const writerSessionName = params.shadowRubricInWriter ? `${sessionName}.eval-shadow` : sessionName;
   const priorSession = await loadSessionMessages(params.repoRoot, writerSessionName);
 
   // Resolve effective lifecycle: normalize legacy mode -> lifecycle, and upgrade `continue` when no prior session exists.
@@ -328,13 +376,21 @@ export async function runZeroContextWriter(params: {
     allMessages = [firstMsg];
   }
 
-  const systemPrompt = buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
+  let systemPrompt = buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
     tasteGuide: guides.taste,
     writerGuide: guides.writer,
     surfaceGuide: guides.surface,
     allowCodeRead,
     targetSection: params.targetSection,
   });
+
+  if (params.shadowRubricInWriter) {
+    const entries = selectActiveShadowChecks(await loadShadowRubric(params.repoRoot));
+    if (entries.length > 0) {
+      systemPrompt += "\n\n=== SHADOW RUBRIC (EVAL STYLE TARGETS) ===\n" +
+        entries.map((entry) => `- ${entry.targetSweetSpot}`).join("\n");
+    }
+  }
 
   let finalText = "";
   const maxSteps = allowCodeRead ? MAX_WRITER_TOOL_STEPS : 1;
@@ -374,6 +430,11 @@ export async function runZeroContextWriter(params: {
       let content: string;
       let isError = false;
       try {
+        const rawPath = tc.name === "read_file" ? tc.arguments.path : tc.arguments.directory;
+        const requestedPath = path.resolve(params.repoRoot, String(rawPath ?? ""));
+        if (await isShadowRubricPath(params.repoRoot, requestedPath, tc.name !== "read_file")) {
+          throw new Error("This path is outside Writer context.");
+        }
         content = await executeReadOnlyRepoTool(params.repoRoot, tc.name, tc.arguments);
       } catch (err: unknown) {
         isError = true;
@@ -420,6 +481,7 @@ export async function runZeroContextWriter(params: {
       : `${parsed.markdown}\n`;
 
   await writeFileAtomic(targetPath, finalDoc);
+  await writeFileAtomic(snapshotPath, finalDoc);
 
   const nextTurnCount =
     effectiveLifecycle === "continue" ? (prevEntry?.writerTurnCount ?? 0) + 1 : 1;
