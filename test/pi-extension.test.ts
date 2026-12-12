@@ -111,6 +111,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).not.toContain("edit");
     expect(h.getActiveTools()).toContain("proser_list_docs");
     expect(h.getActiveTools()).toContain("proser_read_doc");
+    expect(h.getActiveTools()).toContain("proser_git_diff");
     expect(h.getActiveTools()).toContain("proser_dispatch_writer");
     expect(h.getActiveTools()).toContain("proser_critique_doc");
     expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
@@ -283,5 +284,110 @@ describe("Proser interactive Pi extension", () => {
     expect(
       writerRequests.some((r) => r.role === "writer" && r.systemPrompt.includes("SURFACE_README_TOKEN")),
     ).toBe(true);
+  });
+
+  it("exposes read-only markdown git diff and interactive read_only/write Paseo delegation", async () => {
+    const repo = await makeTempRepo();
+    const calls: Array<{ command: string; args: string[] }> = [];
+
+    const fakeExec = async (command: string, args: string[]) => {
+      calls.push({ command, args });
+      if (command === "git" && args[0] === "rev-parse") {
+        return { stdout: "feat/docs-refresh\n", stderr: "" };
+      }
+      if (command === "git" && args[0] === "status") {
+        return { stdout: " M README.md\n M src/index.ts\n", stderr: "" };
+      }
+      if (command === "git" && args[0] === "diff") {
+        return { stdout: "diff --git a/README.md b/README.md\n-Old\n+New\n", stderr: "" };
+      }
+      if (command === "paseo") {
+        const hasSchema = args.includes("--output-schema");
+        if (hasSchema) {
+          return {
+            stdout: JSON.stringify({
+              id: "port-check",
+              question: "Default port?",
+              answer: "Listens on 8080.",
+              provenance: ["src/server.ts"],
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          stdout: "Committed README.md as abc1234 on feat/docs-refresh.",
+          stderr: "",
+        };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      enablePaseo: true,
+      execOverride: fakeExec,
+    });
+    const ctx = h.makeCtx(repo);
+
+    for (const fn of h.handlers.get("session_start") ?? []) {
+      await fn({}, ctx);
+    }
+    const beforeOut = await (h.handlers.get("before_agent_start") ?? [])[0](
+      { systemPrompt: "" },
+      ctx,
+    );
+    expect(beforeOut.systemPrompt).toContain("proser_git_diff");
+    expect(beforeOut.systemPrompt).toContain('access: "write"');
+
+    // Read-only git diff scopes to markdown docs
+    const diffRes = await h.tools.get("proser_git_diff").execute(
+      "tc-diff",
+      {},
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(diffRes.content[0].text).toContain("feat/docs-refresh");
+    expect(diffRes.content[0].text).toContain("+New");
+    const diffCall = calls.find((c) => c.command === "git" && c.args[0] === "diff");
+    expect(diffCall?.args).toContain("*.md");
+
+    // Non-markdown path is rejected to keep raw source diffs out of Curator context
+    const nonMdDiff = await h.tools.get("proser_git_diff").execute(
+      "tc-diff-src",
+      { doc: "src/index.ts" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(nonMdDiff.content[0].text).toContain("markdown");
+
+    // Paseo read_only delegation (default) uses --output-schema and read-only prompt
+    const roRes = await h.tools.get("proser_delegate_paseo").execute(
+      "tc-ro",
+      { task: "Check default port" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(roRes.content[0].text).toContain("Listens on 8080.");
+    const roCall = calls.find((c) => c.command === "paseo");
+    expect(roCall?.args).toContain("--output-schema");
+    expect(roCall?.args.at(-1)).toContain("DO NOT edit");
+
+    // Paseo write delegation omits --output-schema and instructs coding/git task execution
+    const writeRes = await h.tools.get("proser_delegate_paseo").execute(
+      "tc-write",
+      { task: "Commit README.md on the current branch", access: "write" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(writeRes.content[0].text).toContain("Committed README.md as abc1234");
+    const writeCall = calls.filter((c) => c.command === "paseo").at(-1);
+    expect(writeCall?.args).not.toContain("--output-schema");
+    expect(writeCall?.args.at(-1)).toContain("Commit README.md on the current branch");
+    expect(writeCall?.args.at(-1)).not.toContain("DO NOT edit");
   });
 });

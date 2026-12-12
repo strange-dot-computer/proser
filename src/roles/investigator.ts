@@ -42,6 +42,8 @@ const FACT_CARD_OUTPUT_SCHEMA = JSON.stringify({
   required: ["id", "question", "answer", "provenance"],
 });
 
+export type PaseoDelegationAccess = "read_only" | "write";
+
 function buildReadOnlyInvestigationPrompt(question: string): string {
   return [
     "You are performing a READ-ONLY codebase investigation for Proser (a documentation writing harness).",
@@ -53,6 +55,18 @@ function buildReadOnlyInvestigationPrompt(question: string): string {
     "",
     "Respond ONLY with a valid JSON object matching:",
     '{"id":"kebab-case-id","question":"<question>","answer":"<concise user-facing answer>","userFacingSnippet":"<optional minimal snippet>","provenance":["relative/path.ts"]}',
+  ].join("\n");
+}
+
+function buildWriteDelegationPrompt(task: string): string {
+  return [
+    "You are executing an explicit user-requested coding, git, or workspace task delegated from Proser (an interactive writing harness).",
+    "Complete ONLY the requested task cleanly (such as git commits, branches, PR creation, running builds/tests, or targeted code fixes).",
+    "Do not rewrite documentation prose unless the task explicitly asks you to.",
+    "",
+    `Task: ${task}`,
+    "",
+    "Return a concise factual summary of what you did, files touched, verification results, and any commit hashes or PR links.",
   ].join("\n");
 }
 
@@ -151,29 +165,42 @@ function parseFactCardFromText(
 export async function runPaseoDelegation(params: {
   repoRoot: string;
   question: string;
+  access?: PaseoDelegationAccess;
   title?: string;
   paseoConfig?: ProserPaseoConfig;
   structuredFactCard?: boolean;
   commitSha?: string | null;
   exec?: CommandExecutor;
-}): Promise<{ rawOutput: string; factCard: FactCard }> {
+}): Promise<{ rawOutput: string; factCard: FactCard; access: PaseoDelegationAccess }> {
   const exec = params.exec ?? defaultExec;
   const cfg = params.paseoConfig ?? {};
-  const prompt = params.structuredFactCard === false
-    ? [
-        "You are performing a READ-ONLY codebase investigation or verification for Proser.",
-        "DO NOT modify any files or run mutating git commands.",
-        "",
-        params.question,
-      ].join("\n")
-    : buildReadOnlyInvestigationPrompt(params.question);
+  const access: PaseoDelegationAccess = params.access ?? "read_only";
+  const structured =
+    params.structuredFactCard !== undefined
+      ? params.structuredFactCard
+      : access === "read_only";
+
+  const prompt =
+    access === "write"
+      ? buildWriteDelegationPrompt(params.question)
+      : structured
+        ? buildReadOnlyInvestigationPrompt(params.question)
+        : [
+            "You are performing a READ-ONLY codebase investigation or verification for Proser.",
+            "DO NOT modify any files or run mutating git commands.",
+            "",
+            params.question,
+          ].join("\n");
+
+  const defaultTitle =
+    access === "write" ? "Proser delegated coding task" : "Proser read-only investigation";
 
   const args: string[] = [
     "run",
     "--cwd",
     params.repoRoot,
     "--title",
-    params.title ?? "Proser read-only investigation",
+    params.title ?? defaultTitle,
     "--json",
   ];
 
@@ -184,14 +211,14 @@ export async function runPaseoDelegation(params: {
   if (cfg.workspace) args.push("--workspace", cfg.workspace);
   if (cfg.host) args.push("--host", cfg.host);
   if (cfg.waitTimeout) args.push("--wait-timeout", cfg.waitTimeout);
-  if (params.structuredFactCard !== false) {
+  if (structured) {
     args.push("--output-schema", FACT_CARD_OUTPUT_SCHEMA);
   }
   args.push(prompt);
 
   const { stdout } = await exec("paseo", args, { cwd: params.repoRoot });
   const factCard = parseFactCardFromText(stdout, params.question, params.commitSha ?? null);
-  return { rawOutput: stdout.trim(), factCard };
+  return { rawOutput: stdout.trim(), factCard, access };
 }
 
 export async function runInvestigator(params: {

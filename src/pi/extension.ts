@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   clampThinkingLevel,
   type AssistantMessage,
@@ -12,7 +14,12 @@ import { PiAiClient } from "../llm/pi-ai-client.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import { runEditorialCritic } from "../roles/critic.js";
-import { runInvestigator, runPaseoDelegation, type CommandExecutor } from "../roles/investigator.js";
+import {
+  runInvestigator,
+  runPaseoDelegation,
+  type CommandExecutor,
+  type PaseoDelegationAccess,
+} from "../roles/investigator.js";
 import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
 import { runZeroContextWriter } from "../roles/writer.js";
 import { runStaticScan } from "../scanner/static-scanner.js";
@@ -109,9 +116,23 @@ export interface ProserPiExtensionOptions {
   execOverride?: CommandExecutor;
 }
 
+const execFileAsync = promisify(execFile);
+
+const defaultGitExec: CommandExecutor = async (command, args, options) => {
+  const res = await execFileAsync(command, args, {
+    cwd: options.cwd,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return {
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+};
+
 const CORE_PROSER_TOOLS = [
   "proser_list_docs",
   "proser_read_doc",
+  "proser_git_diff",
   "proser_read_plan",
   "proser_write_plan",
   "proser_investigate_code",
@@ -638,6 +659,89 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
+    name: "proser_git_diff",
+    label: "Git Status & Markdown Diff",
+    description:
+      "Read-only git visibility for interactive mode: returns current branch, compact git status, and unified diff scoped strictly to markdown documentation files (never dumps raw source code diffs).",
+    parameters: {
+      type: "object",
+      properties: {
+        doc: {
+          type: "string",
+          description:
+            "Optional markdown file path or doc slug to diff (defaults to all modified *.md files).",
+        },
+        staged: {
+          type: "boolean",
+          description: "Inspect staged changes (--cached) instead of working-tree diff (default: false).",
+        },
+      },
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const exec = options?.execOverride ?? defaultGitExec;
+      const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : "";
+
+      let diffPathspec = "*.md";
+      if (explicitDoc) {
+        const resolved = resolveDocEntry(config, explicitDoc);
+        const relTarget = resolved.entry.target.replace(/\\/g, "/").replace(/^\.\//, "");
+        resolveSafeRepoFile(repoRoot, relTarget);
+        if (!/\.(md|mdx)$/i.test(relTarget)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `proser_git_diff only diffs markdown files (.md/.mdx), not "${relTarget}". Use proser_investigate_code or proser_delegate_paseo to inspect source code changes.`,
+              },
+            ],
+            details: { error: "non_markdown_path", path: relTarget },
+          };
+        }
+        diffPathspec = relTarget;
+      }
+
+      const staged = params.staged === true;
+      const safeRun = async (args: string[]): Promise<string | null> => {
+        try {
+          const { stdout } = await exec("git", args, { cwd: repoRoot });
+          return stdout.trimEnd();
+        } catch {
+          return null;
+        }
+      };
+
+      const branch = await safeRun(["rev-parse", "--abbrev-ref", "HEAD"]);
+      if (branch === null) {
+        return {
+          content: [{ type: "text", text: "(git status/diff unavailable: not a git repository)" }],
+          details: { available: false },
+        };
+      }
+
+      const status = (await safeRun(["status", "--short"])) ?? "";
+      const diffArgs = ["diff", ...(staged ? ["--cached"] : []), "--", diffPathspec];
+      const rawDiff = (await safeRun(diffArgs)) ?? "";
+      const maxDiffChars = 16_000;
+      const diffText =
+        rawDiff.length > maxDiffChars
+          ? `${rawDiff.slice(0, maxDiffChars)}\n... (diff truncated at ${maxDiffChars} chars)`
+          : rawDiff;
+
+      const sections = [
+        `Branch: ${branch}`,
+        `Status:\n${status || "(clean working tree)"}`,
+        `Markdown diff (${staged ? "staged" : "working tree"}, pathspec=${diffPathspec}):\n${diffText || "(no markdown diff)"}`,
+      ];
+
+      return {
+        content: [{ type: "text", text: sections.join("\n\n") }],
+        details: { branch, status, diffPathspec, staged },
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "proser_read_plan",
     label: "Read Editorial Brief",
     description: "Read the optional editorial brief/plan for a document.",
@@ -763,19 +867,28 @@ export function registerProserPiExtension(
     name: "proser_delegate_paseo",
     label: "Delegate to Paseo Coding Agent",
     description:
-      "Optional tool: launch a read-only Paseo coding agent in this repository to investigate code mechanics, verify commands/flags/defaults, or gather factual evidence without pulling raw source files into the Curator context.",
+      "Interactive-only optional tool: delegate to a Paseo coding agent in this repository. Use access='read_only' (default) to investigate code mechanics or verify commands/flags/defaults without pulling raw source files into Curator context. Use access='write' ONLY when the user explicitly requests a coding, build/test, or git action (e.g. committing changes, opening a PR, or fixing source code); never use it to bypass proser_dispatch_writer for prose edits.",
     defaultActive: false,
     parameters: {
       type: "object",
       properties: {
-        task: { type: "string", description: "Concrete read-only investigation or verification question for the Paseo coding agent." },
+        task: {
+          type: "string",
+          description: "Concrete investigation question (read_only) or explicit user-requested coding/git task (write) for the Paseo coding agent.",
+        },
+        access: {
+          type: "string",
+          enum: ["read_only", "write"],
+          description:
+            "Delegation scope: 'read_only' (default) for non-mutating research/verification, or 'write' ONLY for explicit user-requested git/coding actions.",
+        },
         doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
         provider: { type: "string", description: "Optional Paseo provider override (e.g. codex/gpt-5.4 or claude/sonnet)." },
-        mode: { type: "string", description: "Optional Paseo agent mode (e.g. plan or default)." },
+        mode: { type: "string", description: "Optional Paseo agent mode (e.g. plan or auto)." },
         workspace: { type: "string", description: "Optional Paseo workspace ID." },
         structured_fact_card: {
           type: "boolean",
-          description: "Request a structured JSON fact card (default: true).",
+          description: "Request a structured JSON fact card (default: true for read_only, false for write).",
         },
       },
       required: ["task"],
@@ -788,6 +901,8 @@ export function registerProserPiExtension(
       const slug = resolved?.slug ?? "workspace";
       const targetPath = resolved?.entry.target ?? "";
       const task = String(params.task ?? "").trim();
+      const access: PaseoDelegationAccess =
+        params.access === "write" ? "write" : "read_only";
       const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
       const mergedPaseo = {
         ...(config.paseo ?? {}),
@@ -796,10 +911,14 @@ export function registerProserPiExtension(
         ...(typeof params.mode === "string" ? { mode: params.mode } : {}),
         ...(typeof params.workspace === "string" ? { workspace: params.workspace } : {}),
       };
-      const structured = params.structured_fact_card !== false;
+      const structured =
+        typeof params.structured_fact_card === "boolean"
+          ? params.structured_fact_card
+          : access === "read_only";
       const { rawOutput, factCard } = await runPaseoDelegation({
         repoRoot,
         question: task,
+        access,
         paseoConfig: mergedPaseo,
         structuredFactCard: structured,
         commitSha: scan.gitHead,
@@ -812,7 +931,7 @@ export function registerProserPiExtension(
             text: structured ? JSON.stringify(factCard, null, 2) : rawOutput,
           },
         ],
-        details: { docSlug: slug, factCard },
+        details: { docSlug: slug, access, factCard: structured ? factCard : undefined },
       };
     },
   });

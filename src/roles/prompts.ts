@@ -315,7 +315,7 @@ export function buildInteractiveCuratorPrompt(options?: {
     : "";
 
   const paseoNote = options?.paseoEnabled
-    ? "- You also have `proser_delegate_paseo` to delegate deeper read-only codebase investigation or factual verification to a Paseo coding agent."
+    ? '- **Paseo coding-agent delegation (`proser_delegate_paseo`):** Use `access: "read_only"` (default) freely during discussion for deeper codebase investigation or factual verification. Use `access: "write"` ONLY when the user explicitly requests a coding, build/test, or git action (such as committing changes, creating a branch/PR, or fixing source code); never use it to bypass `proser_dispatch_writer` for prose edits.'
     : "";
 
   const workspaceSection = options?.workspaceSummary
@@ -335,7 +335,7 @@ Your job is high-taste editorial conversation, alignment, structure, altitude ju
 
 Alignment-first interaction rules:
 - **Converse and align before writing:** Discuss positioning, audience, micro-TOC, and tradeoffs in natural prose first. Do NOT call \`proser_dispatch_writer\` until the user explicitly asks you to draft, rewrite, or apply edits to a document (or confirms alignment on a proposed plan).
-- **Discover and read freely to stay grounded:** Use \`proser_list_docs\` to inspect available documentation files across the repository, and call \`proser_read_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` whenever inspecting docs or verifying code mechanics helps answer the user's question.
+- **Discover and read freely to stay grounded:** Use \`proser_list_docs\` to inspect available documentation files across the repository, \`proser_git_diff\` to inspect current branch, git status, and markdown diffs, and \`proser_read_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` whenever inspecting docs or verifying code mechanics helps answer the user's question.
 ${paseoNote}
 - **Multi-document coordination:** Each document has its own surface guide, optional brief, and independent Writer session. Always pass \`doc\` (repo-relative path such as \`README.md\` or \`docs/getting-started.md\`) when working across multiple files or when no single focus doc is pinned.
 ${briefNote}
