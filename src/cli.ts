@@ -206,8 +206,10 @@ async function main(): Promise<void> {
   if (command === "pi") {
     const rawArgs = process.argv.slice(2);
     const sepIdx = rawArgs.indexOf("--");
+    const preSepArgs = sepIdx !== -1 ? rawArgs.slice(0, sepIdx) : rawArgs;
+    const { positionals: piPositionals, flags: piFlags } = parseArgs(preSepArgs);
     const extraPiArgs = sepIdx !== -1 ? rawArgs.slice(sepIdx + 1) : [];
-    const targetDoc = positionals[1];
+    const targetDoc = piPositionals[1];
     const thisDir = path.dirname(fileURLToPath(import.meta.url));
     const extPath = path.join(thisDir, "pi", "extension.js");
     const sessionDir = path.join(repoRoot, ".proser", "pi-sessions");
@@ -227,7 +229,7 @@ async function main(): Promise<void> {
       ...process.env,
       PROSER_REPO_ROOT: repoRoot,
       ...(targetDoc ? { PROSER_DOC: targetDoc } : {}),
-      ...(flags.paseo ? { PROSER_ENABLE_PASEO: "1" } : {}),
+      ...(piFlags.paseo ? { PROSER_ENABLE_PASEO: "1" } : {}),
     };
     const child = spawn("pi", piArgs, { cwd: repoRoot, env, stdio: "inherit" });
     await new Promise<void>((resolve, reject) => {

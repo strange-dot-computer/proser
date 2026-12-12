@@ -1,3 +1,4 @@
+import { readdir } from "node:fs/promises";
 import path from "node:path";
 import {
   clampThinkingLevel,
@@ -16,23 +17,28 @@ import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
 import { runZeroContextWriter } from "../roles/writer.js";
 import { runStaticScan } from "../scanner/static-scanner.js";
 import type {
+  DocConfig,
+  DocSurface,
   LlmClient,
   LlmMessage,
   LlmRequest,
   LlmResponse,
   LlmToolCall,
   ProserConfig,
+  ProserState,
   ReasoningEffort,
   WriterLifecycleMode,
 } from "../types.js";
 import {
+  inferSurface,
   loadConfig,
   resolveDocEntry,
   resolveLayeredGuides,
   resolvePlanLintOptions,
   resolveStaticScanOptions,
+  slugifyDoc,
 } from "../workspace/config.js";
-import { createSimpleDiff, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import { createSimpleDiff, fileExists, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
 export interface PiToolResult {
@@ -104,14 +110,47 @@ export interface ProserPiExtensionOptions {
 }
 
 const CORE_PROSER_TOOLS = [
+  "proser_list_docs",
   "proser_read_doc",
-  "proser_read_peer_doc",
   "proser_read_plan",
   "proser_write_plan",
   "proser_investigate_code",
   "proser_dispatch_writer",
   "proser_critique_doc",
 ];
+
+const IGNORED_DOC_DIRS = new Set([
+  ".git",
+  ".proser",
+  ".claude",
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+]);
+
+const PROSER_GUIDANCE_ROOT_FILES = new Set([
+  "taste.md",
+  "curator.md",
+  "writer.md",
+  "review.md",
+  "plans.md",
+]);
+
+export interface WorkspaceDocSummary {
+  path: string;
+  slug: string;
+  surface: DocSurface;
+  exists: boolean;
+  registered: boolean;
+  planPath: string;
+  planExists: boolean;
+  writerTurnCount: number;
+  consecutiveTonalRevisions: number;
+  manualEditSinceLastWrite: boolean;
+  lastReviewFlags: string[];
+}
 
 function toPiMessages(
   messages: LlmMessage[],
@@ -277,12 +316,127 @@ function resolveSafeRepoFile(repoRoot: string, relPath: string): string {
   return absTarget;
 }
 
+async function walkMarkdownFiles(
+  repoRoot: string,
+  dir: string,
+  out: string[],
+  limit = 200,
+): Promise<void> {
+  if (out.length >= limit) return;
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (out.length >= limit) break;
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".") || IGNORED_DOC_DIRS.has(entry.name)) continue;
+      await walkMarkdownFiles(repoRoot, path.join(dir, entry.name), out, limit);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      const rel = path.relative(repoRoot, path.join(dir, entry.name)).replace(/\\/g, "/");
+      out.push(rel);
+    }
+  }
+}
+
+async function discoverWorkspaceDocs(
+  repoRoot: string,
+  config: ProserConfig,
+  state: ProserState,
+  directoryFilter?: string,
+): Promise<WorkspaceDocSummary[]> {
+  const startDir = directoryFilter
+    ? resolveSafeRepoFile(repoRoot, directoryFilter)
+    : repoRoot;
+  const discoveredPaths: string[] = [];
+  await walkMarkdownFiles(repoRoot, startDir, discoveredPaths, 200);
+
+  const byPath = new Map<string, { slug: string; entry: DocConfig; registered: boolean }>();
+
+  const normalizedFilter = directoryFilter
+    ? directoryFilter.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")
+    : undefined;
+
+  for (const [slug, entry] of Object.entries(config.docs)) {
+    const normTarget = entry.target.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (
+      normalizedFilter &&
+      normTarget !== normalizedFilter &&
+      !normTarget.startsWith(`${normalizedFilter}/`)
+    ) {
+      continue;
+    }
+    byPath.set(normTarget, { slug, entry: { ...entry, target: normTarget }, registered: true });
+  }
+
+  for (const rel of discoveredPaths) {
+    const isRootGuidance = !rel.includes("/") && PROSER_GUIDANCE_ROOT_FILES.has(rel.toLowerCase());
+    if (isRootGuidance && !byPath.has(rel)) {
+      continue;
+    }
+    if (!byPath.has(rel)) {
+      const slug = slugifyDoc(rel);
+      byPath.set(rel, {
+        slug,
+        entry: {
+          target: rel,
+          surface: inferSurface(rel),
+          plan: `.proser/plans/${slug}.plan.md`,
+        },
+        registered: false,
+      });
+    }
+  }
+
+  const sortedPaths = Array.from(byPath.keys()).sort((a, b) => {
+    const aIsRootReadme = a.toLowerCase() === "readme.md";
+    const bIsRootReadme = b.toLowerCase() === "readme.md";
+    if (aIsRootReadme !== bIsRootReadme) return aIsRootReadme ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  const results: WorkspaceDocSummary[] = [];
+
+  for (const docPath of sortedPaths) {
+    const item = byPath.get(docPath)!;
+    const absDoc = resolveSafeRepoFile(repoRoot, item.entry.target);
+    const planPath = item.entry.plan ?? `.proser/plans/${item.slug}.plan.md`;
+    const absPlan = resolveSafeRepoFile(repoRoot, planPath);
+    const st = state.docs[item.slug];
+    const [docContent, planExists] = await Promise.all([
+      readTextIfExists(absDoc),
+      fileExists(absPlan),
+    ]);
+    const manualEditSinceLastWrite = Boolean(
+      st && docContent !== null && sha256(docContent) !== st.lastCompiledHash,
+    );
+
+    results.push({
+      path: item.entry.target,
+      slug: item.slug,
+      surface: item.entry.surface,
+      exists: docContent !== null,
+      registered: item.registered,
+      planPath,
+      planExists,
+      writerTurnCount: st?.writerTurnCount ?? 0,
+      consecutiveTonalRevisions: st?.consecutiveTonalRevisions ?? 0,
+      manualEditSinceLastWrite,
+      lastReviewFlags: st?.lastReviewFlags ?? [],
+    });
+  }
+
+  return results;
+}
+
 export function registerProserPiExtension(
   pi: PiExtensionApiLike,
   options?: ProserPiExtensionOptions,
 ): void {
   const fallbackClient = new PiAiClient();
-  let activeDocOverride: string | undefined = options?.defaultDoc ?? process.env.PROSER_DOC;
+  let focusedDoc: string | undefined =
+    options?.defaultDoc?.trim() || process.env.PROSER_DOC?.trim() || undefined;
   let paseoEnabledOverride: boolean | undefined =
     options?.enablePaseo ??
     (process.env.PROSER_ENABLE_PASEO === "1" || process.env.PROSER_ENABLE_PASEO === "true"
@@ -292,17 +446,58 @@ export function registerProserPiExtension(
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
     path.resolve(options?.defaultRepoRoot ?? process.env.PROSER_REPO_ROOT ?? ctx.cwd);
 
-  const resolveActive = async (ctx: PiExtensionContextLike, explicitDoc?: string) => {
+  const resolveWorkspace = async (ctx: PiExtensionContextLike) => {
     const repoRoot = getRepoRoot(ctx);
     const rawConfig = await loadConfig(repoRoot);
     const config = applyActivePiModelDefaults(rawConfig, ctx);
-    const firstRegistered = Object.keys(config.docs)[0];
-    const docArg = explicitDoc ?? activeDocOverride ?? firstRegistered ?? "README.md";
-    const { slug, entry } = resolveDocEntry(config, docArg);
     const paseoEnabled =
       paseoEnabledOverride ??
       Boolean(config.paseo?.enabled || config.investigator?.type === "paseo");
-    return { repoRoot, config, slug, entry, paseoEnabled };
+    return { repoRoot, config, paseoEnabled };
+  };
+
+  const resolveTargetDoc = async (
+    ctx: PiExtensionContextLike,
+    explicitDoc?: string,
+  ): Promise<
+    | {
+        ok: true;
+        repoRoot: string;
+        config: ProserConfig;
+        slug: string;
+        entry: DocConfig;
+        paseoEnabled: boolean;
+      }
+    | {
+        ok: false;
+        message: string;
+        availableDocs: string[];
+      }
+  > => {
+    const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
+    const docArg = explicitDoc?.trim() || focusedDoc;
+    if (!docArg) {
+      const state = await loadState(repoRoot);
+      const docs = await discoverWorkspaceDocs(repoRoot, config, state);
+      const availableDocs = docs.map((d) => d.path);
+      const listing =
+        availableDocs.length > 0
+          ? `Available docs: ${availableDocs.slice(0, 12).join(", ")}${availableDocs.length > 12 ? ", ..." : ""}.`
+          : "No markdown docs found yet; pass a new repo-relative path such as README.md.";
+      return {
+        ok: false,
+        availableDocs,
+        message: `Specify \`doc\` (repo-relative path or slug) or pin a focus doc with \`/proser-doc <path>\`. ${listing}`,
+      };
+    }
+    const { slug, entry } = resolveDocEntry(config, docArg);
+    resolveSafeRepoFile(repoRoot, entry.target);
+    return { ok: true, repoRoot, config, slug, entry, paseoEnabled };
+  };
+
+  const formatStatusBar = (paseoEnabled: boolean, resolvedFocus?: string) => {
+    const base = resolvedFocus ? `Proser: ${resolvedFocus}` : "Proser (multi-doc)";
+    return paseoEnabled ? `${base} (+paseo)` : base;
   };
 
   const syncActiveTools = (paseoEnabled: boolean) => {
@@ -316,110 +511,159 @@ export function registerProserPiExtension(
     options?.llmOverride ?? createPiAwareLlmClient(ctx, fallbackClient);
 
   pi.on("session_start", async (_event, ctx) => {
-    const { entry, paseoEnabled } = await resolveActive(ctx);
+    const { config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
-    ctx.ui?.setStatus?.(
-      "proser",
-      `Proser: ${entry.target}${paseoEnabled ? " (+paseo)" : ""}`,
-    );
+    const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
+    ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
-    const { repoRoot, config, slug, entry, paseoEnabled } = await resolveActive(ctx);
+    const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
 
-    const guides = await resolveLayeredGuides(repoRoot, config, entry.surface);
+    const focusedResolved = focusedDoc ? resolveDocEntry(config, focusedDoc) : undefined;
+    const guides = await resolveLayeredGuides(
+      repoRoot,
+      config,
+      focusedResolved?.entry.surface ?? "guide",
+    );
     const state = await loadState(repoRoot);
-    const st = state.docs[slug];
-    const targetContent = await readTextIfExists(path.resolve(repoRoot, entry.target));
-    const manualEdit =
-      Boolean(st && targetContent !== null && sha256(targetContent) !== st.lastCompiledHash);
-    const planRelPath = entry.plan ?? `.proser/plans/${slug}.plan.md`;
-    const planExists = (await readTextIfExists(path.resolve(repoRoot, planRelPath))) !== null;
+    const docs = await discoverWorkspaceDocs(repoRoot, config, state);
 
-    const telemetrySummary = [
-      `targetDoc: ${entry.target} (surface: ${entry.surface})`,
-      `planPath: ${planRelPath} (exists: ${planExists})`,
-      `writerTurnCount: ${st?.writerTurnCount ?? 0}`,
-      `consecutiveTonalRevisions: ${st?.consecutiveTonalRevisions ?? 0}`,
-      `manualEditSinceLastWrite: ${manualEdit}`,
-      `lastReviewFlags: ${st?.lastReviewFlags?.length ? st.lastReviewFlags.join(", ") : "none"}`,
+    const summaryLines: string[] = [
+      `mode: ${focusedResolved ? `focused (${focusedResolved.entry.target}, multi-doc enabled)` : "workspace-wide (multi-doc)"}`,
       `paseoDelegationEnabled: ${paseoEnabled}`,
-    ].join("\n");
+    ];
 
-    const systemPrompt = buildInteractiveCuratorPrompt(entry.surface, {
-      docTarget: entry.target,
-      planPath: planRelPath,
+    if (docs.length === 0) {
+      summaryLines.push("workspaceDocs: none discovered yet");
+    } else {
+      summaryLines.push(`workspaceDocs (${docs.length} total):`);
+      for (const d of docs.slice(0, 25)) {
+        const flags = [
+          `surface=${d.surface}`,
+          d.planExists ? "brief=yes" : "brief=no",
+          `writerTurns=${d.writerTurnCount}`,
+          ...(d.manualEditSinceLastWrite ? ["manualEdit=yes"] : []),
+          ...(d.lastReviewFlags.length > 0 ? [`flags=${d.lastReviewFlags.join(",")}`] : []),
+        ].join(", ");
+        summaryLines.push(`- ${d.path} (${flags})`);
+      }
+      if (docs.length > 25) {
+        summaryLines.push(`- ... (${docs.length - 25} more; call proser_list_docs to inspect)`);
+      }
+    }
+
+    const focusedPlanPath = focusedResolved
+      ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
+      : undefined;
+
+    const systemPrompt = buildInteractiveCuratorPrompt({
+      focusedDoc: focusedResolved?.entry.target,
+      focusedSurface: focusedResolved?.entry.surface,
+      focusedPlanPath,
       tasteGuide: guides.taste,
       planGuide: guides.plan,
       curatorGuide: guides.curator,
       paseoEnabled,
-      telemetrySummary,
+      workspaceSummary: summaryLines.join("\n"),
     });
 
     return { systemPrompt };
   });
 
   pi.registerTool({
-    name: "proser_read_doc",
-    label: "Read Document",
-    description: "Read the active Proser-managed markdown document.",
+    name: "proser_list_docs",
+    label: "List Workspace Docs",
+    description:
+      "Discover markdown documentation files across the repository along with their inferred surfaces, optional editorial briefs, and Writer session telemetry.",
     parameters: {
       type: "object",
       properties: {
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
+        directory: {
+          type: "string",
+          description: "Optional repo-relative subdirectory to filter (e.g. docs).",
+        },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, entry } = await resolveActive(
-        ctx,
-        typeof params.doc === "string" ? params.doc : undefined,
-      );
-      const content =
-        (await readTextIfExists(path.resolve(repoRoot, entry.target))) ??
-        `(target document does not exist yet: ${entry.target})`;
-      return { content: [{ type: "text", text: content }], details: { target: entry.target } };
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const state = await loadState(repoRoot);
+      const directory = typeof params.directory === "string" ? params.directory.trim() : undefined;
+      const docs = await discoverWorkspaceDocs(repoRoot, config, state, directory || undefined);
+      const text =
+        docs.length === 0
+          ? "(no markdown docs found)"
+          : JSON.stringify(docs, null, 2);
+      return {
+        content: [{ type: "text", text }],
+        details: { docs },
+      };
     },
   });
 
   pi.registerTool({
-    name: "proser_read_peer_doc",
-    label: "Read Peer Doc",
-    description: "Read another markdown documentation file in the repository for context.",
+    name: "proser_read_doc",
+    label: "Read Document",
+    description:
+      "Read any markdown documentation file in the repository (target doc or peer doc). Pass `doc` explicitly when working across multiple documents or when no focus doc is pinned.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Repo-relative markdown path (e.g. docs/getting-started.md)." },
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or configured doc slug (e.g. README.md, docs/getting-started.md).",
+        },
       },
-      required: ["path"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const repoRoot = getRepoRoot(ctx);
-      const rel = String(params.path ?? "").trim();
-      const abs = resolveSafeRepoFile(repoRoot, rel);
-      const content = (await readTextIfExists(abs)) ?? `(file not found: ${rel})`;
-      return { content: [{ type: "text", text: content }], details: { path: rel } };
+      const target = await resolveTargetDoc(
+        ctx,
+        typeof params.doc === "string" ? params.doc : undefined,
+      );
+      if (!target.ok) {
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
+      }
+      const content =
+        (await readTextIfExists(path.resolve(target.repoRoot, target.entry.target))) ??
+        `(target document does not exist yet: ${target.entry.target})`;
+      return {
+        content: [{ type: "text", text: content }],
+        details: { target: target.entry.target, surface: target.entry.surface },
+      };
     },
   });
 
   pi.registerTool({
     name: "proser_read_plan",
     label: "Read Editorial Brief",
-    description: "Read the optional editorial brief/plan for the active document.",
+    description: "Read the optional editorial brief/plan for a document.",
     parameters: {
       type: "object",
       properties: {
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or doc slug (required unless a focus doc is pinned).",
+        },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, slug, entry } = await resolveActive(
+      const target = await resolveTargetDoc(
         ctx,
         typeof params.doc === "string" ? params.doc : undefined,
       );
-      const planRel = entry.plan ?? `.proser/plans/${slug}.plan.md`;
+      if (!target.ok) {
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
+      }
+      const planRel = target.entry.plan ?? `.proser/plans/${target.slug}.plan.md`;
       const content =
-        (await readTextIfExists(path.resolve(repoRoot, planRel))) ??
+        (await readTextIfExists(path.resolve(target.repoRoot, planRel))) ??
         `(no editorial brief written yet at ${planRel})`;
       return { content: [{ type: "text", text: content }], details: { planPath: planRel } };
     },
@@ -429,23 +673,32 @@ export function registerProserPiExtension(
     name: "proser_write_plan",
     label: "Write Editorial Brief",
     description:
-      "Write or update the optional editorial brief (.plan.md). Freeform and terse; rejects negative-constraint feedback graveyards.",
+      "Write or update the optional editorial brief (.plan.md) for a document. Freeform and terse; rejects negative-constraint feedback graveyards.",
     parameters: {
       type: "object",
       properties: {
         content: { type: "string", description: "Complete markdown content of the brief." },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or doc slug (required unless a focus doc is pinned).",
+        },
       },
       required: ["content"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, slug, entry } = await resolveActive(
+      const target = await resolveTargetDoc(
         ctx,
         typeof params.doc === "string" ? params.doc : undefined,
       );
-      const planRel = entry.plan ?? `.proser/plans/${slug}.plan.md`;
+      if (!target.ok) {
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
+      }
+      const planRel = target.entry.plan ?? `.proser/plans/${target.slug}.plan.md`;
       const content = String(params.content ?? "");
-      const lint = lintPlan(content, resolvePlanLintOptions(config, entry.surface));
+      const lint = lintPlan(content, resolvePlanLintOptions(target.config, target.entry.surface));
       if (!lint.valid) {
         return {
           content: [
@@ -460,7 +713,7 @@ export function registerProserPiExtension(
           details: { valid: false, errors: lint.errors },
         };
       }
-      await writeFileAtomic(path.resolve(repoRoot, planRel), `${content.trimEnd()}\n`);
+      await writeFileAtomic(path.resolve(target.repoRoot, planRel), `${content.trimEnd()}\n`);
       return {
         content: [{ type: "text", text: `Updated editorial brief at ${planRel}.` }],
         details: { valid: true, planPath: planRel },
@@ -477,17 +730,19 @@ export function registerProserPiExtension(
       type: "object",
       properties: {
         question: { type: "string", description: "Targeted factual question to verify against the repository." },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
+        doc: { type: "string", description: "Optional doc slug or repo-relative path to associate the fact card with." },
       },
       required: ["question"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, slug, entry } = await resolveActive(
-        ctx,
-        typeof params.doc === "string" ? params.doc : undefined,
-      );
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : undefined;
+      const docArg = explicitDoc || focusedDoc;
+      const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
+      const slug = resolved?.slug ?? "workspace";
+      const targetPath = resolved?.entry.target ?? "";
       const question = String(params.question ?? "").trim();
-      const scan = await runStaticScan(repoRoot, entry.target, resolveStaticScanOptions(config));
+      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
       const card = await runInvestigator({
         repoRoot,
         docSlug: slug,
@@ -514,6 +769,7 @@ export function registerProserPiExtension(
       type: "object",
       properties: {
         task: { type: "string", description: "Concrete read-only investigation or verification question for the Paseo coding agent." },
+        doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
         provider: { type: "string", description: "Optional Paseo provider override (e.g. codex/gpt-5.4 or claude/sonnet)." },
         mode: { type: "string", description: "Optional Paseo agent mode (e.g. plan or default)." },
         workspace: { type: "string", description: "Optional Paseo workspace ID." },
@@ -525,9 +781,14 @@ export function registerProserPiExtension(
       required: ["task"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, slug, entry } = await resolveActive(ctx);
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : undefined;
+      const docArg = explicitDoc || focusedDoc;
+      const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
+      const slug = resolved?.slug ?? "workspace";
+      const targetPath = resolved?.entry.target ?? "";
       const task = String(params.task ?? "").trim();
-      const scan = await runStaticScan(repoRoot, entry.target, resolveStaticScanOptions(config));
+      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
       const mergedPaseo = {
         ...(config.paseo ?? {}),
         ...(config.investigator?.paseo ?? {}),
@@ -560,10 +821,14 @@ export function registerProserPiExtension(
     name: "proser_dispatch_writer",
     label: "Dispatch Writer",
     description:
-      "Invoke Proser's clean-room Writing Agent to draft or revise the target document. Only call after aligning with the user or when explicitly asked to write.",
+      "Invoke Proser's clean-room Writing Agent to draft or revise a target document. Each document gets its own surface guide and Writer session. Only call after aligning with the user or when explicitly asked to write.",
     parameters: {
       type: "object",
       properties: {
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or doc slug to write (required unless a focus doc is pinned).",
+        },
         lifecycle: {
           type: "string",
           enum: ["continue", "fresh_doc", "fresh_section"],
@@ -591,15 +856,21 @@ export function registerProserPiExtension(
           items: { type: "string" },
           description: "Optional repo-relative peer doc paths to include in Writer context.",
         },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
       },
       required: ["lifecycle", "steer_prompt"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, slug, entry } = await resolveActive(
+      const target = await resolveTargetDoc(
         ctx,
         typeof params.doc === "string" ? params.doc : undefined,
       );
+      if (!target.ok) {
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
+      }
+      const { repoRoot, config, slug, entry } = target;
       const lifecycle = String(params.lifecycle) as WriterLifecycleMode;
       const peerDocs = Array.isArray(params.peer_docs)
         ? params.peer_docs.map(String)
@@ -678,23 +949,33 @@ export function registerProserPiExtension(
     name: "proser_critique_doc",
     label: "Critique Document",
     description:
-      "Run an independent 3rd-party senior editorial critic (and/or blind cold-reader) against the current target document to catch mechanical compliance, bolted-on caveats, jargon, or structural blind spots.",
+      "Run an independent 3rd-party senior editorial critic (and/or blind cold-reader) against a document to catch mechanical compliance, bolted-on caveats, jargon, or structural blind spots.",
     parameters: {
       type: "object",
       properties: {
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or doc slug (required unless a focus doc is pinned).",
+        },
         mode: {
           type: "string",
           enum: ["editorial", "cold_read", "both"],
           description: "Review lens to run (default: editorial).",
         },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path." },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, slug, entry } = await resolveActive(
+      const target = await resolveTargetDoc(
         ctx,
         typeof params.doc === "string" ? params.doc : undefined,
       );
+      if (!target.ok) {
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
+      }
+      const { repoRoot, config, slug, entry } = target;
       const mode = typeof params.mode === "string" ? params.mode : "editorial";
       const llm = getLlm(ctx);
 
@@ -721,30 +1002,40 @@ export function registerProserPiExtension(
         content: [
           {
             type: "text",
-            text: JSON.stringify({ critic, coldRead }, null, 2),
+            text: JSON.stringify({ target: entry.target, critic, coldRead }, null, 2),
           },
         ],
-        details: { critic, coldRead },
+        details: { target: entry.target, critic, coldRead },
       };
     },
   });
 
   pi.registerCommand("proser-doc", {
-    description: "Switch the active Proser document (usage: /proser-doc README.md)",
+    description:
+      "Pin a default focus document or return to workspace-wide mode (usage: /proser-doc <path|clear>)",
     async handler(args, ctx) {
       const next = args.trim();
+      const { config, paseoEnabled } = await resolveWorkspace(ctx);
       if (!next) {
-        const { entry } = await resolveActive(ctx);
-        ctx.ui?.notify?.(`Active Proser doc: ${entry.target}`, "info");
+        const current = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
+        ctx.ui?.notify?.(
+          current
+            ? `Focused Proser doc: ${current} (multi-doc still available via doc param)`
+            : "Proser is in workspace-wide multi-doc mode (no single doc pinned).",
+          "info",
+        );
         return;
       }
-      activeDocOverride = next;
-      const { entry, paseoEnabled } = await resolveActive(ctx);
-      ctx.ui?.setStatus?.(
-        "proser",
-        `Proser: ${entry.target}${paseoEnabled ? " (+paseo)" : ""}`,
-      );
-      ctx.ui?.notify?.(`Switched active Proser doc to ${entry.target}`, "info");
+      if (next.toLowerCase() === "clear" || next.toLowerCase() === "none") {
+        focusedDoc = undefined;
+        ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
+        ctx.ui?.notify?.("Cleared pinned doc. Proser is now in workspace-wide multi-doc mode.", "info");
+        return;
+      }
+      focusedDoc = next;
+      const { entry } = resolveDocEntry(config, next);
+      ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, entry.target));
+      ctx.ui?.notify?.(`Pinned default Proser doc to ${entry.target}`, "info");
     },
   });
 
@@ -757,15 +1048,13 @@ export function registerProserPiExtension(
       } else if (clean === "off" || clean === "false") {
         paseoEnabledOverride = false;
       } else {
-        const { paseoEnabled } = await resolveActive(ctx);
+        const { paseoEnabled } = await resolveWorkspace(ctx);
         paseoEnabledOverride = !paseoEnabled;
       }
-      const { entry, paseoEnabled } = await resolveActive(ctx);
+      const { config, paseoEnabled } = await resolveWorkspace(ctx);
       syncActiveTools(paseoEnabled);
-      ctx.ui?.setStatus?.(
-        "proser",
-        `Proser: ${entry.target}${paseoEnabled ? " (+paseo)" : ""}`,
-      );
+      const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
+      ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
       ctx.ui?.notify?.(
         `Paseo coding-agent delegation tool ${paseoEnabled ? "enabled" : "disabled"}.`,
         "info",
@@ -780,7 +1069,7 @@ export function registerProserPiExtension(
       pi.sendUserMessage?.(
         note
           ? `We're aligned. Dispatch the Writer now with this direction: ${note}`
-          : "We're aligned. Dispatch the Writer now to update the document.",
+          : "We're aligned. Dispatch the Writer now to apply the agreed changes.",
       );
     },
   });
@@ -798,22 +1087,35 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-critique", {
-    description: "Run an independent 3rd-party editorial critique on the active document",
-    handler() {
+    description: "Run an independent 3rd-party editorial critique (optional doc path)",
+    handler(args) {
+      const docArg = args.trim();
       pi.sendUserMessage?.(
-        "Run proser_critique_doc (mode: 'editorial') on the active document and share your candid reaction before making any edits.",
+        docArg
+          ? `Run proser_critique_doc (mode: 'editorial', doc: '${docArg}') and share your candid reaction before making any edits.`
+          : "Run proser_critique_doc (mode: 'editorial') on the document we're discussing and share your candid reaction before making any edits.",
       );
     },
   });
 
   pi.registerCommand("proser-status", {
-    description: "Show active Proser document, Writer session telemetry, and Paseo status",
+    description: "Show workspace Proser documents, Writer session telemetry, and Paseo status",
     async handler(_args, ctx) {
-      const { repoRoot, slug, entry, paseoEnabled } = await resolveActive(ctx);
+      const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
       const state = await loadState(repoRoot);
-      const st = state.docs[slug];
+      const docs = await discoverWorkspaceDocs(repoRoot, config, state);
+      const focusLabel = focusedDoc
+        ? resolveDocEntry(config, focusedDoc).entry.target
+        : "workspace-wide (multi-doc)";
+      const docSummary =
+        docs.length === 0
+          ? "no docs discovered"
+          : docs
+              .slice(0, 6)
+              .map((d) => `${d.path}(${d.surface}, turns:${d.writerTurnCount})`)
+              .join(", ") + (docs.length > 6 ? `, +${docs.length - 6} more` : "");
       ctx.ui?.notify?.(
-        `Doc: ${entry.target} (${entry.surface}) | Writer turns: ${st?.writerTurnCount ?? 0} | Paseo tool: ${paseoEnabled ? "on" : "off"}`,
+        `Focus: ${focusLabel} | Docs: ${docSummary} | Paseo tool: ${paseoEnabled ? "on" : "off"}`,
         "info",
       );
     },

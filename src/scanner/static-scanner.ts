@@ -390,8 +390,10 @@ export async function runStaticScan(
     docInventoryMap.set(relPath, new Set(anchors.map((a) => a.toLowerCase())));
   }
 
-  const normalizedTarget = targetPath.replace(/\\/g, "/").replace(/^\.\//, "");
-  const targetContent = await readTextIfExists(path.join(repoRoot, normalizedTarget));
+  const normalizedTarget = targetPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  const targetContent = normalizedTarget
+    ? await readTextIfExists(path.join(repoRoot, normalizedTarget))
+    : null;
   if (targetContent !== null && !docInventoryMap.has(normalizedTarget)) {
     const { anchors } = extractHeadingAnchors(targetContent);
     docInventoryMap.set(normalizedTarget, new Set(anchors.map((a) => a.toLowerCase())));

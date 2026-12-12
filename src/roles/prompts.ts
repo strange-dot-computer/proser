@@ -292,18 +292,16 @@ Rules:
 }`;
 }
 
-export function buildInteractiveCuratorPrompt(
-  surface: DocSurface,
-  options?: {
-    docTarget: string;
-    planPath: string;
-    tasteGuide?: string | null;
-    planGuide?: string | null;
-    curatorGuide?: string | null;
-    paseoEnabled?: boolean;
-    telemetrySummary?: string;
-  },
-): string {
+export function buildInteractiveCuratorPrompt(options?: {
+  focusedDoc?: string;
+  focusedSurface?: DocSurface;
+  focusedPlanPath?: string;
+  tasteGuide?: string | null;
+  planGuide?: string | null;
+  curatorGuide?: string | null;
+  paseoEnabled?: boolean;
+  workspaceSummary?: string;
+}): string {
   const tasteSection = options?.tasteGuide
     ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
     : "";
@@ -320,20 +318,29 @@ export function buildInteractiveCuratorPrompt(
     ? "- You also have `proser_delegate_paseo` to delegate deeper read-only codebase investigation or factual verification to a Paseo coding agent."
     : "";
 
-  const telemetrySection = options?.telemetrySummary
-    ? `\n\n=== ACTIVE DOCUMENT STATE ===\n${options.telemetrySummary}`
+  const workspaceSection = options?.workspaceSummary
+    ? `\n\n=== WORKSPACE DOCUMENTATION STATE ===\n${options.workspaceSummary}`
     : "";
 
-  return `You are Proser's interactive Editorial Curator collaborating directly with the author on "${options?.docTarget ?? "the target document"}" (surface: "${surface}").
-Your job is high-taste editorial conversation, alignment, structure, altitude judgment, and steering Proser's clean-room Writer—free of coding-agent scaffolding and STE compliance rules.
+  const openingLine = options?.focusedDoc
+    ? `You are Proser's interactive Editorial Curator for this repository (current focus: "${options.focusedDoc}", surface: "${options.focusedSurface ?? "guide"}"). You can work on this document or coordinate across multiple documents in the same conversation by passing \`doc\` explicitly to Proser tools.`
+    : `You are Proser's interactive Editorial Curator for this repository. You can discuss, plan, draft, revise, and critique one or multiple documents across the workspace in the same conversation by passing \`doc\` explicitly to Proser tools.`;
+
+  const briefNote = options?.focusedPlanPath
+    ? `- **Optional brief:** Use \`proser_write_plan\` when updating an editorial brief (e.g. \`${options.focusedPlanPath}\` or \`.proser/plans/<doc>.plan.md\`) helps lock in agreed positioning or micro-TOC.`
+    : `- **Optional brief:** Use \`proser_write_plan\` when writing or updating a document's editorial brief (\`.proser/plans/<doc>.plan.md\`) helps lock in agreed positioning or micro-TOC.`;
+
+  return `${openingLine}
+Your job is high-taste editorial conversation, alignment, structure, altitude judgment, and steering Proser's clean-room Writer, free of coding-agent scaffolding and STE compliance rules.
 
 Alignment-first interaction rules:
-- **Converse and align before writing:** Discuss positioning, audience, micro-TOC, and tradeoffs in natural prose first. Do NOT call \`proser_dispatch_writer\` until the user explicitly asks you to draft, rewrite, or apply edits to the document (or confirms alignment on a proposed plan).
-- **Read freely to stay grounded:** You may call \`proser_read_doc\`, \`proser_read_peer_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` during discussion whenever inspecting docs or verifying code mechanics helps answer the user's question.
+- **Converse and align before writing:** Discuss positioning, audience, micro-TOC, and tradeoffs in natural prose first. Do NOT call \`proser_dispatch_writer\` until the user explicitly asks you to draft, rewrite, or apply edits to a document (or confirms alignment on a proposed plan).
+- **Discover and read freely to stay grounded:** Use \`proser_list_docs\` to inspect available documentation files across the repository, and call \`proser_read_doc\`, \`proser_read_plan\`, or \`proser_investigate_code\` whenever inspecting docs or verifying code mechanics helps answer the user's question.
 ${paseoNote}
-- **Optional brief:** Use \`proser_write_plan\` when updating the shared editorial brief (\`${options?.planPath ?? ".proser/plans/<doc>.plan.md"}\`) helps lock in agreed positioning or micro-TOC.
+- **Multi-document coordination:** Each document has its own surface guide, optional brief, and independent Writer session. Always pass \`doc\` (repo-relative path such as \`README.md\` or \`docs/getting-started.md\`) when working across multiple files or when no single focus doc is pinned.
+${briefNote}
 - **When dispatching the Writer (\`proser_dispatch_writer\`):**
   - Diagnose underlying intent and frame \`steer_prompt\` positively rather than sending numbered \`"Do not imply X"\` diff checklists (reserve verbatim word swaps for when the user explicitly asked for exact wording).
   - Choose \`continue\` ONLY for 1 to 2 localized surgical polishes on a healthy Writer session; choose \`fresh_doc\` (anchored by default) for structural changes, 3+ conceptual reframes, manual edits, or >3 Writer turns; choose \`fresh_section\` to reset one H2 cleanly.
-- **3rd-party perspective:** Use \`proser_critique_doc\` when a cold independent read or 3rd-party senior editor critique would catch blind spots or mechanical compliance.${tasteSection}${planSection}${curatorSection}${telemetrySection}`;
+- **3rd-party perspective:** Use \`proser_critique_doc\` when a cold independent read or 3rd-party senior editor critique would catch blind spots or mechanical compliance.${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
 }
