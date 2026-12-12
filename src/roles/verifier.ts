@@ -114,5 +114,21 @@ export async function runFactualVerifier(params: {
     }
   }
 
-  throw new Error(`Factual Verifier exceeded ${MAX_VERIFIER_STEPS} steps.`);
+  // Step budget exhausted: force a final no-tools synthesis turn from gathered evidence.
+  messages.push({
+    role: "user",
+    content:
+      "Tool-call budget reached. Return ONLY the final JSON array of factual verdicts now based on the evidence you already inspected.",
+  });
+  const finalResponse = await params.llm.complete({
+    role: "verifier",
+    provider: roleCfg.provider,
+    model: roleCfg.model,
+    reasoning: roleCfg.reasoning,
+    systemPrompt: buildVerifierPrompt(),
+    messages,
+    tools: [],
+  });
+  const finalVerdicts = extractJsonBlock<FactualVerdict[]>(finalResponse.text);
+  return [...deterministicVerdicts, ...(Array.isArray(finalVerdicts) ? finalVerdicts : [])];
 }

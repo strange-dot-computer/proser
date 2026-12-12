@@ -111,5 +111,46 @@ export async function runCodeResearcher(params: {
     }
   }
 
-  throw new Error(`Code Researcher exceeded ${MAX_RESEARCH_STEPS} steps for question: ${params.question}`);
+  // Step budget exhausted: force a final no-tools synthesis turn from gathered evidence.
+  messages.push({
+    role: "user",
+    content:
+      "Tool-call budget reached. Return ONLY the final JSON fact card object now based on what you already inspected.",
+  });
+  const finalResponse = await params.llm.complete({
+    role: "researcher",
+    provider: roleCfg.provider,
+    model: roleCfg.model,
+    reasoning: roleCfg.reasoning,
+    systemPrompt: buildResearcherPrompt(),
+    messages,
+    tools: [],
+  });
+  const parsed = extractJsonBlock<{
+    id?: string;
+    question?: string;
+    answer: string;
+    userFacingSnippet?: string;
+    provenance?: string[];
+  }>(finalResponse.text);
+
+  const card: FactCard = {
+    id:
+      parsed.id ||
+      params.question
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 40) ||
+      "fact",
+    question: parsed.question ?? params.question,
+    answer: parsed.answer,
+    ...(parsed.userFacingSnippet ? { userFacingSnippet: parsed.userFacingSnippet } : {}),
+    provenance: Array.isArray(parsed.provenance) ? parsed.provenance : [],
+    commitSha: params.scan?.gitHead ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await upsertFactCard(params.repoRoot, params.docSlug, card);
+  return card;
 }
