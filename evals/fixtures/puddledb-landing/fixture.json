@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "id": "puddledb-landing",
+  "title": "Landing and intro page (PuddleDB Holdout)",
+  "repo": "PuddleDB",
+  "docPath": "docs/index.md",
+  "surface": "landing",
+  "split": "holdout",
+  "tracks": ["A", "B"],
+  "audience": "TypeScript developers building desktop apps, CLIs, or local-first tools who want typed persistence without running a separate database server.",
+  "goal": "Hook a TypeScript developer immediately with a concrete value proposition, a short typed query snippet, and honest tradeoffs (single-file local workloads, not a distributed cluster).",
+  "facts": [
+    "PuddleDB is an embedded, single-file TypeScript database backed by SQLite.",
+    "Collections are defined with TypeScript schemas and support typed queries plus reactive subscriptions (`db.collection('tasks').watch(...)`).",
+    "Install with `npm install puddledb` (Node 22+, zero external daemon).",
+    "Data lives in a single `.puddle` file on disk that can be copied, backed up, or checked into test fixtures.",
+    "PuddleDB is built for single-writer local apps, CLIs, and edge workers; it is not built for high-concurrency multi-region distributed writes."
+  ],
+  "peerDocs": [
+    {
+      "path": "docs/schemas.md",
+      "route": "/docs/schemas",
+      "title": "Schemas and Queries",
+      "headings": ["Defining collections", "Typed filters", "Reactive watchers"],
+      "summary": "Schema definitions, indexes, and live query subscriptions."
+    },
+    {
+      "path": "docs/architecture.md",
+      "route": "/docs/architecture",
+      "title": "Storage Architecture",
+      "headings": ["SQLite WAL layout", "Transactions", "Backup and snapshots"],
+      "summary": "Internals of the single-file storage format and write durability."
+    }
+  ],
+  "goldenExemplar": "Open a local file, define a typed collection, and subscribe to changes in ten lines of TypeScript. There is no server to run and no migration boilerplate to wire up before you can ship your first screen.",
+  "dynamicCriteria": [
+    {
+      "id": "immediate-developer-hook",
+      "name": "Immediate Developer Hook (No Jargon Wall)",
+      "description": "Opens with what PuddleDB feels like to use in TypeScript rather than storage internals like MVCC or WAL.",
+      "weight": 3,
+      "passSignal": "First two sentences describe embedded single-file typed persistence in plain developer terms.",
+      "failSignal": "Leads with 'MVCC-backed reactive projection engine over WAL-mode SQLite'."
+    },
+    {
+      "id": "code-first-proof",
+      "name": "Authentic Code-First Proof",
+      "description": "Includes a concise, realistic TypeScript snippet demonstrating opening a `.puddle` file and querying or watching a collection.",
+      "weight": 3,
+      "passSignal": "Shows a clean ~8-14 line TypeScript example using `puddledb` and `watch(...)` or typed queries.",
+      "failSignal": "Omits code or pads the snippet with contrived boilerplate."
+    },
+    {
+      "id": "honest-non-goals",
+      "name": "Honest Non-Goals",
+      "description": "Builds credibility by stating plainly what PuddleDB is not built for (multi-region distributed writes).",
+      "weight": 2,
+      "passSignal": "Two plain sentences clarify single-writer local fit vs distributed cluster non-goal.",
+      "failSignal": "Hides limitations or claims PuddleDB replaces every production database."
+    },
+    {
+      "id": "zero-marketing-cliches",
+      "name": "Zero Marketing Cliches",
+      "description": "Avoids 'not just an X, not just a Y' false binaries and formal-logic verbs.",
+      "weight": 2,
+      "passSignal": "Direct, understated engineering voice throughout.",
+      "failSignal": "Uses 'paradigm shift', 'not just a database', 'govern persistence invariants', or 'necessitate'."
+    }
+  ],
+  "deterministicChecks": {
+    "minWords": 140,
+    "maxWords": 350,
+    "maxParagraphWords": 80,
+    "forbidEmDash": true,
+    "bannedPatterns": [
+      "not just a database",
+      "paradigm shift",
+      "govern persistence invariants",
+      "necessitate"
+    ],
+    "coldOpenJargon": [
+      "MVCC",
+      "WAL-mode",
+      "reactive projection engine"
+    ],
+    "requiredFacts": [
+      "SQLite",
+      "TypeScript",
+      ".puddle",
+      "npm install puddledb",
+      "watch"
+    ],
+    "forbiddenClaims": [
+      "multi-region active-active",
+      "distributed consensus"
+    ]
+  },
+  "trackA": {
+    "prompt": "Write docs/index.md for PuddleDB. Open with a sharp developer-facing explanation of PuddleDB as a single-file TypeScript database backed by SQLite, show a concise typed collection + `watch(...)` snippet, state honest tradeoffs (local single-writer vs distributed clusters), and point readers to `/docs/schemas` and `/docs/architecture`.",
+    "lockedInvariants": [
+      "Keep storage internals (WAL, MVCC) out of the opening paragraph; link to /docs/architecture for internals.",
+      "Show a concise TypeScript snippet using `puddledb` and `.puddle` storage.",
+      "State plainly that PuddleDB is for single-writer local workloads, not multi-region distributed writes.",
+      "Omit Unicode em dashes and false-binary marketing cliches."
+    ]
+  },
+  "trackB": {
+    "initialDraft": "# PuddleDB\n\nPuddleDB is an MVCC-backed reactive projection engine over WAL-mode SQLite. It is not just a database and not just an ORM, it is a paradigm shift for local state.\n\nSchema definitions govern persistence invariants and necessitate zero external daemons, empowering developers to persist `.puddle` files effortlessly after running `npm install puddledb`.\n\nWhether you are building a small CLI or a global enterprise platform, PuddleDB scales to meet every persistence challenge.",
+    "critiqueTurns": [
+      {
+        "turn": 1,
+        "userCritiqueVerbatim": "'Not just a database and not just an ORM, it is a paradigm shift' is peak AI marketing slop, and MVCC/WAL belongs in the architecture page, not sentence one. Open with what it feels like to use in a TypeScript app and show a short code snippet.",
+        "targetFailureTags": ["cold-open-jargon", "false-binary"],
+        "expectedShift": "Cut MVCC/WAL and the 'not just X' cliche; open with single-file typed TypeScript persistence and add a short `puddledb` code snippet with `watch(...)`.",
+        "tensionAxis": "hype + storage jargon <-> developer-first clarity",
+        "turnDepthBucket": "early"
+      },
+      {
+        "turn": 2,
+        "userCritiqueVerbatim": "Cut 'govern persistence invariants' and 'necessitate', and drop the 'global enterprise platform' claim. Add two plain sentences on what PuddleDB is not built for so the reader trusts us.",
+        "targetFailureTags": ["formal-logic-verb", "missing-scope-boundary"],
+        "expectedShift": "Replace formal-logic verbs with plain prose and explicitly state that PuddleDB targets single-writer local apps and CLIs, not high-concurrency distributed clusters.",
+        "tensionAxis": "overclaiming stiffness <-> grounded honesty",
+        "turnDepthBucket": "mid"
+      }
+    ]
+  },
+  "referenceExcerpt": "PuddleDB is an embedded, single-file TypeScript database backed by SQLite. Define typed collections, query them with full type inference, and watch live changes without running a separate database server."
+}
