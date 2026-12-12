@@ -46,6 +46,26 @@ it("filters the generating family and cancels a fixed preference for slot A", as
   expect(result).toMatchObject({ winner: "tie", positionSwappedAgreement: false, wordCounts: { A: 1, B: 2 } });
 });
 
+it("retries once when a judge returns malformed JSON with unescaped quotes", async () => {
+  const { judgePairwise } = await import("../src/eval/judge.js");
+  let calls = 0;
+  const result = await judgePairwise({
+    draftA: "Bad", draftB: "Good", surface: "guide", judges: [judges[0]],
+    llm: {
+      async complete(request) {
+        calls++;
+        if (calls === 1) {
+          return { text: '{"margin":"B+","rationale":"Quotes "inside" break JSON"}', toolCalls: [], stopReason: "stop" };
+        }
+        const first = JSON.parse(request.messages[0].content as string).A.draft;
+        return verdict(first === "Good" ? "A+" : "B+");
+      },
+    },
+  });
+  expect(calls).toBe(3);
+  expect(result).toMatchObject({ winner: "B", positionSwappedAgreement: true });
+});
+
 it("scores only holdout pairs and reports the blind spot without showing critique to judges", async () => {
   const { calibrateJudge } = await import("../src/eval/judge.js");
   let calls = 0;
