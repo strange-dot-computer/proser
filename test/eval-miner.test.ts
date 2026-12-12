@@ -210,3 +210,26 @@ it("uses consecutive Antigravity writes as draft snapshots despite cross-repo re
     docPath: target, draftBeforeExcerpt: rejected, draftAfterExcerpt: revised,
   })]);
 });
+
+it("checkpoints invalid JSON, invalid schema, and non-verbatim excerpts before extracting the next window", async () => {
+  const windows = Array.from({ length: 4 }, (_, turnIndex) => ({
+    id: `invalid-test-${turnIndex}`, sessionId: "pi", repo: "PuddleDB" as const, docPath: "README.md", turnIndex,
+    draftBeforeExcerpt: "The system provides an interface.", userCritiqueVerbatim: critique,
+    draftAfterExcerpt: "Start with your first project.",
+  }));
+  const valid = {
+    surface: "readme", rejectedExcerpt: "provides an interface", acceptedExcerpt: "your first project",
+    failureTags: ["stiff"], generalizability: "durable_taste",
+  };
+  const complete = vi.fn();
+  for (const text of ["{", "{}", JSON.stringify({ ...valid, acceptedExcerpt: "your project" }), JSON.stringify(valid)]) {
+    complete.mockResolvedValueOnce({ text, stopReason: "stop", toolCalls: [] });
+  }
+  const options = { repoRoot: root, windows, llm: { complete } };
+  const result = await extractCorpus(options);
+  expect(result).toMatchObject({ attemptedWindows: 4, skippedInvalidWindows: 3, records: [{ id: windows[3].id }] });
+  const checkpoint = await readFile(path.join(root, ".proser/evals/corpus/checkpoint.json"), "utf8");
+  expect(JSON.parse(checkpoint).processedWindowIds).toEqual(windows.slice(0, 3).map(({ id }) => id));
+  expect(await extractCorpus(options)).toMatchObject({ attemptedWindows: 0, skippedInvalidWindows: 0 });
+  expect(complete).toHaveBeenCalledTimes(4);
+});

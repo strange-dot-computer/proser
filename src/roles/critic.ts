@@ -686,7 +686,7 @@ export async function renderShadowRubricForReviewer(repoRoot: string): Promise<s
   return entries.length ? renderShadowRubric(entries) : null;
 }
 
-const SLOP_CRITERIA = {
+export const SLOP_CRITERIA = {
   essay_preamble: "An essay-like preamble delays the payoff.",
   false_binary: "A contrast presents a false choice between compatible ideas.",
   ste_staccato: "Repeated short sentences produce a clipped, mechanical cadence.",

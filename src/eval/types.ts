@@ -1,4 +1,4 @@
-import type { LlmClient, LlmMessage, ModelOverrideOptions, PeerDocManifest } from "../types.js";
+import type { DraftDispatchStrategy, LlmClient, LlmMessage, ModelOverrideOptions, PeerDocManifest, ShadowRubricEntry } from "../types.js";
 
 export type CorpusRepo = "verdict" | "Protorip" | "PuddleDB";
 export type TranscriptSource = "codex" | "antigravity" | "pi";
@@ -67,6 +67,7 @@ export interface ExtractCorpusOptions extends Partial<MiningLimits>, ModelOverri
 
 export interface ExtractionResult {
   attemptedWindows: number;
+  skippedInvalidWindows: number;
   reservedInputTokens: number;
   records: ExtractedRecord[];
   processedWindowIds: string[];
@@ -235,8 +236,11 @@ export interface EvalModel {
 export interface EvalDraft {
   markdown: string;
   generatorModels: EvalModel[];
-  forkFresh?: { fork: string; fresh: string; collapsed?: boolean };
+  forkFresh?: { fork: string; fresh: string; collapsed?: boolean; depth?: TurnDepthBucket; cacheRead?: number; cacheWrite?: number };
   triage?: { predictedTags: string[]; actualTags: string[] };
   converged?: boolean;
   writerSession?: LlmMessage[];
+  forkSession?: LlmMessage[];
+  shadowRubric?: ShadowRubricEntry[];
+  routedStrategy?: DraftDispatchStrategy;
 }

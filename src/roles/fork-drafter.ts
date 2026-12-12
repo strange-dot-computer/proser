@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
 import { isLeadSection, spliceSection } from "../markdown/sections.js";
-import type { DocConfig, DraftDispatchStrategy, WriterLifecycleMode } from "../types.js";
+import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, WriterLifecycleMode } from "../types.js";
 import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
 import { isShadowRubricPath, parseWriterOutput } from "./writer.js";
 
@@ -75,11 +75,17 @@ export async function draftsCollapsed(
     result.substantively_different.probabilities.no >= 0.75;
 }
 
-export async function runForkDrafter(params: {
-  repoRoot: string;
-  docConfig: DocConfig;
+type ForkTransport = {
   prefix: Context;
   complete: (context: Context) => Promise<AssistantMessage>;
+} | {
+  messages: LlmMessage[];
+  complete: (messages: LlmMessage[]) => Promise<LlmResponse>;
+};
+
+export async function runForkDrafter(params: ForkTransport & {
+  repoRoot: string;
+  docConfig: DocConfig;
   targetSection?: string;
   direction: string;
 }): Promise<ReturnType<typeof parseWriterOutput>> {
@@ -98,17 +104,25 @@ export async function runForkDrafter(params: {
     params.direction.trim(),
     ...(exemplar ? ["Golden voice exemplar", exemplar] : []),
   ].filter(Boolean).join("\n\n");
-  const response = await params.complete({
-    ...params.prefix,
-    messages: [...params.prefix.messages, { role: "user", content, timestamp: Date.now() }],
-  });
-  if (response.stopReason === "error" || response.stopReason === "aborted" ||
-      response.content.some((block) => block.type === "toolCall")) {
-    throw new Error(response.errorMessage ?? "The Curator fork did not complete a draft.");
+  let text: string;
+  if ("prefix" in params) {
+    const response = await params.complete({
+      ...params.prefix,
+      messages: [...params.prefix.messages, { role: "user", content, timestamp: Date.now() }],
+    });
+    if (response.stopReason === "error" || response.stopReason === "aborted" ||
+        response.content.some((block) => block.type === "toolCall")) {
+      throw new Error(response.errorMessage ?? "The Curator fork did not complete a draft.");
+    }
+    text = response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+  } else {
+    const response = await params.complete([...params.messages, { role: "user", content }]);
+    if (response.stopReason !== "stop" || response.toolCalls.length) {
+      throw new Error("The Curator fork did not complete a draft.");
+    }
+    text = response.text;
   }
-  const draft = parseWriterOutput(response.content.flatMap(
-    (block) => block.type === "text" ? [block.text] : [],
-  ).join("\n"));
+  const draft = parseWriterOutput(text);
   if (draft.status === "ok" && !draft.markdown) throw new Error("The Curator fork returned an empty draft.");
   return draft;
 }

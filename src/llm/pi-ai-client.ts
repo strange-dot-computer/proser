@@ -1,6 +1,8 @@
 import {
   clampThinkingLevel,
+  type Api,
   type AssistantMessage,
+  type Model,
   type Context,
   type Message,
   type Models,
@@ -83,7 +85,7 @@ function toPiMessages(
 
 function mapReasoning(
   effort: ReasoningEffort,
-  model: { reasoning: boolean },
+  model: { reasoning?: boolean },
 ): ThinkingLevel | undefined {
   if (effort === "none" || !model.reasoning) {
     return undefined;
@@ -110,72 +112,85 @@ export class PiAiClient implements LlmClient {
       );
     }
 
-    const piTools: Tool[] | undefined =
-      request.tools && request.tools.length > 0
-        ? request.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            parameters: t.parameters,
-          }))
-        : undefined;
-
-    const context: Context = {
-      systemPrompt: request.systemPrompt,
-      messages: toPiMessages(
-        request.messages,
-        request.provider,
-        request.model,
-        model.api,
-      ),
-      ...(piTools ? { tools: piTools } : {}),
-    };
-
-    const options: SimpleStreamOptions = {};
-    const mappedLevel = mapReasoning(request.reasoning, model);
-    if (mappedLevel) {
-      const clamped = clampThinkingLevel(model, mappedLevel);
-      if (clamped !== "off") {
-        options.reasoning = clamped;
-      }
-    }
-    if (request.maxTokens !== undefined) {
-      options.maxTokens = request.maxTokens;
-    }
-    if (request.temperature !== undefined) {
-      options.temperature = request.temperature;
-    }
-
-    const response = await this.models.completeSimple(model, context, options);
-    if (response.stopReason === "error") {
-      throw new Error(
-        `LLM request failed for role "${request.role}" (${request.provider}/${request.model}): ${response.errorMessage ?? "unknown error"}`,
-      );
-    }
-
-    const textParts: string[] = [];
-    const toolCalls: LlmToolCall[] = [];
-    for (const block of response.content) {
-      if (block.type === "text") {
-        textParts.push(block.text);
-      } else if (block.type === "toolCall") {
-        toolCalls.push({
-          id: block.id,
-          name: block.name,
-          arguments: (block.arguments ?? {}) as Record<string, unknown>,
-          ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
-        });
-      }
-    }
-
-    return {
-      text: textParts.join("\n").trim(),
-      toolCalls,
-      stopReason: response.stopReason,
-      usage: {
-        input: response.usage.input,
-        output: response.usage.output,
-        totalTokens: response.usage.totalTokens,
-      },
-    };
+    return completePiRequest(request, model, (context, options) =>
+      this.models.completeSimple(model, context, options));
   }
+}
+
+export async function completePiRequest(
+  request: LlmRequest,
+  model: { api: Api; reasoning?: boolean },
+  complete: (context: Context, options: SimpleStreamOptions) => Promise<AssistantMessage>,
+): Promise<LlmResponse> {
+  const piTools: Tool[] | undefined =
+    request.tools && request.tools.length > 0
+      ? request.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        }))
+      : undefined;
+
+  const context: Context = {
+    systemPrompt: request.systemPrompt,
+    messages: toPiMessages(
+      request.messages,
+      request.provider,
+      request.model,
+      model.api,
+    ),
+    ...(piTools ? { tools: piTools } : {}),
+  };
+
+  const options: SimpleStreamOptions = {};
+  const mappedLevel = mapReasoning(request.reasoning, model);
+  if (mappedLevel) {
+    const clamped = clampThinkingLevel(model as Model<Api>, mappedLevel);
+    if (clamped !== "off") {
+      options.reasoning = clamped;
+    }
+  }
+  if (request.maxTokens !== undefined) {
+    options.maxTokens = request.maxTokens;
+  }
+  if (request.temperature !== undefined) {
+    options.temperature = request.temperature;
+  }
+
+  if (request.sessionId !== undefined) options.sessionId = request.sessionId;
+
+  const response = await complete(context, options);
+  if (response.stopReason === "error") {
+    throw new Error(
+      `LLM request failed for role "${request.role}" (${request.provider}/${request.model}): ${response.errorMessage ?? "unknown error"}`,
+    );
+  }
+
+  const textParts: string[] = [];
+  const toolCalls: LlmToolCall[] = [];
+  for (const block of response.content) {
+    if (block.type === "text") {
+      textParts.push(block.text);
+    } else if (block.type === "toolCall") {
+      toolCalls.push({
+        id: block.id,
+        name: block.name,
+        arguments: (block.arguments ?? {}) as Record<string, unknown>,
+        ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
+      });
+    }
+  }
+
+  return {
+    text: textParts.join("\n").trim(),
+    toolCalls,
+    stopReason: response.stopReason,
+    usage: {
+      input: response.usage.input,
+      output: response.usage.output,
+      totalTokens: response.usage.totalTokens,
+      cacheRead: response.usage.cacheRead,
+      cacheWrite: response.usage.cacheWrite,
+    },
+  };
 }

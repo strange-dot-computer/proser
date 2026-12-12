@@ -454,14 +454,14 @@ async function loadExtractionState(repoRoot: string) {
   const checkpointPath = corpusPath(repoRoot, "checkpoint.json");
   const output = await readTextIfExists(outputPath) ?? "";
   const checkpoint = await readTextIfExists(checkpointPath);
-  const noPairIds = new Set(checkpoint === null ? [] : z.object({
+  const checkpointIds = new Set(checkpoint === null ? [] : z.object({
     processedWindowIds: z.array(z.string()),
   }).parse(JSON.parse(checkpoint)).processedWindowIds);
-  const processed = new Set(noPairIds);
+  const processed = new Set(checkpointIds);
   for (const line of output.split("\n")) {
     if (line.trim()) processed.add(z.object({ id: z.string().min(1) }).parse(JSON.parse(line)).id);
   }
-  return { outputPath, checkpointPath, output, noPairIds, processed };
+  return { outputPath, checkpointPath, output, checkpointIds, processed };
 }
 
 function* rotate<T>(groups: readonly T[][]): Generator<T> {
@@ -487,7 +487,32 @@ function extractionOrder(windows: readonly FeedbackWindow[], repos: Set<CorpusRe
   return rotate(rankedSessions.slice(0, maxSessions));
 }
 
+export function assertMiningProvider(provider: string | undefined): void {
+  if (provider?.trim().toLowerCase() === "google-ai-ultra") {
+    throw new Error("Raw transcript mining requires openai-codex or a paid API provider. google-ai-ultra is reserved for sanitized eval data.");
+  }
+}
+
+function parseExtraction(text: string, window: FeedbackWindow) {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const parsed = pairSchema.nullable().safeParse(value);
+  if (!parsed.success) return undefined;
+  const pair = parsed.data;
+  if (pair && (!pair.rejectedExcerpt.trim() || !window.draftBeforeExcerpt.includes(pair.rejectedExcerpt)
+    || !pair.acceptedExcerpt.trim() || !window.draftAfterExcerpt.includes(pair.acceptedExcerpt))) {
+    return undefined;
+  }
+  return pair;
+}
+
 export async function extractCorpus(options: ExtractCorpusOptions): Promise<ExtractionResult> {
+  const provider = options.provider ?? "openai-codex";
+  assertMiningProvider(provider);
   const limits = resolveMiningLimits(options);
   const repos = requestedRepos(options.repos);
   const windows = extractionOrder(options.windows, repos, limits.maxSessions);
@@ -495,6 +520,7 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
     const state = await loadExtractionState(options.repoRoot);
     const records: ExtractedRecord[] = [];
     let attemptedWindows = 0;
+    let skippedInvalidWindows = 0;
     let reservedInputTokens = 0;
     let llm = options.llm;
     for (const window of windows) {
@@ -508,10 +534,16 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
       if (cost > limits.maxTokens - reservedInputTokens) break;
       attemptedWindows++;
       reservedInputTokens += cost;
-      llm ??= new PiAiClient();
+      if (!llm) {
+        const client = new PiAiClient();
+        if (provider !== "openai-codex" && (await client.models.checkAuth(provider))?.type !== "api_key") {
+          throw new Error(`Raw transcript mining with "${provider}" requires a paid API key. Use openai-codex or configure a paid API provider.`);
+        }
+        llm = client;
+      }
       const response = await llm.complete({
         role: "critic",
-        provider: options.provider ?? "openai-codex",
+        provider,
         model: options.model ?? "gpt-6.1-terra",
         reasoning: "none",
         maxTokens: 1600,
@@ -522,15 +554,12 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
       if (response.stopReason !== "stop" || response.toolCalls.length) {
         throw new Error(`Incomplete extraction for window ${window.id}: ${response.stopReason}`);
       }
-      const pair = pairSchema.nullable().parse(JSON.parse(response.text));
-      if (pair === null) {
-        state.noPairIds.add(window.id);
-        await writeFileAtomic(state.checkpointPath, JSON.stringify({ processedWindowIds: [...state.noPairIds] }) + "\n");
+      const pair = parseExtraction(response.text, window);
+      if (!pair) {
+        if (pair === undefined) skippedInvalidWindows++;
+        state.checkpointIds.add(window.id);
+        await writeFileAtomic(state.checkpointPath, JSON.stringify({ processedWindowIds: [...state.checkpointIds] }) + "\n");
       } else {
-        if (!pair.rejectedExcerpt.trim() || !window.draftBeforeExcerpt.includes(pair.rejectedExcerpt)
-          || !pair.acceptedExcerpt.trim() || !window.draftAfterExcerpt.includes(pair.acceptedExcerpt)) {
-          throw new Error(`Extraction returned a non-verbatim excerpt for window ${window.id}`);
-        }
         const record: ExtractedRecord = {
           id: window.id,
           repo: window.repo,
@@ -545,6 +574,6 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
       }
       state.processed.add(window.id);
     }
-    return { attemptedWindows, reservedInputTokens, records, processedWindowIds: [...state.processed] };
+    return { attemptedWindows, skippedInvalidWindows, reservedInputTokens, records, processedWindowIds: [...state.processed] };
   });
 }

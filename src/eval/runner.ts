@@ -1,24 +1,23 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
-import { runEditorialCritic } from "../roles/critic.js";
-import { parseWriterOutput, runZeroContextWriter } from "../roles/writer.js";
-import { runStaticScan } from "../scanner/static-scanner.js";
+import { builtinEvalExecutor, builtinEvalRoles, DEFAULT_EVAL_VARIANTS, evalBrief, scanEvalDraft } from "./adapters.js";
+import type { EvalRuntime } from "./adapters.js";
 import type { LlmClient, LlmResponse, ProserConfig, ProseTelemetryReport } from "../types.js";
 import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
-import { appendSessionMessages, getWriterSessionName, loadSessionMessages } from "../workspace/session.js";
 import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import { eligibleJudges, JUDGE_CALIBRATION_THRESHOLD, judgePairwise, judgePanelKey } from "./judge.js";
 import type { calibrateJudge, PairwiseOptions } from "./judge.js";
-import { EVAL_VARIANTS } from "./types.js";
 import type { EvalDraft, EvalFixture, EvalModel, EvalTrack, EvalVariantId, FixtureCritiqueTurn, TurnDepthBucket } from "./types.js";
 
-const BUILT_INS = EVAL_VARIANTS.slice(0, 3);
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 
 export interface EvalExecutionContext {
   fixture: EvalFixture;
   track: EvalTrack;
   turn: number;
+  depth?: TurnDepthBucket;
+  forkSessionId?: string;
+  runtime?: EvalRuntime;
   previousDraft?: string;
   previousResult?: EvalDraft;
   critiques: readonly FixtureCritiqueTurn[];
@@ -50,6 +49,7 @@ export interface RunEvalOptions {
   generatorModels?: readonly EvalModel[];
   executors?: Partial<Record<EvalVariantId, EvalVariantExecutor>>;
   llm: LlmClient;
+  runtime?: EvalRuntime;
 }
 
 interface Candidate extends EvalDraft {
@@ -160,107 +160,6 @@ export function createEvalBudget(llm: LlmClient, maxTokens?: number) {
   };
 }
 
-function brief(fixture: EvalFixture) {
-  return JSON.stringify({
-    audience: fixture.audience, goal: fixture.goal, facts: fixture.facts,
-    lockedInvariants: fixture.trackA.lockedInvariants,
-  });
-}
-
-async function scanDraft(root: string, markdown: string, fixture: EvalFixture) {
-  const checks = fixture.deterministicChecks;
-  await writeFileAtomic(path.join(root, "draft.md"), markdown);
-  const scan = await runStaticScan(root, "draft.md", checks);
-  const telemetry = scan.proseTelemetry!;
-  const failedChecks: string[] = [];
-  if (checks.minWords !== undefined && telemetry.wordCount < checks.minWords) failedChecks.push("minWords");
-  if (checks.maxWords !== undefined && telemetry.wordCount > checks.maxWords) failedChecks.push("maxWords");
-  if (checks.maxParagraphWords !== undefined && telemetry.maxParagraphWords > checks.maxParagraphWords) {
-    failedChecks.push("maxParagraphWords");
-  }
-  for (const issue of scan.lintIssues) {
-    if (issue.kind === "em-dash" && checks.forbidEmDash) failedChecks.push("forbidEmDash");
-    if (issue.kind === "banned-pattern") failedChecks.push(`bannedPatterns: ${issue.detail}`);
-  }
-  const normalized = markdown.toLowerCase();
-  for (const fact of checks.requiredFacts ?? []) {
-    if (!normalized.includes(fact.toLowerCase())) failedChecks.push(`requiredFacts: ${fact}`);
-  }
-  for (const claim of checks.forbiddenClaims ?? []) {
-    if (normalized.includes(claim.toLowerCase())) failedChecks.push(`forbiddenClaims: ${claim}`);
-  }
-  return { telemetry, failedChecks: [...new Set(failedChecks)] };
-}
-
-function builtin(variant: EvalVariantId): EvalVariantExecutor {
-  return {
-    cacheKey: variant,
-    async execute({ fixture, track, previousDraft, previousResult, critiques, scratchDir, config, llm }) {
-      const model = resolveRoleConfig(config, "writer");
-      const steerPrompt = track === "A" ? fixture.trackA.prompt : critiques.at(-1)!.userCritiqueVerbatim;
-      const background = brief(fixture);
-      const docConfig = { target: "draft.md", plan: "plan.md", exemplar: "exemplar.txt", surface: fixture.surface };
-      const safeConfig = { ...config, writer: { allowCodeRead: false, includeFullPeerDocs: false } };
-      if (variant === "v0_raw_model") {
-        const response = await llm.complete({
-          ...model, role: "writer", systemPrompt: "Write the requested document in Markdown.",
-          messages: [{ role: "user", content: JSON.stringify({ background, steerPrompt, previousDraft }) }],
-          tools: [],
-        });
-        const output = parseWriterOutput(response.text);
-        if (response.stopReason !== "stop" || output.status !== "ok") throw new Error("Raw model did not finish a draft.");
-        return { markdown: output.markdown, generatorModels: [model] };
-      }
-      await writeFileAtomic(path.join(scratchDir, "plan.md"), background);
-      await writeFileAtomic(path.join(scratchDir, "exemplar.txt"), fixture.goldenExemplar);
-      if (previousDraft !== undefined) await writeFileAtomic(path.join(scratchDir, "draft.md"), previousDraft);
-      const compressed = variant === "v2_compressed_reviewer";
-      const writerParams = {
-        repoRoot: scratchDir, docSlug: "eval", docConfig, config: safeConfig,
-        llm: {
-          async complete(request: Parameters<LlmClient["complete"]>[0]) {
-            const response = await llm.complete(request);
-            if (response.stopReason !== "stop" || response.toolCalls.length) {
-              throw new Error(`Eval ${request.role} did not finish its response.`);
-            }
-            return response;
-          },
-        },
-      };
-      const sessionName = getWriterSessionName(writerParams.docSlug);
-      const priorSession = compressed ? undefined : previousResult?.writerSession;
-      if (priorSession?.length) await appendSessionMessages(scratchDir, sessionName, priorSession, null);
-      const peerDocs = [];
-      for (const peer of fixture.peerDocs) {
-        if (compressed && Buffer.byteLength(JSON.stringify([...peerDocs, peer])) > 1024) break;
-        peerDocs.push(peer);
-      }
-      const draft = await runZeroContextWriter({
-        ...writerParams, steerPrompt, lifecycle: priorSession?.length ? "continue" : "fresh_doc",
-        background: !priorSession?.length && peerDocs.length ? JSON.stringify(peerDocs) : undefined,
-      });
-      if (draft.status !== "ok") throw new Error("Eval Writer requested additional information.");
-      if (!compressed) {
-        const { messages } = await loadSessionMessages(scratchDir, sessionName);
-        return { markdown: draft.after, generatorModels: [model], writerSession: messages };
-      }
-      const reviewer = resolveRoleConfig(config, "critic");
-      const { telemetry } = await scanDraft(scratchDir, draft.after, fixture);
-      const critique = await runEditorialCritic({
-        repoRoot: scratchDir, docConfig, config: safeConfig, llm: writerParams.llm,
-        draft: draft.after, plan: background, telemetry,
-      });
-      if (critique.status === "pass") return { markdown: draft.after, generatorModels: [model], converged: true };
-      const repair = await runZeroContextWriter({
-        ...writerParams,
-        steerPrompt: [steerPrompt, ...critique.findings.slice(0, 2).map(({ quote, suggestion }) => `${quote}\n${suggestion}`)].join("\n\n"),
-      });
-      if (repair.status !== "ok") throw new Error("Eval Writer repair requested additional information.");
-      return { markdown: repair.after, generatorModels: [model, reviewer] };
-    },
-  };
-}
-
 function turnDepth(critique: FixtureCritiqueTurn, history: readonly FixtureCritiqueTurn[]): TurnDepthBucket {
   if (critique.turn >= 13 || history.filter((turn) => turn.tensionAxis && turn.tensionAxis === critique.tensionAxis).length >= 2) return "late";
   return critique.turnDepthBucket ?? (critique.turn <= 5 ? "early" : "mid");
@@ -304,17 +203,14 @@ function summarize(candidates: Candidate[], battles: EvalBattle[]) {
 
 export async function runEvalMatrix(options: RunEvalOptions) {
   const { repoRoot, config, calibration } = options;
-  const variants = [...new Set(options.variants ?? BUILT_INS)];
-  const executors = variants.map((variant) => {
-    const adapter = options.executors?.[variant];
-    if (adapter) return adapter;
-    if (BUILT_INS.includes(variant)) return builtin(variant);
-    throw new Error(`Variant ${variant} requires an eval executor adapter.`);
-  });
-  const nativeVariants = variants.filter((variant) => !options.executors?.[variant]);
-  const generatorModels = [...options.generatorModels ?? []];
-  if (nativeVariants.length) generatorModels.push(resolveRoleConfig(config, "writer"));
-  if (nativeVariants.includes("v2_compressed_reviewer")) generatorModels.push(resolveRoleConfig(config, "critic"));
+  const variants = [...new Set(options.variants ?? DEFAULT_EVAL_VARIANTS)];
+  const executors = variants.map((variant) => options.executors?.[variant] ?? builtinEvalExecutor(variant));
+  const nativeRoles = new Set(variants.flatMap((variant) =>
+    options.executors?.[variant] ? [] : builtinEvalRoles(variant, options.track)));
+  const generatorModels = [
+    ...options.generatorModels ?? [],
+    ...[...nativeRoles].map((role) => resolveRoleConfig(config, role)),
+  ];
   const judges = eligibleJudges(options.judges, generatorModels);
   if (!calibration.passed || calibration.agreementPercent < JUDGE_CALIBRATION_THRESHOLD ||
       calibration.pairCount < 1 || calibration.panelKey !== judgePanelKey(judges)) {
@@ -347,9 +243,9 @@ export async function runEvalMatrix(options: RunEvalOptions) {
       }
       const params: Omit<PairwiseOptions, "llm"> = {
         judges: panel, surface: fixture.surface, draftA: a.draft, draftB: b.draft,
-        telemetryA, telemetryB, brief: brief(fixture), criteria: fixture.dynamicCriteria,
+        telemetryA, telemetryB, brief: evalBrief(fixture), criteria: fixture.dynamicCriteria,
       };
-      const id = fingerprint([CACHE_VERSION, fixture.id, candidate.track, candidate.turn, kind, a, b, params]);
+      const id = fingerprint([CACHE_VERSION, fixture.id, candidate.track, candidate.turn, kind, a, b, params, options.runtime?.cacheKey]);
       const file = path.join(cacheDir, `battle-${id}.json`);
       let cached = await cachedJson<{ value: Judgment; modelTokens: number }>(file);
       if (cached) {
@@ -380,8 +276,13 @@ export async function runEvalMatrix(options: RunEvalOptions) {
               const executor = executors[index];
               const previousResult = previous.get(variant);
               const previousDraft = previousResult?.markdown ?? (replayTrack === "A" ? fixture.trackA.seedDoc : fixture.trackB!.initialDraft);
-              const priorHistory = previousResult?.writerSession?.map(({ timestamp: _timestamp, ...message }) => message);
-              const key = fingerprint([CACHE_VERSION, fixture, replayTrack, turn, variant, executor.cacheKey, previousDraft, priorHistory, config, guides]);
+              const priorState = {
+                writer: previousResult?.writerSession?.map(({ timestamp: _timestamp, ...message }) => message),
+                fork: previousResult?.forkSession,
+                rubric: previousResult?.shadowRubric,
+              };
+              const forkSessionId = fingerprint([runDir, fixture.id, replayTrack, variant, config]);
+              const key = fingerprint([CACHE_VERSION, fixture, replayTrack, turn, variant, executor.cacheKey, previousDraft, priorState, config, guides, options.runtime?.cacheKey]);
               const file = path.join(cacheDir, `candidate-${key}.json`);
               let candidate = await cachedJson<Candidate>(file);
               if (candidate) {
@@ -407,13 +308,13 @@ export async function runEvalMatrix(options: RunEvalOptions) {
                   }
                   const { value: draft, modelTokens } = await budget.forStage(cacheDir, key).run((llm) =>
                     executor.execute({
-                      fixture, track: replayTrack, turn, critiques: [...critiques], previousDraft, previousResult,
+                      fixture, track: replayTrack, turn, depth, forkSessionId, runtime: options.runtime, critiques: [...critiques], previousDraft, previousResult,
                       repoRoot, scratchDir, config: { ...config, guides: guidePaths }, llm,
                     }),
                   );
                   if (!draft.markdown.trim()) throw new Error(`Empty draft for ${fixture.id} / ${variant} / ${turn}.`);
                   candidate = { ...draft, modelTokens, fixtureId: fixture.id, track: replayTrack, turn, variant,
-                    ...await scanDraft(scratchDir, draft.markdown, fixture) };
+                    ...await scanEvalDraft(scratchDir, draft.markdown, fixture) };
                   await saveJson(file, candidate);
                 } finally {
                   await rm(scratchDir, { recursive: true, force: true });
@@ -426,7 +327,7 @@ export async function runEvalMatrix(options: RunEvalOptions) {
             for (const [index, a] of round.entries()) {
               if (a.forkFresh) {
                 await battle(fixture, a, "fork-fresh", { label: "fork", draft: a.forkFresh.fork },
-                  { label: "fresh", draft: a.forkFresh.fresh }, a.generatorModels, depth);
+                  { label: "fresh", draft: a.forkFresh.fresh }, a.generatorModels, a.forkFresh.depth ?? depth);
               }
               for (const b of round.slice(index + 1)) {
                 await battle(fixture, a, "variants", { label: a.variant, draft: a.markdown },

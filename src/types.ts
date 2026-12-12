@@ -409,6 +409,7 @@ export interface LlmRequest {
   tools?: LlmToolDefinition[];
   maxTokens?: number;
   temperature?: number;
+  sessionId?: string;
 }
 
 export interface LlmResponse {
@@ -419,6 +420,8 @@ export interface LlmResponse {
     input: number;
     output: number;
     totalTokens: number;
+    cacheRead?: number;
+    cacheWrite?: number;
   };
 }
 

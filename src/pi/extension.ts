@@ -3,14 +3,13 @@ import { lstat, mkdir, mkdtemp, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  clampThinkingLevel,
   getCurrentSystemMessage,
   type AssistantMessage,
   type Context,
   type Message,
   type ThinkingLevel,
-  type Tool,
 } from "@earendil-works/pi-ai";
+import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
 import { isLeadSection, extractSectionContext } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
@@ -27,7 +26,6 @@ import {
   draftsCollapsed,
   routeDraftStrategy,
   runForkDrafter,
-  type DraftClassifier,
 } from "../roles/fork-drafter.js";
 import {
   runInvestigator,
@@ -60,10 +58,6 @@ import type {
   DocSurface,
   DraftDispatchStrategy,
   LlmClient,
-  LlmMessage,
-  LlmRequest,
-  LlmResponse,
-  LlmToolCall,
   ProserConfig,
   ProserState,
   ReasoningEffort,
@@ -311,145 +305,6 @@ export interface WorkspaceDocSummary {
   lastReviewFlags: string[];
 }
 
-function toPiMessages(
-  messages: LlmMessage[],
-  provider: string,
-  modelId: string,
-  api: AssistantMessage["api"],
-): Message[] {
-  const result: Message[] = [];
-  const now = Date.now();
-  for (const msg of messages) {
-    if (msg.role === "user") {
-      result.push({ role: "user", content: msg.content, timestamp: msg.timestamp ?? now });
-    } else if (msg.role === "assistant") {
-      const content: AssistantMessage["content"] = [];
-      if (msg.content) content.push({ type: "text", text: msg.content });
-      if (msg.toolCalls) {
-        for (const tc of msg.toolCalls) {
-          content.push({
-            type: "toolCall",
-            id: tc.id,
-            name: tc.name,
-            arguments: tc.arguments as Record<string, never>,
-            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
-          });
-        }
-      }
-      result.push({
-        role: "assistant",
-        content,
-        api,
-        provider,
-        model: modelId,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
-        timestamp: msg.timestamp ?? now,
-      });
-    } else if (msg.role === "toolResult") {
-      result.push({
-        role: "toolResult",
-        toolCallId: msg.toolCallId,
-        toolName: msg.toolName,
-        content: [{ type: "text", text: msg.content }],
-        isError: Boolean(msg.isError),
-        timestamp: msg.timestamp ?? now,
-      });
-    }
-  }
-  return result;
-}
-
-function mapReasoning(
-  effort: ReasoningEffort,
-  model: { reasoning?: boolean },
-): ThinkingLevel | undefined {
-  if (effort === "none" || !model.reasoning) return undefined;
-  return effort;
-}
-
-/**
- * Bridges Pi's authenticated ModelRegistry (including google-ai-ultra OAuth) into Proser's LlmClient,
- * falling back to standalone PiAiClient for providers configured only outside Pi.
- */
-function createPiAwareLlmClient(ctx: PiExtensionContextLike, fallback: PiAiClient): LlmClient {
-  return {
-    async complete(request: LlmRequest): Promise<LlmResponse> {
-      const registry = ctx.modelRegistry;
-      const model = registry?.find(request.provider, request.model);
-      if (!registry || !model) {
-        return fallback.complete(request);
-      }
-
-      const piTools: Tool[] | undefined =
-        request.tools && request.tools.length > 0
-          ? request.tools.map((t) => ({
-              name: t.name,
-              description: t.description,
-              parameters: t.parameters,
-            }))
-          : undefined;
-
-      const context: Context = {
-        systemPrompt: request.systemPrompt,
-        messages: toPiMessages(request.messages, request.provider, request.model, model.api),
-        ...(piTools ? { tools: piTools } : {}),
-      };
-
-      const options: Record<string, unknown> = {};
-      const mapped = mapReasoning(request.reasoning, model);
-      if (mapped) {
-        const clamped = clampThinkingLevel(model as any, mapped);
-        if (clamped !== "off") {
-          options.reasoning = clamped;
-        }
-      }
-      if (request.maxTokens !== undefined) options.maxTokens = request.maxTokens;
-      if (request.temperature !== undefined) options.temperature = request.temperature;
-
-      const response = await registry.streamSimple(model, context, options).result();
-      if (response.stopReason === "error") {
-        throw new Error(
-          `LLM request failed for role "${request.role}" (${request.provider}/${request.model}): ${response.errorMessage ?? "unknown error"}`,
-        );
-      }
-
-      const textParts: string[] = [];
-      const toolCalls: LlmToolCall[] = [];
-      for (const block of response.content) {
-        if (block.type === "text") {
-          textParts.push(block.text);
-        } else if (block.type === "toolCall") {
-          toolCalls.push({
-            id: block.id,
-            name: block.name,
-            arguments: (block.arguments ?? {}) as Record<string, unknown>,
-            ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
-          });
-        }
-      }
-
-      return {
-        text: textParts.join("\n").trim(),
-        toolCalls,
-        stopReason: response.stopReason,
-        usage: {
-          input: response.usage.input,
-          output: response.usage.output,
-          totalTokens: response.usage.totalTokens,
-        },
-      };
-    },
-  };
-}
-
 function applyActivePiModelDefaults(
   config: ProserConfig,
   ctx: PiExtensionContextLike,
@@ -643,28 +498,6 @@ function applyPerCallRoleOverride(
     };
   }
   return { ...config, roles: nextRoles };
-}
-
-function createDraftClassifier(ctx: PiExtensionContextLike, signal?: AbortSignal): DraftClassifier | undefined {
-  const registry = ctx.modelRegistry;
-  if (!registry?.classify || !registry.getAvailableOfType) return undefined;
-  const model = registry.getAvailableOfType("classifier").then((models) =>
-    models.find((candidate) => candidate.id === "jev-1.14") ?? models[0],
-  ).catch(() => undefined);
-  return async (state, questions) => {
-    try {
-      const selected = await model;
-      if (!selected) return undefined;
-      const result = await registry.classify!(selected, { state, questions }, { signal });
-      if (result.stopReason !== "stop") return undefined;
-      return Object.fromEntries(Object.entries(result.answers).filter(
-        ([, answer]) => answer.type === "choice",
-      )) as Awaited<ReturnType<DraftClassifier>>;
-    } catch {
-      signal?.throwIfAborted();
-      return undefined;
-    }
-  };
 }
 
 function latestUserText(messages: Message[]): string {
