@@ -370,6 +370,8 @@ export function resolveStaticScanOptions(config: ProserConfig): StaticScanOption
   return {
     forbidEmDash: config.lint?.forbidEmDash ?? true,
     ...(config.lint?.bannedPatterns ? { bannedPatterns: config.lint.bannedPatterns } : {}),
+    coldOpenJargon: config.lint?.coldOpenJargon,
+    maxParagraphWords: config.lint?.maxParagraphWords ?? 85,
     ...(config.scan?.include ? { include: config.scan.include } : {}),
     ...(config.scan?.exclude ? { exclude: config.scan.exclude } : {}),
   };

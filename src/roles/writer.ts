@@ -1,9 +1,17 @@
 import path from "node:path";
-import { extractSectionContext, spliceSection } from "../markdown/sections.js";
+import {
+  extractSectionContext,
+  isLeadSection,
+  markdownBodyLines,
+  parseMarkdownSections,
+  readFrontmatterField,
+  spliceSection,
+} from "../markdown/sections.js";
 import type {
   DocConfig,
   LlmClient,
   LlmMessage,
+  PeerDocManifest,
   ProserConfig,
   WriterGap,
   WriterLifecycleMode,
@@ -21,6 +29,8 @@ import { buildWriterPrompt } from "./prompts.js";
 import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
 
 const MAX_WRITER_TOOL_STEPS = 4;
+const PEER_SUMMARY_LIMIT = 180;
+const sentenceSegmenter = new Intl.Segmenter("en", { granularity: "sentence" });
 
 function stripOuterMarkdownFence(text: string): string {
   const trimmed = text.trim();
@@ -146,6 +156,38 @@ async function loadPeerDocs(
   return out;
 }
 
+export async function buildPeerDocManifests(
+  repoRoot: string,
+  paths: string[],
+): Promise<PeerDocManifest[]> {
+  const docs = await loadPeerDocs(repoRoot, paths);
+  return docs.map(({ path: peerPath, content }) => {
+    const { frontmatter, sections } = parseMarkdownSections(content);
+    const route = readFrontmatterField(frontmatter, "route")?.value;
+    let title = readFrontmatterField(frontmatter, "title")?.value;
+    let summary = readFrontmatterField(frontmatter, "description")?.value;
+    const opening: string[] = [];
+
+    for (const { text, fenced } of markdownBodyLines(content)) {
+      const heading = /^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$/.exec(text);
+      if (!fenced && heading && /^ {0,3}#[ \t]/.test(text)) title ??= heading[1];
+      if (fenced || heading || !text.trim()) {
+        if (opening.length > 0) break;
+        continue;
+      }
+      opening.push(text.trim());
+    }
+    summary ??= sentenceSegmenter.segment(opening.join(" "))[Symbol.iterator]().next().value?.segment.trim() ?? "";
+    return {
+      path: peerPath,
+      ...(route ? { route } : {}),
+      title: title ?? path.basename(peerPath, path.extname(peerPath)),
+      headings: sections.map(({ heading }) => heading),
+      summary: summary.replace(/\s+/g, " ").slice(0, PEER_SUMMARY_LIMIT),
+    };
+  });
+}
+
 export async function runZeroContextWriter(params: {
   repoRoot: string;
   docSlug: string;
@@ -192,11 +234,6 @@ export async function runZeroContextWriter(params: {
     effectiveLifecycle = "fresh_doc";
   }
 
-  const peerDocPaths = [
-    ...(params.docConfig.peerDocs ?? []),
-    ...(params.peerDocs ?? []),
-  ];
-  const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
   const allowCodeRead = Boolean(params.config.writer?.allowCodeRead);
   const tools = allowCodeRead ? READ_ONLY_REPO_TOOLS : [];
 
@@ -232,6 +269,9 @@ export async function runZeroContextWriter(params: {
     await resetSession(params.repoRoot, writerSessionName);
 
     const userParts: string[] = [];
+    if (exemplarContent?.trim()) {
+      userParts.push("=== GOLDEN VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
+    }
     if (planContent?.trim()) {
       userParts.push("=== EDITORIAL BRIEF / PLAN ===", planContent.trim());
     }
@@ -241,19 +281,27 @@ export async function runZeroContextWriter(params: {
     if (params.background?.trim()) {
       userParts.push("=== VERIFIED BACKGROUND & FACTS ===", params.background.trim());
     }
-    if (exemplarContent?.trim()) {
-      userParts.push("=== VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
-    }
-    if (peerDocs.length > 0) {
-      userParts.push(
-        "=== PEER DOCUMENTATION (READ-ONLY CONTEXT) ===",
-        peerDocs.map((d) => `--- ${d.path} ---\n${d.content}`).join("\n\n"),
-      );
+    const peerDocPaths = [...(params.docConfig.peerDocs ?? []), ...(params.peerDocs ?? [])];
+    if (params.config.writer?.includeFullPeerDocs) {
+      const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
+      if (peerDocs.length) {
+        userParts.push(
+          "=== PEER DOCUMENTATION (READ-ONLY CONTEXT) ===",
+          peerDocs.map((doc) => `--- ${doc.path} ---\n${doc.content}`).join("\n\n"),
+        );
+      }
+    } else {
+      const manifests = await buildPeerDocManifests(params.repoRoot, peerDocPaths);
+      if (manifests.length) {
+        userParts.push("=== PEER DOCUMENTATION MANIFESTS ===", JSON.stringify(manifests));
+      }
     }
 
     if (effectiveLifecycle === "fresh_section" && params.targetSection) {
       const ctx = extractSectionContext(existingDoc, params.targetSection);
-      userParts.push(`=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`);
+      userParts.push(isLeadSection(ctx.targetHeading)
+        ? "=== TARGET SECTION TO SYNTHESIZE FRESH ===\nOpening paragraphs"
+        : `=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`);
       if (ctx.before) {
         userParts.push("=== FROZEN PRECEDING SECTIONS (READ-ONLY CONTEXT) ===", ctx.before);
       }
@@ -285,6 +333,7 @@ export async function runZeroContextWriter(params: {
     writerGuide: guides.writer,
     surfaceGuide: guides.surface,
     allowCodeRead,
+    targetSection: params.targetSection,
   });
 
   let finalText = "";

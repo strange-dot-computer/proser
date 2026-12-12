@@ -5,9 +5,11 @@ import { promisify } from "node:util";
 import type {
   DocInventoryEntry,
   PackageMetadata,
+  ProseTelemetryReport,
   ScanLintIssue,
   ScanSnapshot,
 } from "../types.js";
+import { markdownBodyLines, readFrontmatterField, splitFrontmatter } from "../markdown/sections.js";
 import { fileExists, readTextIfExists } from "../workspace/fs.js";
 
 const execFileAsync = promisify(execFile);
@@ -26,6 +28,8 @@ const IGNORED_DIRS = new Set([
 export interface StaticScanOptions {
   forbidEmDash?: boolean;
   bannedPatterns?: string[];
+  coldOpenJargon?: string[];
+  maxParagraphWords?: number;
   include?: string[];
   exclude?: string[];
 }
@@ -392,6 +396,134 @@ async function lintTargetMarkdown(
   return issues;
 }
 
+const WORD_PATTERN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
+const CONTRACTION_PATTERN = /(?:n['’]t|['’](?:m|re|ve|ll|d)|^(?:it|that|there|here|what|who|where|how|he|she|let)['’]s)$/i;
+const SENTENCE_SEGMENTER = new Intl.Segmenter("en", { granularity: "sentence" });
+const PROSE_PATTERNS = [
+  {
+    kind: "enumerative-lead-in",
+    pattern: /\b(two|three|four|five)\s+(clean|key|core|main|common|unattractive|poor)\s+(parts|ways|options|reasons|steps)\s*:/i,
+    message: "The list introduction names a count without describing what the items share.",
+  },
+  {
+    kind: "formal-logic-verb",
+    pattern: /\b(has to hold|holds across|follows from|obtains)\b/i,
+    message: "Check whether a more concrete verb would fit this passage.",
+  },
+] as const;
+
+function analyzeProse(markdown: string, options?: StaticScanOptions): ProseTelemetryReport {
+  const paragraphs: Array<{ line: number; text: string; beforeFence: boolean }> = [];
+  let firstFenceSeen = false;
+  let current: (typeof paragraphs)[number] | undefined;
+
+  for (const { text, line, fenced } of markdownBodyLines(markdown)) {
+    firstFenceSeen ||= fenced;
+    if (fenced || !text.trim() || /^ {0,3}(?:#{1,6}\s|(?:[-*_]\s*){3,}$)/.test(text.trimEnd())) {
+      current = undefined;
+      continue;
+    }
+    const listMarker = /^\s*(?:[-+*]|\d+[.)])\s+/;
+    const prose = text.trim().replace(listMarker, "");
+    if (!current || listMarker.test(text)) {
+      current = { line, text: prose, beforeFence: !firstFenceSeen };
+      paragraphs.push(current);
+    } else {
+      current.text += "\n" + prose;
+    }
+  }
+
+  const advisoryFlags: ProseTelemetryReport["advisoryFlags"] = [];
+  function flag(kind: (typeof advisoryFlags)[number]["kind"], line: number, text: string, message: string) {
+    advisoryFlags.push({ kind, line, excerpt: text.replace(/\s+/g, " ").trim().slice(0, 180), message });
+  }
+
+  function flagJargon(text: string, line: number) {
+    const lower = text.toLowerCase();
+    for (const rawTerm of new Set(options?.coldOpenJargon)) {
+      const term = rawTerm.trim();
+      if (!term) continue;
+      const escaped = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "u");
+      const match = pattern.exec(lower);
+      if (!match) continue;
+      const matchLine = line + text.slice(0, match.index).split("\n").length - 1;
+      flag("cold-open-jargon", matchLine, text, `Check whether readers know "${term}" at this point.`);
+    }
+  }
+
+  const { frontmatter } = splitFrontmatter(markdown);
+  const description = readFrontmatterField(frontmatter, "description");
+  if (description) {
+    const { value, line } = description;
+    const hasFiniteVerb = /\b(?:am|is|are|was|were|has|have|had|does|did|can|could|will|would|should|must|may|might|works|happens|means|matters)\b/i.test(value)
+      || /\b(?:it|they|we|you)\s+[a-z]+(?:s|ed)\b/i.test(value);
+    if (/^(?:what|where|how|why)\b/i.test(value) && !value.includes("?") && !hasFiniteVerb) {
+      flag("verbless-wh-description", line, value, "Use a complete sentence or a direct question for the description.");
+    }
+    flagJargon(value, line);
+  }
+  const opening = paragraphs[0];
+  if (opening?.beforeFence) flagJargon(opening.text, opening.line);
+
+  const paragraphWordCounts: number[] = [];
+  const sentenceWordCounts: number[] = [];
+  const openers = new Map<string, { opener: string; lines: number[] }>();
+  let wordCount = 0;
+  let contractionCount = 0;
+  let maxParagraphWords = 0;
+
+  for (const { text, line } of paragraphs) {
+    const prose = text.replace(/!?\[([^\]]*)\]\([^\n)]*\)/g, "$1");
+    const words = prose.match(WORD_PATTERN) ?? [];
+    if (!words.length) continue;
+
+    wordCount += words.length;
+    paragraphWordCounts.push(words.length);
+    maxParagraphWords = Math.max(maxParagraphWords, words.length);
+    contractionCount += words.filter((word) => CONTRACTION_PATTERN.test(word)).length;
+    for (const { segment } of SENTENCE_SEGMENTER.segment(prose)) {
+      const count = segment.match(WORD_PATTERN)?.length ?? 0;
+      if (count) sentenceWordCounts.push(count);
+    }
+
+    for (const length of [1, 2]) {
+      if (words.length < length) continue;
+      const opener = words.slice(0, length).join(" ");
+      const key = opener.toLowerCase();
+      const existing = openers.get(key);
+      if (existing) existing.lines.push(line);
+      else openers.set(key, { opener, lines: [line] });
+    }
+    if (words.length > (options?.maxParagraphWords ?? 85)) {
+      flag("dense-paragraph", line, text, `Paragraph contains ${words.length} words.`);
+    }
+    for (const { kind, pattern, message } of PROSE_PATTERNS) {
+      const match = pattern.exec(text);
+      if (match) {
+        flag(kind, line + text.slice(0, match.index).split("\n").length - 1, text, message);
+      }
+    }
+  }
+
+  const sentenceCount = sentenceWordCounts.length;
+  const mean = sentenceCount ? wordCount / sentenceCount : 0;
+  const variance = sentenceCount
+    ? sentenceWordCounts.reduce((sum, count) => sum + (count - mean) ** 2, 0) / sentenceCount
+    : 0;
+  return {
+    wordCount,
+    paragraphWordCounts,
+    maxParagraphWords,
+    sentenceLengthStdDev: Math.sqrt(variance),
+    contractionRatio: wordCount ? contractionCount / wordCount : 0,
+    repeatedOpeners: [...openers.values()]
+      .filter(({ lines }) => lines.length >= 3)
+      .map(({ opener, lines }) => ({ opener, count: lines.length, lines })),
+    advisoryFlags,
+  };
+}
+
 export async function runStaticScan(
   repoRoot: string,
   targetPath: string,
@@ -447,5 +579,6 @@ export async function runStaticScan(
     targetPath: normalizedTarget,
     targetExists: targetContent !== null,
     lintIssues,
+    ...(targetContent !== null ? { proseTelemetry: analyzeProse(targetContent, options) } : {}),
   };
 }

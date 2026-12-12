@@ -625,8 +625,8 @@ export function registerProserPiExtension(
     options?.llmOverride ?? createPiAwareLlmClient(ctx, fallbackClient);
 
   pi.on("tool_call", async (event: ToolCallEventLike, ctx) => {
-    const { config } = await resolveWorkspace(ctx);
-    return intentGuard.evaluate(event, config, ctx);
+    const { repoRoot, config } = await resolveWorkspace(ctx);
+    return intentGuard.evaluate(event, config, ctx, { repoRoot, focusedDoc });
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -995,8 +995,14 @@ export function registerProserPiExtension(
       }
       await writeFileAtomic(path.resolve(target.repoRoot, planRel), `${content.trimEnd()}\n`);
       return {
-        content: [{ type: "text", text: `Updated editorial brief at ${planRel}.` }],
-        details: { valid: true, planPath: planRel },
+        content: [{
+          type: "text",
+          text: [
+            `Updated editorial brief at ${planRel}.`,
+            ...lint.warnings.map(({ message }) => message),
+          ].join("\n"),
+        }],
+        details: { valid: true, planPath: planRel, warnings: lint.warnings },
       };
     },
   });

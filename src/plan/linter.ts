@@ -1,3 +1,4 @@
+import { markdownBodyLines } from "../markdown/sections.js";
 import type { ProserLintConfig } from "../types.js";
 
 export interface PlanLintIssue {
@@ -9,6 +10,7 @@ export interface PlanLintIssue {
     | "missing-core-takeaways"
     | "core-takeaway-overflow"
     | "plan-too-long"
+    | "prose-heavy"
     | "em-dash";
   severity: "error" | "warning";
   line?: number;
@@ -103,6 +105,49 @@ function isImperativeHeading(headingText: string): boolean {
   return IMPERATIVE_LEAD_VERBS.has(firstWord);
 }
 
+function findProseHeavyBeats(markdown: string): PlanLintIssue[] {
+  const warnings: PlanLintIssue[] = [];
+  let startLine = 0;
+  let wordCount = 0;
+  let listContentIndent = 0;
+
+  function flush() {
+    if (wordCount > 60) {
+      warnings.push({
+        code: "prose-heavy",
+        severity: "warning",
+        line: startLine,
+        message: `This beat spans ${wordCount} words. Keep the editorial intent in a short bullet.`,
+      });
+    }
+    wordCount = 0;
+  }
+
+  for (const { text, line, fenced } of markdownBodyLines(markdown)) {
+    if (fenced || !text.trim() || /^\s*#{1,6}\s/.test(text)) {
+      flush();
+      continue;
+    }
+    const indent = (text.match(/^[ \t]*/)?.[0] ?? "").replace(/\t/g, "    ").length;
+    if (indent < listContentIndent) listContentIndent = 0;
+    if (indent >= listContentIndent + 4) {
+      flush();
+      continue;
+    }
+
+    const bullet = /^\s*((?:[-+*]|\d+[.)])[ \t]+)/.exec(text);
+    if (bullet) {
+      flush();
+      listContentIndent = indent + bullet[1].length;
+    }
+    if (!wordCount) startLine = line;
+    const prose = bullet ? text.slice(bullet[0].length) : text;
+    wordCount += prose.match(/\S+/g)?.length ?? 0;
+  }
+  flush();
+  return warnings;
+}
+
 export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLintResult {
   const requireFrontmatter = options?.requireFrontmatter ?? false;
   const requireDefaultSections = options?.requireDefaultSections ?? false;
@@ -112,7 +157,7 @@ export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLint
   const forbidEmDash = options?.forbidEmDash ?? false;
   const maxLines = options?.maxPlanLines ?? 140;
 
-  const issues: PlanLintIssue[] = [];
+  const issues = findProseHeavyBeats(markdown);
   const lines = markdown.split("\n");
 
   if (requireFrontmatter && (!markdown.startsWith("---\n") || markdown.indexOf("\n---", 4) === -1)) {
@@ -225,7 +270,9 @@ export function lintPlan(markdown: string, options?: ProserLintConfig): PlanLint
   flushH3();
 
   if (requireDefaultSections) {
-    for (const required of REQUIRED_H2_PREFIXES) {
+    const usesLockedPlan = foundH2s.has("locked invariants") || foundH2s.has("active angle");
+    const requiredSections = usesLockedPlan ? ["locked invariants", "active angle"] : REQUIRED_H2_PREFIXES;
+    for (const required of requiredSections) {
       const present = Array.from(foundH2s).some((h) => h.startsWith(required));
       if (!present) {
         issues.push({

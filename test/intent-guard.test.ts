@@ -1,3 +1,6 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createToolCallIntentGuard } from "../src/pi/intent-guard.js";
 import type { ProserConfig } from "../src/types.js";
@@ -22,7 +25,7 @@ function makeClassifierCtx(choice: string, confidence = 0.9) {
         return {
           stopReason: "stop" as const,
           answers: {
-            intent: {
+            [Object.keys(context.questions)[0]]: {
               type: "choice" as const,
               choice,
               probabilities: { [choice]: confidence },
@@ -41,6 +44,46 @@ function makeClassifierCtx(choice: string, confidence = 0.9) {
 
 describe("Proser Pi tool_call intent guard", () => {
   const config: ProserConfig = createDefaultConfig();
+  it("nudges once on classifier-detected draft prose and honors the deterministic steer budget", async () => {
+    const guard = createToolCallIntentGuard();
+    const { ctx, classifyCalls } = makeClassifierCtx("verbatim_ghostwriting");
+    const dispatch = {
+      toolName: "proser_dispatch_writer",
+      input: { steer_prompt: "Deploy in minutes. Your first service is ready.\n\nStart with an API key." },
+    };
+    expect(await guard.evaluate(dispatch, config, ctx)).toMatchObject({ block: true });
+    expect(await guard.evaluate(dispatch, config, ctx)).toBeUndefined();
+    const shortBudget = { ...config, writer: { maxSteerChars: 20 } };
+    expect(await guard.evaluate(dispatch, shortBudget, { cwd: "/repo" })).toMatchObject({ block: true });
+    expect(classifyCalls).toHaveLength(1);
+  });
+
+
+  it("classifies changes to locked invariants of the focused plan and allows an intentional retry", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-guard-"));
+    try {
+      await mkdir(path.join(repoRoot, ".proser/plans"), { recursive: true });
+      await writeFile(path.join(repoRoot, ".proser/plans/readme.plan.md"),
+        "## Locked invariants\n- Reader: API integrators\n\n## Active angle\n- Lead with setup\n");
+      const guard = createToolCallIntentGuard();
+      const { ctx, classifyCalls } = makeClassifierCtx("contradicts_locked_invariants");
+      const update = (content: string) => ({ toolName: "proser_write_plan", input: { content } });
+      const unchanged = update("## Locked invariants\n- Reader: API integrators\n\n## Active angle\n- Lead with setup");
+      const changed = update("## Locked invariants\n- Reader: sales managers\n\n## Active angle\n- Lead with latency");
+      const target = { repoRoot, focusedDoc: "README.md" };
+
+      expect(await guard.evaluate(unchanged, config, ctx, target)).toBeUndefined();
+      expect(await guard.evaluate(changed, config, ctx, target)).toMatchObject({ block: true });
+      expect(await guard.evaluate(changed, config, ctx, target)).toBeUndefined();
+      expect(classifyCalls).toHaveLength(1);
+      expect(classifyCalls[0].context.state).toMatchObject({
+        previousLockedInvariants: expect.stringContaining("API integrators"),
+        proposedPlan: expect.stringContaining("sales managers"),
+      });
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  });
 
   it("fast-paths proser_* tools, native search tools, and markdown reads without invoking classifier", async () => {
     const guard = createToolCallIntentGuard();

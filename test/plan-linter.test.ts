@@ -53,6 +53,15 @@ target_length: concise
 `;
 
 describe("lintPlan", () => {
+  it("warns on a wrapped prose beat while accepting locked invariants and fenced proof", () => {
+    const line = "audience ".repeat(31).trim();
+    const brief = `## Locked invariants\n- API integrators\n\n## Active angle\n- Current framing\n    - ${line}\n      ${line}\n\n~~~sh\n${line} ${line}\n~~~\n`;
+    expect(lintPlan(brief, { requireDefaultSections: true })).toMatchObject({
+      valid: true,
+      warnings: [{ code: "prose-heavy", line: 6 }],
+    });
+  });
+
   it("allows freeform briefs by default while always rejecting negative-constraint graveyards", () => {
     const ok = lintPlan(FREEFORM_BRIEF);
     expect(ok.errors).toEqual([]);

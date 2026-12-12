@@ -21,6 +21,36 @@ afterEach(async () => {
 });
 
 describe("runStaticScan", () => {
+  it("reports rhythm and advisory flags without counting frontmatter or fenced code as prose", async () => {
+    const repo = await makeTempRepo();
+    const config = createDefaultConfig();
+    config.lint = { coldOpenJargon: [".vd", "*BAC"], maxParagraphWords: 5 };
+    await writeFile(path.join(repo, "README.md"), [
+      "---", "description: What to do with .vd", "---", "# Project", "",
+      "Because *BAC can't wait.", "",
+      "Because this follows from two core reasons:", "",
+      "Because it works.", "",
+      "```text", "Because it obtains.", "```",
+    ].join("\n"));
+    const snapshot = await runStaticScan(repo, "README.md", resolveStaticScanOptions(config));
+    expect(snapshot.lintIssues).toEqual([]);
+    expect(snapshot.proseTelemetry).toMatchObject({
+      wordCount: 14,
+      paragraphWordCounts: [4, 7, 3],
+      maxParagraphWords: 7,
+      contractionRatio: 1 / 14,
+      repeatedOpeners: [{ opener: "Because", count: 3, lines: [6, 8, 10] }],
+    });
+    expect(snapshot.proseTelemetry?.sentenceLengthStdDev).toBeCloseTo(Math.sqrt(26 / 9));
+    expect(snapshot.proseTelemetry?.advisoryFlags.map(({ kind, line }) => [kind, line])).toEqual(
+      expect.arrayContaining([
+        ["verbless-wh-description", 2], ["cold-open-jargon", 2], ["cold-open-jargon", 6],
+        ["enumerative-lead-in", 8], ["formal-logic-verb", 8], ["dense-paragraph", 8],
+      ]),
+    );
+    expect(snapshot.proseTelemetry?.advisoryFlags).toHaveLength(6);
+  });
+
   it("extracts package metadata, doc anchors, and flags broken links, em dashes, and duplicate headings", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, "docs"), { recursive: true });

@@ -47,6 +47,8 @@ export interface ProserLintConfig {
   forbidPlanEmDash?: boolean;
   maxPlanLines?: number;
   bannedPatterns?: string[];
+  coldOpenJargon?: string[];
+  maxParagraphWords?: number;
 }
 
 export interface ProserScanConfig {
@@ -81,6 +83,8 @@ export interface ProserInvestigatorConfig {
 export interface ProserWriterConfig {
   allowCodeRead?: boolean;
   maxSessionTurns?: number;
+  includeFullPeerDocs?: boolean;
+  maxSteerChars?: number;
 }
 
 export interface RoleModelConfig {
@@ -180,6 +184,30 @@ export interface PackageMetadata {
   engines?: Record<string, string>;
 }
 
+export interface ProseTelemetryReport {
+  wordCount: number;
+  paragraphWordCounts: number[];
+  maxParagraphWords: number;
+  sentenceLengthStdDev: number;
+  contractionRatio: number;
+  repeatedOpeners: Array<{ opener: string; count: number; lines: number[] }>;
+  advisoryFlags: Array<{
+    kind: "cold-open-jargon" | "verbless-wh-description" | "enumerative-lead-in"
+      | "formal-logic-verb" | "dense-paragraph";
+    line: number;
+    excerpt: string;
+    message: string;
+  }>;
+}
+
+export interface PeerDocManifest {
+  path: string;
+  route?: string;
+  title: string;
+  headings: string[];
+  summary: string;
+}
+
 export interface ScanSnapshot {
   scannedAt: string;
   gitHead: string | null;
@@ -189,6 +217,7 @@ export interface ScanSnapshot {
   targetPath: string;
   targetExists: boolean;
   lintIssues: ScanLintIssue[];
+  proseTelemetry?: ProseTelemetryReport;
 }
 
 export interface FactCard {

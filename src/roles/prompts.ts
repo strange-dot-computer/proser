@@ -1,3 +1,4 @@
+import { isLeadSection } from "../markdown/sections.js";
 import type { DocSurface, ResearchMode, WriterLifecycleMode } from "../types.js";
 
 export function extractJsonBlock<T>(text: string): T {
@@ -44,11 +45,8 @@ Rules:
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
 - Maintaining a plan file is optional, and no fixed heading template is required. Write in terse, plain bullet points (no catchy filler slogans like "without the sprawl", and no long draft prose inside the plan).
-- Shape the brief to mirror the real output article rather than abstract meta-buckets:
-  1. Start with a brief audience line and a tight statement of the document's goal and macro scope boundary (keep scope cuts purposeful; never let them grow into an exhaustive laundry list of random things not to mention).
-  2. Sketch a compact **document arc / micro-TOC** (a 4 to 8 line numbered skeleton of the whole article) before planning individual beats so you can evaluate holistic flow and catch redundant sections up front.
-  3. Follow the micro-TOC with section-by-section beats matching the real article's flow. Under each beat, jot terse bullets for the key takeaways (whether section-level or paragraph/sentence-level), the proof artifact (snippet, command, or table) if any, and any smaller details you are intentionally deferring right at that beat (with the target doc link) to keep pacing clean.
-  4. Note any preserved anchors (logos, legal/trademark footers, required snippets) and verified user-facing facts.
+- Use \`## Locked invariants\` for the agreed audience, surface job, disclosure boundaries, proof artifacts, and canonical links. Change these only when the user revisits a settled decision.
+- Use \`## Active angle\` for the current opening and framing experiment. Sketch the document arc as a compact micro-TOC and record key beats as intent, takeaways, and handoffs.
 - Reconcile changes in place. NEVER add negative-constraint graveyard sections (\`## Feedback history\`, \`## Adjustments\`, \`## Rules to avoid\`, \`## Do not ...\`).`;
 
 export function buildPlannerPrompt(
@@ -150,11 +148,14 @@ export function buildWriterPrompt(
     writerGuide?: string | null;
     surfaceGuide?: string | null;
     allowCodeRead?: boolean;
+    targetSection?: string;
   },
 ): string {
   const modeRule =
     lifecycle === "fresh_section"
-      ? "Render ONLY the requested H2 section (starting with `## <Heading>`). Match the voice and transitions of the frozen neighbor sections without repeating or modifying them."
+      ? options?.targetSection && isLeadSection(options.targetSection)
+        ? "Render ONLY the opening paragraphs. Omit YAML frontmatter and H2 headings. Match the voice and transition into the frozen following section."
+        : "Render ONLY the requested H2 section (starting with `## <Heading>`). Match the voice and transitions of the frozen neighbor sections without repeating or modifying them."
       : "Output ONLY the complete updated markdown document with no outer code fence and no meta-commentary.";
 
   const styleSections: string[] = [];
@@ -346,7 +347,8 @@ ${paseoNote}
 - **Multi-document coordination:** Each document has its own surface guide, optional brief, and independent Writer session. Always pass \`doc\` (repo-relative path such as \`README.md\` or \`docs/getting-started.md\`) when working across multiple files or when no single focus doc is pinned.
 ${briefNote}
 - **When dispatching the Writer (\`proser_dispatch_writer\`):**
-  - Diagnose underlying intent and frame \`steer_prompt\` positively rather than sending numbered \`"Do not imply X"\` diff checklists (reserve verbatim word swaps for when the user explicitly asked for exact wording).
-  - Choose \`continue\` ONLY for 1 to 2 localized surgical polishes on a healthy Writer session; choose \`fresh_doc\` (anchored by default) for structural changes, 3+ conceptual reframes, manual edits, or >3 Writer turns; choose \`fresh_section\` to reset one H2 cleanly.
+  - Use \`steer_prompt\` for concise editorial intent. State what the reader should understand and where the emphasis should move. Supply exact wording only when the user asks for it.
+  - Configure a voice exemplar with \`docs.<slug>.exemplar\`. The Writer receives this exemplar as its primary style reference and peer manifests for neighboring topics and routes.
+  - Choose \`continue\` for 1 to 2 localized edits on a healthy Writer session. Choose \`fresh_doc\` for structural changes, 3 or more reframes, manual edits, or more than 3 Writer turns. Choose \`fresh_section\` for one H2 or target \`__lead__\` for the opening paragraphs.
 - **3rd-party perspective:** Use \`proser_critique_doc\` when a cold independent read or 3rd-party senior editor critique would catch blind spots or mechanical compliance.${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
 }

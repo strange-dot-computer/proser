@@ -27,6 +27,19 @@ Proser separates planning from prose compilation.
 `;
 
 describe("markdown section parser and splicer", () => {
+  it("replaces the opening while preserving CRLF frontmatter and the exact H2 suffix", () => {
+    const frontmatter = "---\r\ntitle: Start\r\n---\r\n";
+    const suffix = "## First\r\n\r\nKeep this.  \r\n\r\n\r\n## Second\r\nUnchanged";
+    const doc = frontmatter + "\r\nOld lead.\r\n\r\n~~~md\r\n## Example\r\n~~~\r\n\r\n" + suffix;
+    expect(extractSectionContext(doc, "Opening")).toMatchObject({
+      found: true, before: frontmatter, after: expect.stringContaining("## Second"),
+    });
+    expect(spliceSection(doc, "__lead__", "New lead.")).toBe(
+      frontmatter + "\r\nNew lead.\r\n\r\n" + suffix,
+    );
+    expect(spliceSection("Old lead.", "lead", "New lead.")).toBe("New lead.\n");
+  });
+
   it("parses preamble and H2 sections preserving exact text", () => {
     const parsed = parseMarkdownSections(SAMPLE_DOC);
     expect(parsed.preamble).toContain("# Proser");

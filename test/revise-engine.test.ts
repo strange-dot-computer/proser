@@ -6,6 +6,8 @@ import { reviseDocument } from "../src/engine/revise.js";
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import {
   initWorkspace,
+  loadConfig,
+  saveConfig,
   MissingModelConfigError,
   resolvePlanLintOptions,
   resolveStaticScanOptions,
@@ -39,11 +41,14 @@ describe("Proser v0.2 writing harness engine", () => {
   it("supports Curator steering (steerPrompt, background, peerDocs, anchored existingDoc) and Writer continue vs. fresh rotation", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, "docs"), { recursive: true });
-    await writeFile(
-      path.join(repo, "docs", "getting-started.md"),
-      "# Getting started\n\nRun locally with Docker.\n",
-      "utf8",
-    );
+    const peers = Array.from({ length: 6 }, (_, i) => `docs/peer-${i}.md`);
+    for (const [i, peer] of peers.entries()) {
+      await writeFile(
+        path.join(repo, peer),
+        `---\nroute: /guide/${i}\ndescription: Run locally with Docker.\n---\n# Peer ${i}\n\n## Setup ${i}\n\n` +
+          "Full peer body. ".repeat(550),
+      );
+    }
     await writeFile(
       path.join(repo, "README.md"),
       "# Demo Tool\n\nOriginal intro.\n\n## Usage\n\nRun `demo`.\n",
@@ -66,7 +71,7 @@ describe("Proser v0.2 writing harness engine", () => {
                 anchored: true,
                 steerPrompt: "Lead with capability payoff while keeping existing structure.",
                 background: "CLI supports `demo check --fast`.",
-                peerDocs: ["docs/getting-started.md"],
+                peerDocs: peers,
                 summary: "Anchored fresh pass with peer doc.",
               }),
               toolCalls: [],
@@ -125,6 +130,15 @@ describe("Proser v0.2 writing harness engine", () => {
     expect(writerRequests[0].messages[0].content).toContain("demo check --fast");
     expect(writerRequests[0].messages[0].content).toContain("Run locally with Docker.");
 
+    const prompt = writerRequests[0].messages[0].content;
+    expect(prompt.length).toBeLessThan(2_500);
+    for (const [i, peer] of peers.entries()) {
+      expect(prompt).toContain(peer);
+      expect(prompt).toContain(`Setup ${i}`);
+      expect(prompt).toContain(`/guide/${i}`);
+    }
+    expect(prompt).not.toContain("Full peer body.");
+
     // Round 2: continue reuses Writer session (3 messages: user, assistant, follow-up user)
     const r2 = await reviseDocument({
       repoRoot: repo,
@@ -139,7 +153,11 @@ describe("Proser v0.2 writing harness engine", () => {
     expect(writerRequests[1].messages[2].content).toContain("Tighten the opening sentence.");
     expect(plannerRequests[1].messages.at(-1)?.content).toContain("writerTurnCount: 1");
 
-    // Round 3: caller override forces fresh Writer rotation even though Curator chose continue
+    // Round 3: a fresh session can opt in to complete peer text.
+    const config = await loadConfig(repo);
+    config.writer = { includeFullPeerDocs: true };
+    config.docs.readme.peerDocs = [peers[0]];
+    await saveConfig(repo, config);
     const r3 = await reviseDocument({
       repoRoot: repo,
       doc: "README.md",
@@ -151,6 +169,7 @@ describe("Proser v0.2 writing harness engine", () => {
     expect(r3.writerLifecycle).toBe("fresh_doc");
     expect(r3.writerTurnCount).toBe(1);
     expect(writerRequests[2].messages).toHaveLength(1);
+    expect(writerRequests[2].messages[0].content).toContain("Full peer body.");
 
     const state = await loadState(repo);
     expect(state.docs.readme.writerTurnCount).toBe(1);
@@ -202,6 +221,39 @@ describe("Proser v0.2 writing harness engine", () => {
     ]);
     expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(
       "# Original\n\nUntouched.\n",
+    );
+  });
+
+  it("sends a lead-only output contract through the fresh section Writer path", async () => {
+    const repo = await makeTempRepo();
+    const frontmatter = "---\ntitle: Demo\n---\n";
+    const section = "## Usage\n\nRun the demo.\n";
+    await writeFile(path.join(repo, "README.md"), frontmatter + "\nOld lead.\n\n" + section);
+    const fakeLlm: LlmClient = {
+      async complete(req) {
+        if (req.role === "writer") {
+          expect(req.systemPrompt).toContain("Render ONLY the opening paragraphs");
+          expect(req.messages[0].content).toContain("Opening paragraphs");
+          expect(req.messages[0].content).toContain(section.trim());
+          expect(req.messages[0].content).not.toContain("Old lead.");
+          return { text: "New lead.", toolCalls: [], stopReason: "stop" };
+        }
+        return {
+          text: JSON.stringify({ mode: "fresh_section", targetSection: "Opening" }),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+    const result = await reviseDocument({
+      repoRoot: repo,
+      doc: "README.md",
+      rawUserFeedback: "Replace the opening",
+      llm: fakeLlm,
+    });
+    expect(result.writerLifecycle).toBe("fresh_section");
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(
+      frontmatter + "\nNew lead.\n\n" + section,
     );
   });
 
