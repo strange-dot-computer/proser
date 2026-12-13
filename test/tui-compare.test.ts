@@ -147,6 +147,20 @@ it("preserves multiline feedback and handles Unicode backspace", () => {
   expect(state.feedback).toBe("Use this.\nEmphasize q\n");
 });
 
+it.each([
+  ["Ink Delete flag", "", { delete: true }],
+  ["raw DEL with Ink Delete flag", "\x7f", { delete: true }],
+  ["raw DEL", "\x7f", {}],
+  ["raw Backspace", "\x08", {}],
+] as const)("deletes backward for %s", (_name, input, key) => {
+  expect(updateTextInput({ feedback: "abc", cursor: 3 }, input, key)).toEqual({ feedback: "ab", cursor: 2 });
+});
+
+it("deletes forward with Ctrl+D without moving the cursor", () => {
+  expect(updateTextInput({ feedback: "abc", cursor: 1 }, "d", { ctrl: true }))
+    .toEqual({ feedback: "ac", cursor: 1 });
+});
+
 it("resolves the latest complete comparable run or the explicitly requested run", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "proser-compare-"));
   try {

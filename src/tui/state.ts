@@ -167,10 +167,12 @@ export function updateTextInput(state: TextInput, input: string, key: Partial<Ke
       const offset = [...graphemes.segment(line)][column]?.index ?? line.length;
       return { ...state, cursor: start + offset };
     }
-    if (key.backspace || key.delete) {
-      const start = key.backspace ? previous() : state.cursor;
-      const end = key.delete && !key.backspace ? next() : state.cursor;
-      return { ...state, cursor: start, feedback: feedback.slice(0, start) + feedback.slice(end) };
+    if (key.backspace || key.delete || input === "\x7f" || input === "\x08") {
+      const cursor = previous();
+      return { cursor, feedback: feedback.slice(0, cursor) + feedback.slice(state.cursor) };
+    }
+    if (key.ctrl && input === "d") {
+      return { ...state, feedback: feedback.slice(0, state.cursor) + feedback.slice(next()) };
     }
     if (key.ctrl || key.meta) return state;
   }
