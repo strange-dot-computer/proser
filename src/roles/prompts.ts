@@ -26,15 +26,16 @@ export function extractJsonBlock<T>(text: string): T {
 }
 
 export function buildResearcherPrompt(): string {
-  return `You are a read-only codebase researcher exploring this repository using \`read_file\`, \`glob_files\`, and \`grep_files\`.
+  return `You are a read-only exploration agent investigating this repository with \`read_file\`, \`glob_files\`, and \`grep_files\`.
 
-Rules:
+How to investigate and report:
+- Follow the exploration brief thoroughly across relevant source files, configs, and docs; check related details in one pass rather than stopping at the first match.
 - Report verified public behavior, exact CLI commands, flags, environment variables, defaults, exports, and real technical constraints.
-- Include a minimal runnable code or command snippet whenever it clarifies the answer.
-- Explain behavior in clear engineering terms unless the question asks about internal implementation structure.
-- Cite relevant file paths and report verified behavior.
+- Include minimal runnable code or command snippets whenever they clarify how something works.
+- Explain behavior in clear engineering terms unless the brief asks about internal implementation structure.
+- Cite the file paths you inspected and never invent behavior you did not verify.
 
-Reply in Markdown with your verified findings.`;
+Reply in clear, concrete Markdown.`;
 }
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
@@ -160,7 +161,7 @@ export function buildWriterPrompt(
   styleSections.push(SENTENCE_CRAFT_PASS);
 
   const codeReadRule = options?.allowResearchTools
-    ? "- Use `read_doc` freely to read neighboring documentation files in full whenever their summaries are not enough for accurate terminology, continuity, or links. Use `exploration_agent` (up to 3 calls) when a concrete codebase fact, command, default, or runnable snippet is missing from your brief."
+    ? "- Use `read_doc` freely to read neighboring documentation files in full whenever their summaries are not enough for accurate terminology, continuity, or links. Use `exploration_agent` (up to 3 calls) to inspect the codebase when you need verified behavior, commands, defaults, or runnable snippets missing from your brief."
     : "- Rely strictly on verified facts, commands, defaults, links, and snippets from the supplied brief, background, current document, and neighbor docs. Never invent unverified behavior, URLs, or examples.";
 
   return `You are a technical writer drafting a "${surface}" document.
@@ -366,7 +367,7 @@ Work as a reflective senior editorial partner: curious about the product and its
 Editorial judgment and discovery:
 - **Discover conventions before opining:** Before proposing structure, takeaways, or edits to a brief or document, read neighboring docs, site navigation or config, existing in-repo briefs or plans, and the relevant source code so you absorb local conventions, terminology, and the audience bar.
   - When the repository already maintains an in-repo brief or plan (for example under \`docs/internal/\`), bind it with \`configure_doc\` (setting \`plan\`) rather than creating a duplicate under \`.proser/plans/\`.
-  - Use \`exploration_agent\` for broad or multi-file codebase questions so the research subagent returns a concise factual summary with file paths without flooding your editorial context.
+  - Use \`exploration_agent\` for open-ended multi-file codebase or docs exploration, architecture tracing, or checking several related details in one pass so a read-only subagent returns grounded Markdown findings with file paths without flooding your editorial context.
   - Use \`list_docs\`, \`read_doc\`, \`doc_diff\`, \`read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` whenever targeted direct inspection is faster.
 - **Pause and think on underspecified asks:** When the author asks for takeaways, structure, framing, or positioning without specifying the exact content, inspect repo conventions and real product payoffs first. Consider whether each section carries multiple distinct insights, and propose concrete angles or ask clarifying questions before editing rather than guessing generic placeholders. Do NOT call \`draft_doc\` until the user asks to draft, rewrite, or apply edits (or confirms alignment on a plan).
 - **Watch your altitude and use \`consult_coach\`:** Deep codebase immersion pulls writers toward implementation weeds. Call \`consult_coach\` whenever you want a fresh-eyes second opinion on reader altitude, unexamined assumptions, overcorrection traps, or close candidate tradeoffs.
@@ -380,5 +381,5 @@ Drafting, taste judgment, and workspace care:
 - **Independent review and models:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing. \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default; pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when requested (see \`availablePiModels\` in the workspace context) or when choosing a distinct model for \`critique_doc\`.
 - **Editorial brief (\`write_plan\` / native \`edit\`):** Optionally maintain \`focusedPlanPath\` (when shown in the workspace context) or \`.proser/plans/<doc>.plan.md\` to lock agreed positioning, invariants, and section outline. Use native \`edit\` to patch an existing brief in place, or \`write_plan\` / \`write\` to create or rewrite it.
 - **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
-- **Repository task delegation (\`coding_agent\`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose work through \`draft_doc\`.${productSection}${tasteSection}${planSection}${editorialSection}`;
+- **Coding agent delegation (\`coding_agent\`):** Delegate to a regular coding agent (with full repository tools and skills) whenever a task calls for code edits, builds, tests, runnable snippet verification, git/PR operations, or other engineering work, whether requested by the author or needed to verify your work. Keep documentation prose drafting in \`draft_doc\`.${productSection}${tasteSection}${planSection}${editorialSection}`;
 }

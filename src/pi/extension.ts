@@ -1763,11 +1763,12 @@ export function registerProserPiExtension(
   pi.registerTool({
     name: "exploration_agent",
     label: "Explore Codebase",
-    description: "Ask a read-only codebase research subagent to explore source files and report verified findings.",
+    description:
+      "Run a read-only exploration agent across source files, configs, and docs for open-ended codebase research, architecture tracing, or checking multiple related details in one pass. Returns grounded Markdown findings.",
     parameters: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Exploration brief or question about the repository." },
+        prompt: { type: "string", description: "Open-ended exploration brief or set of related questions about the repository." },
         doc: { type: "string", description: "Optional doc slug or repo-relative path to associate with the findings." },
       },
       required: ["prompt"],
@@ -1799,16 +1800,17 @@ export function registerProserPiExtension(
   pi.registerTool({
     name: "coding_agent",
     label: "Coding Agent",
-    description: "Delegate an explicit user-requested coding, build, test, or git task. Never use this for documentation prose edits.",
+    description:
+      "Delegate engineering tasks (code changes, builds, tests, snippet verification, git/PR work, or other repo tasks) to a regular coding agent with full repository tools and skills. Keep documentation prose drafting in draft_doc.",
     parameters: {
       type: "object",
       properties: {
-        task: { type: "string", description: "Coding, build, test, or git task requested by the user." },
-        read_only: { type: "boolean", description: "Use read-only tools for this task." },
+        task: { type: "string", description: "Engineering task or brief for the coding agent (code edits, builds, tests, snippet checks, git/PR ops, etc.)." },
+        read_only: { type: "boolean", description: "Restrict the coding agent to read-only tools for this run." },
         doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
-        provider: { type: "string", description: "Optional coding model provider." },
-        model: { type: "string", description: "Optional coding model." },
-        thinking: { type: "string", description: "Optional thinking level." },
+        provider: { type: "string", description: "Optional coding model provider override." },
+        model: { type: "string", description: "Optional coding model override." },
+        thinking: { type: "string", description: "Optional thinking/reasoning level override." },
       },
       required: ["task"],
     },

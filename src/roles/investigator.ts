@@ -39,19 +39,19 @@ export type DelegationAccess = "read_only" | "write";
 
 function delegationPrompt(task: string, access: DelegationAccess): string {
   if (access === "read_only") return [
-    "Explore this repository and report your verified findings in Markdown.",
+    "Explore this repository and reply in clear, grounded Markdown.",
     "Do not edit, create, or delete files, and do not run mutating git commands.",
-    "Include relevant file paths and runnable examples where they clarify the answer.",
+    "Cite relevant file paths and include minimal runnable examples when they clarify the answer.",
     "",
     task,
   ].join("\n");
   return [
-    "Complete the requested coding, build, test, or git task in this repository.",
-    "Scope your changes strictly to the requested task, and do not rewrite documentation prose unless the task explicitly asks for it.",
+    "Handle this engineering task in the repository using your normal coding tools and skills.",
+    "Keep changes scoped to the task and leave documentation prose edits to the editorial workflow unless the task specifically asks for them.",
     "",
-    `Task: ${task}`,
+    task,
     "",
-    "Return a concise factual summary of what changed, files touched, verification results, and any commit hashes or PR links.",
+    "Reply in Markdown with what changed, files touched, verification results, and any commit hashes or PR links.",
   ].join("\n");
 }
 

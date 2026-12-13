@@ -61,11 +61,11 @@ const WRITER_RESEARCH_TOOLS: LlmToolDefinition[] = [
   {
     name: "exploration_agent",
     description:
-      "Ask a read-only codebase research subagent to explore the repository or verify details missing from your brief (limited to 3 calls per pass).",
+      "Run a read-only exploration agent to inspect the repository or verify related details missing from your brief (up to 3 calls per pass). Returns grounded Markdown findings.",
     parameters: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Exploration brief or question about the repository." },
+        prompt: { type: "string", description: "Exploration brief or related codebase questions to investigate." },
         doc: { type: "string", description: "Optional doc slug or repo-relative path to associate with the findings." },
       },
       required: ["prompt"],
