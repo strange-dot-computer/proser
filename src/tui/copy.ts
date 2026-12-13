@@ -54,8 +54,8 @@ export const COMPARE_KEYBINDINGS: readonly KeybindingHint[] = [
 export const COMPARE_FLOW_COPY = {
   mode: "Flow",
   allOptions: "All options",
-  controls: "1/2/3 Options · a Stack · d Diff · f View · Enter Decide · q Quit",
-  compactControls: "1-3 a Stack d Diff f View ↵ Decide q",
+  controls: "1/2/3 Option · a Stack all · d Diff · f Viewport · Enter Decide · q Quit",
+  compactControls: "1-3 · a All · d Diff · f View · ↵ Decide · q",
 } as const;
 
 export const COMPARE_DRAWER_KEYBINDINGS: readonly KeybindingHint[] = [
