@@ -13,12 +13,11 @@ import {
 } from "../src/workspace/shadow-rubric.js";
 
 const openingHypothesis = {
-  kind: "add_hypothesis",
+  kind: "add",
   entry: {
     id: "opening",
-    axis: "Opening register",
-    lowPoleRejected: "Staccato",
-    targetSweetSpot: "Connected prose",
+    title: "Opening register",
+    rule: "Use connected prose without clipped staccato fragments.",
     source: "chat_critique",
   },
 } satisfies ShadowRubricMutation;
@@ -62,7 +61,7 @@ it("snapshots the full spliced document without exposing the rubric in normal Wr
   expect(result.after).toContain("## Usage\n\nRun it.");
   expect(await readFile(path.join(repoRoot, ".proser/snapshots/guide.last.md"), "utf8"))
     .toBe(await readFile(target, "utf8"));
-  expect(JSON.stringify(requests[0])).not.toContain("Connected prose");
+  expect(JSON.stringify(requests[0])).not.toContain("connected prose");
   expect(await captureManualIdeDiff(repoRoot, "guide", "guide.md")).toBe("");
 
   await writeFile(target, result.after.replace("Run it.\n", "Run the tool."));
@@ -72,42 +71,42 @@ it("snapshots the full spliced document without exposing the rubric in normal Wr
   expect(diff).toContain("-Run it.\n+Run the tool.\n\\ No newline at end of file");
 
   await runZeroContextWriter({ ...params, shadowRubricInWriter: true });
-  expect(requests[1].systemPrompt).toContain("Connected prose");
-  expect(requests[1].systemPrompt).not.toContain("Staccato");
+  expect(requests[1].systemPrompt).toContain("Use connected prose");
 });
 
-it("keeps rejected poles through opposing critiques and records conflicts without scoring them", () => {
+it("refines plain-text rules across opposing critiques and records context notes", () => {
   const turn98 = applyShadowMutations([], [openingHypothesis]);
   expect(turn98[0]).toMatchObject({ status: "hypothesis", evidenceCount: 1 });
   const turn111 = applyShadowMutations(turn98, [
-    { kind: "narrow_axis", id: "opening", pole: "high", rejected: "Essayistic", targetSweetSpot: "Direct with connective prose" },
+    {
+      kind: "refine",
+      id: "opening",
+      rule: "Open directly on the task in connected prose: avoid essay preambles, but do not clip sentences into staccato.",
+    },
     { kind: "reinforce", id: "opening" },
   ]);
   expect(turn111[0]).toMatchObject({
     status: "active",
     evidenceCount: 2,
-    lowPoleRejected: "Staccato",
-    highPoleRejected: "Essayistic",
-    targetSweetSpot: "Direct with connective prose",
+    title: "Opening register",
+    rule: "Open directly on the task in connected prose: avoid essay preambles, but do not clip sentences into staccato.",
   });
-  expect(turn98[0].highPoleRejected).toBeUndefined();
 
   const turn123 = applyShadowMutations(turn111, [
-    { kind: "narrow_axis", id: "opening", pole: "low", rejected: "Choppy", targetSweetSpot: "Essayistic" },
-    { kind: "flag_conflict", id: "opening", reason: "Opening may need more context on tutorials." },
+    { kind: "note", id: "opening", note: "Opening may need more context on tutorials." },
   ]);
   expect(turn123[0]).toMatchObject({
     ...turn111[0],
     updatedAt: expect.any(String),
-    conflicts: ["Opening may need more context on tutorials."],
+    notes: ["Opening may need more context on tutorials."],
   });
 });
 
-it("deduplicates an axis while allowing distinct corroboration to graduate it", () => {
+it("deduplicates a preference title while allowing distinct corroboration to graduate it", () => {
   const entries = applyShadowMutations([], [openingHypothesis]);
   expect(applyShadowMutations(entries, [{
-    kind: "add_hypothesis",
-    entry: { ...openingHypothesis.entry, id: "duplicate", axis: " OPENING  REGISTER " },
+    kind: "add",
+    entry: { ...openingHypothesis.entry, id: "duplicate", title: " OPENING  REGISTER " },
   }])).toEqual(entries);
   expect(applyShadowMutations(entries, [{ kind: "reinforce", id: "opening" }])[0])
     .toMatchObject({ status: "active", evidenceCount: 2 });
@@ -119,7 +118,7 @@ it("renders watch items and the 15 strongest active checks while preserving evid
   const active = Array.from({ length: 16 }, (_, index) => ({
     ...watch,
     id: `axis-${index}`,
-    axis: `Axis ${index}`,
+    title: `Axis ${index}`,
     status: "active" as const,
     evidenceCount: index + 2,
   }));
@@ -129,5 +128,5 @@ it("renders watch items and the 15 strongest active checks while preserving evid
   const markdown = await readFile(path.join(repoRoot, ".proser/shadow-rubric.md"), "utf8");
   expect(markdown.match(/^- \*\*Axis /gm)).toHaveLength(15);
   expect(markdown).not.toContain("**Axis 0**");
-  expect(markdown).toContain("## Hypotheses (watch only)\n\n- **Opening register**");
+  expect(markdown).toContain("## Observed once (watch)\n\n- **Opening register**");
 });

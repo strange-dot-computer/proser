@@ -99,7 +99,7 @@ export function builtinEvalExecutor(variant: EvalVariantId): EvalVariantExecutor
       const steerPrompt = track === "A" ? fixture.trackA.prompt : critiques.at(-1)!.userCritiqueVerbatim;
       const background = evalBrief(fixture);
       const docConfig = { target: "draft.md", plan: "plan.md", surface: fixture.surface };
-      const safeConfig = { ...config, writer: { allowCodeRead: false, includeFullPeerDocs: false } };
+      const safeConfig = { ...config, writer: { allowResearchTools: false, includeFullPeerDocs: false } };
       if (variant === "v0_raw_model") {
         const response = await llm.complete({
           ...model, role: "writer", systemPrompt: "Write the requested document in Markdown.",
@@ -164,7 +164,7 @@ function supportedSlopTags(tags: readonly string[]): string[] {
 
 async function runPairwiseVariant(variant: EvalVariantId, context: EvalExecutionContext): Promise<EvalDraft> {
   const { fixture, track, turn, depth, previousDraft, previousResult, critiques, scratchDir, runtime } = context;
-  const config = { ...context.config, writer: { allowCodeRead: false, includeFullPeerDocs: false } };
+  const config = { ...context.config, writer: { allowResearchTools: false, includeFullPeerDocs: false } };
   const llm = requireFinished(context.llm);
   const classify = runtime?.classify;
   const docConfig = { target: "draft.md", plan: "plan.md", surface: fixture.surface };

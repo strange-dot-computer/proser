@@ -86,9 +86,18 @@ export interface ProserInvestigatorConfig {
 
 export interface ProserWriterConfig {
   allowCodeRead?: boolean;
+  /** Allow Fresh Writer to call read_doc (unrestricted) and investigate_code (capped at 3) during drafting. */
+  allowResearchTools?: boolean;
   maxSessionTurns?: number;
   includeFullPeerDocs?: boolean;
   maxSteerChars?: number;
+}
+
+export interface ProserAlignmentCoachConfig {
+  /** Enable pre-filtered Alignment Co-Agent whispers and preference capture (default: true). */
+  enabled?: boolean;
+  /** Show whispered alignment notes in the Pi UI (default: true). */
+  displayWhispers?: boolean;
 }
 
 export interface RoleModelConfig {
@@ -133,6 +142,7 @@ export interface ProserConfig {
   investigator?: ProserInvestigatorConfig;
   paseo?: ProserPaseoConfig;
   intentGuard?: ProserIntentGuardConfig;
+  alignmentCoach?: ProserAlignmentCoachConfig;
   review?: ProserReviewConfig;
   writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;
@@ -469,17 +479,15 @@ export interface ReviseResult {
 
 export interface ShadowRubricEntry {
   id: string;
-  axis: string;
+  title: string;
+  rule: string;
   status: "hypothesis" | "active" | "promoted";
-  lowPoleRejected?: string;
-  highPoleRejected?: string;
-  targetSweetSpot: string;
   source: "chat_critique" | "manual_ide_diff" | "blind_ab";
   evidenceCount: number;
   confidence: number;
   surfaces?: string[];
+  notes?: string[];
   updatedAt: string;
-  conflicts?: string[];
 }
 
 export type TasteSignalClass =
@@ -490,15 +498,9 @@ export type TasteSignalClass =
 
 export type ShadowRubricMutation =
   | {
-      kind: "add_hypothesis";
-      entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "conflicts">;
+      kind: "add";
+      entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "notes">;
     }
+  | { kind: "refine"; id: string; rule: string; title?: string }
   | { kind: "reinforce"; id: string }
-  | {
-      kind: "narrow_axis";
-      id: string;
-      pole: "low" | "high";
-      rejected: string;
-      targetSweetSpot: string;
-    }
-  | { kind: "flag_conflict"; id: string; reason: string };
+  | { kind: "note"; id: string; note: string };

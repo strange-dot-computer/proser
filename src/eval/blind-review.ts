@@ -79,8 +79,8 @@ export async function runBlindReview(options: {
       for (const review of results) {
         if (!review.note || (review.human !== "A" && review.human !== "B")) continue;
         entries.push({
-          id: `blind-${review.battleId}`, axis: "Editorial preference", status: "hypothesis",
-          targetSweetSpot: review.note, source: "blind_ab", evidenceCount: 1, confidence: 0.25,
+          id: `blind-${review.battleId}`, title: "Editorial preference", status: "hypothesis",
+          rule: review.note, source: "blind_ab", evidenceCount: 1, confidence: 0.25,
           surfaces: [current.get(review.battleId)!.surface], updatedAt: new Date().toISOString(),
         });
       }

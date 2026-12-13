@@ -74,14 +74,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
         llmCalls.push(req);
         return {
           text: JSON.stringify({
+            whisper: "Keep the quickstart positive and instructional; defer security hardening details to deployment docs.",
             mutations: [
               {
-                kind: "add_hypothesis",
+                kind: "add",
                 entry: {
                   id: "caveat-restraint",
-                  axis: "Caveat restraint",
-                  highPoleRejected: "Defensive disclaimers bolted onto quickstarts",
-                  targetSweetSpot: "Keep quickstarts direct and defer hardening caveats to deployment docs.",
+                  title: "Caveat restraint",
+                  rule: "Keep quickstarts direct and defer hardening caveats to deployment docs.",
                 },
               },
             ],
@@ -143,7 +143,8 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
-    expect((llmCalls[0].tools ?? []).map((t) => t.name)).toEqual(["submit_taste_updates"]);
+    expect((llmCalls[0].tools ?? []).map((t) => t.name)).toEqual(["submit_alignment"]);
+    expect(critiqueRes.whisper).toContain("Keep the quickstart positive");
     expect(critiqueRes.entries).toHaveLength(1);
     expect(critiqueRes.entries[0]).toMatchObject({
       id: "caveat-restraint",
@@ -177,21 +178,19 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
           text: JSON.stringify({
             mutations: [
               {
-                kind: "add_hypothesis",
+                kind: "add",
                 entry: {
                   id: "hono-routing",
-                  axis: "Framework routing",
-                  highPoleRejected: "Generic fetch wrappers instead of Hono and SQLite helpers",
-                  targetSweetSpot: "Always lead with Hono router examples over raw fetch handlers.",
+                  title: "Framework routing",
+                  rule: "Always lead with Hono router examples over raw fetch handlers and SQLite helpers.",
                 },
               },
               {
-                kind: "add_hypothesis",
+                kind: "add",
                 entry: {
                   id: "false-binary-rhetoric",
-                  axis: "False binary framing",
-                  highPoleRejected: 'Synthetic antithesis templates like "not just X, it is Y"',
-                  targetSweetSpot: "Explain the concrete mechanism directly instead of rhetorical contrasts.",
+                  title: "False binary framing",
+                  rule: 'Explain the concrete mechanism directly instead of synthetic contrasts like "not just X, it is Y".',
                 },
               },
             ],
@@ -209,7 +208,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       llm: mixedObserverLlm,
       ctx: generalityCtx,
     });
-    expect(filteredRes.mutations.map((m) => (m.kind === "add_hypothesis" ? m.entry.id : m.id))).toEqual([
+    expect(filteredRes.mutations.map((m) => (m.kind === "add" ? m.entry.id : m.id))).toEqual([
       "false-binary-rhetoric",
     ]);
     expect(filteredRes.entries.some((e) => e.id === "hono-routing")).toBe(false);
@@ -253,7 +252,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
   });
 
-  it("converges monotonically across a turns 98 -> 111 -> 123 sequence via narrow_axis without flipping poles", async () => {
+  it("refines plain-text rules across a turns 98 -> 111 -> 123 sequence without erasing earlier intent", async () => {
     const config = makeConfig();
     const observerRequests: LlmRequest[] = [];
     let step = 0;
@@ -263,17 +262,16 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
         observerRequests.push(req);
         step++;
         if (step === 1) {
-          // Turn 98: author rejects essayistic throat-clearing preamble
           return {
             text: JSON.stringify({
+              whisper: "Open directly on what the tool does rather than abstract framing.",
               mutations: [
                 {
-                  kind: "add_hypothesis",
+                  kind: "add",
                   entry: {
                     id: "opening-register",
-                    axis: "Opening register",
-                    highPoleRejected: "Throat-clearing essay preamble before naming the tool",
-                    targetSweetSpot: "Open directly on what the tool does in natural prose.",
+                    title: "Opening register",
+                    rule: "Open directly on what the tool does in natural prose without essay preambles.",
                     surfaces: ["readme"],
                   },
                 },
@@ -284,16 +282,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
           };
         }
         if (step === 2) {
-          // Turn 111: after over-correction, author rejects clipped staccato fragments -> narrow_axis
           return {
             text: JSON.stringify({
+              whisper: "Keep the direct opening from earlier, but restore connected sentences instead of choppy fragments.",
               mutations: [
                 {
-                  kind: "narrow_axis",
+                  kind: "refine",
                   id: "opening-register",
-                  pole: "low",
-                  rejected: "Clipped staccato sentence fragments",
-                  targetSweetSpot: "Open directly on the concrete job in connected, natural sentences without essay preamble or clipped fragments.",
+                  rule: "Open directly on the concrete job in connected, natural sentences: avoid essay preambles, but do not clip into staccato fragments.",
                 },
               ],
             }),
@@ -301,15 +297,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
             stopReason: "stop",
           };
         }
-        // Turn 123: author confirms connected direct opening + notes tutorial exception
         return {
           text: JSON.stringify({
             mutations: [
               { kind: "reinforce", id: "opening-register" },
               {
-                kind: "flag_conflict",
+                kind: "note",
                 id: "opening-register",
-                reason: "Long-form tutorials may allow one brief framing sentence before the first command.",
+                note: "Long-form tutorials may allow one brief framing sentence before the first command.",
               },
             ],
           }),
@@ -328,13 +323,13 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       llm,
     });
     expect(turn98.skipped).toBe(false);
+    expect(turn98.whisper).toContain("Open directly");
     expect(turn98.entries[0]).toMatchObject({
       id: "opening-register",
+      title: "Opening register",
       status: "hypothesis",
       evidenceCount: 1,
-      highPoleRejected: "Throat-clearing essay preamble before naming the tool",
     });
-    expect(turn98.entries[0].lowPoleRejected).toBeUndefined();
 
     const turn111 = await observeUserCritique({
       repoRoot,
@@ -345,17 +340,13 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       llm,
     });
     expect(turn111.skipped).toBe(false);
-    // Stateless window: Turn 111 sees the updated ledger from Turn 98, not full chat history
     expect(observerRequests[1].messages).toHaveLength(1);
     expect(observerRequests[1].messages[0].content).toContain('id="opening-register"');
-    expect(observerRequests[1].messages[0].content).toContain("highPoleRejected: Throat-clearing essay preamble");
     expect(turn111.entries[0]).toMatchObject({
       id: "opening-register",
       status: "active",
       evidenceCount: 2,
-      lowPoleRejected: "Clipped staccato sentence fragments",
-      highPoleRejected: "Throat-clearing essay preamble before naming the tool",
-      targetSweetSpot: "Open directly on the concrete job in connected, natural sentences without essay preamble or clipped fragments.",
+      rule: "Open directly on the concrete job in connected, natural sentences: avoid essay preambles, but do not clip into staccato fragments.",
     });
 
     const turn123 = await observeUserCritique({
@@ -371,25 +362,20 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       id: "opening-register",
       status: "active",
       evidenceCount: 3,
-      lowPoleRejected: "Clipped staccato sentence fragments",
-      highPoleRejected: "Throat-clearing essay preamble before naming the tool",
-      conflicts: ["Long-form tutorials may allow one brief framing sentence before the first command."],
+      notes: ["Long-form tutorials may allow one brief framing sentence before the first command."],
     });
 
-    // Persisted ledger matches final monotonic state
     const persisted = await loadShadowRubric(repoRoot);
     expect(persisted).toEqual(turn123.entries);
   });
 
-  it("caps Reviewer Shadow Rubric to top 5-8 relevant entries while keeping Drafters blind in default mode", async () => {
+  it("caps Reviewer preferences to top 5-8 relevant entries while keeping Drafters blind in default mode", async () => {
     const config = makeConfig();
     const entries: ShadowRubricEntry[] = Array.from({ length: 12 }, (_, idx) => ({
       id: `axis-${idx}`,
-      axis: `Axis ${idx}`,
+      title: `Axis ${idx}`,
+      rule: `Balanced prose target ${idx}`,
       status: "active",
-      lowPoleRejected: `Too terse ${idx}`,
-      highPoleRejected: `Too verbose ${idx}`,
-      targetSweetSpot: `Balanced prose target ${idx}`,
       source: "chat_critique",
       evidenceCount: idx < 6 ? 2 : 4,
       confidence: idx < 6 ? 2 / 3 : 4 / 5,

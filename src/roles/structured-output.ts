@@ -186,12 +186,18 @@ export const SUBMIT_PAIRWISE_REVIEW_TOOL: LlmToolDefinition = {
   },
 };
 
-export const SUBMIT_TASTE_UPDATES_TOOL: LlmToolDefinition = {
-  name: "submit_taste_updates",
-  description: "Submit 0 to 2 style rubric ledger updates (or an empty array when no durable preference is present) and end the observation.",
+export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
+  name: "submit_alignment",
+  description:
+    "Submit an optional short alignment whisper for the Curator and 0 to 2 plain-text editorial preference updates.",
   parameters: {
     type: "object",
     properties: {
+      whisper: {
+        type: "string",
+        description:
+          "Optional 1-3 plain sentences whispered to the Curator for this turn (omit when no non-obvious strategic or tonal guidance is needed).",
+      },
       mutations: {
         type: "array",
         maxItems: 2,
@@ -200,25 +206,22 @@ export const SUBMIT_TASTE_UPDATES_TOOL: LlmToolDefinition = {
           properties: {
             kind: {
               type: "string",
-              enum: ["add_hypothesis", "narrow_axis", "reinforce", "flag_conflict"],
+              enum: ["add", "refine", "reinforce", "note"],
             },
-            id: { type: "string", description: "Existing entry id for narrow_axis, reinforce, or flag_conflict." },
-            pole: { type: "string", enum: ["low", "high"], description: "Unoccupied pole for narrow_axis." },
-            rejected: { type: "string", description: "Rejected extreme for narrow_axis." },
-            targetSweetSpot: { type: "string", description: "Refined positive standard for narrow_axis." },
-            reason: { type: "string", description: "Concise tension note for flag_conflict." },
+            id: { type: "string", description: "Existing preference id for refine, reinforce, or note." },
+            title: { type: "string", description: "Optional updated short title for refine." },
+            rule: { type: "string", description: "Refined plain-text craft rule for refine." },
+            note: { type: "string", description: "Surface exception or context note for note." },
             entry: {
               type: "object",
-              description: "New rubric entry for add_hypothesis.",
+              description: "New preference entry for add.",
               properties: {
                 id: { type: "string" },
-                axis: { type: "string" },
-                lowPoleRejected: { type: "string" },
-                highPoleRejected: { type: "string" },
-                targetSweetSpot: { type: "string" },
+                title: { type: "string" },
+                rule: { type: "string" },
                 surfaces: { type: "array", items: { type: "string" } },
               },
-              required: ["id", "axis", "targetSweetSpot"],
+              required: ["id", "title", "rule"],
             },
           },
           required: ["kind"],

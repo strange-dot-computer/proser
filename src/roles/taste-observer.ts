@@ -22,7 +22,7 @@ import {
   selectRelevantShadowChecks,
 } from "../workspace/shadow-rubric.js";
 import { extractJsonBlock } from "./prompts.js";
-import { completeWithTerminalTool, SUBMIT_TASTE_UPDATES_TOOL } from "./structured-output.js";
+import { completeWithTerminalTool, SUBMIT_ALIGNMENT_TOOL } from "./structured-output.js";
 
 const MAX_MUTATIONS_PER_EVENT = 2;
 const MAX_DRAFT_EXCERPT_CHARS = 2_400;
@@ -90,6 +90,7 @@ export interface TasteSignalClassification {
 export interface ObserveTasteResult {
   skipped: boolean;
   classification: TasteSignalClassification;
+  whisper?: string;
   mutations: ShadowRubricMutation[];
   entries: ShadowRubricEntry[];
 }
@@ -98,6 +99,8 @@ export interface ObserveUserCritiqueParams {
   repoRoot: string;
   userMessage: string;
   priorDraftExcerpt?: string;
+  brief?: string;
+  recentTurns?: string;
   surface?: DocSurface;
   docPath?: string;
   config: ProserConfig;
@@ -110,6 +113,8 @@ export interface ObserveUserCritiqueParams {
 export interface ObserveManualIdeDiffParams {
   repoRoot: string;
   unifiedDiff: string;
+  brief?: string;
+  recentTurns?: string;
   surface?: DocSurface;
   docPath?: string;
   config: ProserConfig;
@@ -356,36 +361,37 @@ export async function classifyTasteSignal(
 }
 
 export function buildTasteObserverPrompt(): string {
-  return `You are an editorial taste observer distilling reusable writing preferences from one author critique or manual document diff into 0 to 2 updates on the style rubric ledger.
+  return `You are an editorial alignment co-agent. Your job is not to draft prose or execute edits, but to decode the author's underlying principles and writing preferences from a single critique or manual document edit.
 
-Rules:
-- Capture only durable craft preferences (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, or structure). Skip one-off factual fixes, typos, product details, and open brainstorming by passing an empty \`mutations\` array.
-- Keep every field (\`axis\`, \`lowPoleRejected\`, \`highPoleRejected\`, \`targetSweetSpot\`) project- and domain-agnostic: omit product names, frameworks, file formats, CLI flags, code symbols, and draft-specific quotes so each rule transfers cleanly across unrelated repositories.
-- Describe the desired standard positively in \`targetSweetSpot\`. Record what was rejected in \`lowPoleRejected\` (too bare, clipped, or abrupt) or \`highPoleRejected\` (too verbose, abstract, hedged, or padded).
+You produce two optional outputs via \`submit_alignment\`:
+1. \`whisper\`: 1 to 3 plain sentences for the main Curator on this turn. Include a whisper ONLY when it adds non-obvious alignment help—for example, decoding a local wording tweak into a broader principle, flagging that the thread is oscillating back and forth between two extremes, or clarifying that a remark is a narrow phrasing fix rather than a structural objection. Omit \`whisper\` when the user's message is already clear on its own.
+2. \`mutations\`: 0 to 2 plain-text updates to the learned editorial preferences ledger (pass an empty array for one-off facts, typos, or open brainstorming).
 
-Allowed mutations (0 to 2 per event):
-1. \`add_hypothesis\`: Record a new craft preference not already in the ledger. Populate only the rejected side (\`lowPoleRejected\` or \`highPoleRejected\`) observed in this event unless both extremes were contrasted. Include \`surfaces\` only when the preference applies to specific document types.
-2. \`narrow_axis\`: When an existing entry already records one rejected side and this event rejects the opposite side on the same axis, fill the empty side (\`"low"\` or \`"high"\`) and refine \`targetSweetSpot\` so both boundaries hold instead of overwriting the earlier rejection.
-3. \`reinforce\`: Corroborate an existing entry when this event confirms the same boundary or standard.
-4. \`flag_conflict\`: When an event contradicts an entry that already has settled boundaries (for example, a surface-specific exception), record the tension in \`reason\` without overwriting the entry.
+Preference rules:
+- Write each \`rule\` in plain, natural prose. When a preference sits between two extremes, state that directly in plain English (for example: "Avoid abstract warmups, but keep sentences connected rather than choppy").
+- Keep \`title\`, \`rule\`, and \`note\` project- and domain-agnostic: omit product names, frameworks, file formats, CLI flags, code symbols, and draft-specific quotes so each rule transfers cleanly across unrelated repositories.
 
-Call \`submit_taste_updates\` with your mutations.`;
+Allowed mutations:
+- \`add\`: Record a new durable preference (\`id\`, short \`title\`, plain \`rule\`, optional \`surfaces\` only when specific to one document type).
+- \`refine\`: Update an existing preference's \`rule\` (and optional \`title\`) in place when new feedback clarifies it or adds the other side of a tradeoff, rather than creating a duplicate or erasing the earlier intent.
+- \`reinforce\`: Corroborate an existing preference when this event confirms it.
+- \`note\`: Attach a short exception or context note to an existing preference.
+
+Call \`submit_alignment\` with your optional whisper and mutations.`;
 }
 
 function formatLedgerForObserver(entries: readonly ShadowRubricEntry[]): string {
   const relevant = entries.filter((entry) => entry.status !== "promoted");
   if (relevant.length === 0) {
-    return "(empty ledger — no shadow rubric entries yet)";
+    return "(no learned preferences yet)";
   }
   return relevant
     .map((entry) => {
       const lines = [
-        `- id="${entry.id}" | axis="${entry.axis}" | status=${entry.status} | evidence=${entry.evidenceCount}${entry.surfaces?.length ? ` | surfaces=[${entry.surfaces.join(", ")}]` : ""}`,
-        `  targetSweetSpot: ${entry.targetSweetSpot}`,
+        `- id="${entry.id}" | title="${entry.title}" | status=${entry.status} | evidence=${entry.evidenceCount}${entry.surfaces?.length ? ` | surfaces=[${entry.surfaces.join(", ")}]` : ""}`,
+        `  rule: ${entry.rule}`,
       ];
-      if (entry.lowPoleRejected) lines.push(`  lowPoleRejected: ${entry.lowPoleRejected}`);
-      if (entry.highPoleRejected) lines.push(`  highPoleRejected: ${entry.highPoleRejected}`);
-      if (entry.conflicts?.length) lines.push(`  conflicts: ${entry.conflicts.join("; ")}`);
+      if (entry.notes?.length) lines.push(`  notes: ${entry.notes.join("; ")}`);
       return lines.join("\n");
     })
     .join("\n");
@@ -397,6 +403,14 @@ function sanitizeSurfaces(value: unknown): string[] | undefined {
     .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     .map((item) => item.trim().toLowerCase());
   return cleaned.length > 0 ? Array.from(new Set(cleaned)) : undefined;
+}
+
+function normalizeWhisper(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = (raw as { whisper?: unknown }).whisper;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 800) : undefined;
 }
 
 function normalizeMutations(
@@ -417,24 +431,20 @@ function normalizeMutations(
     const record = item as Record<string, unknown>;
     const kind = record.kind;
 
-    if (kind === "add_hypothesis" && record.entry && typeof record.entry === "object") {
+    if (kind === "add" && record.entry && typeof record.entry === "object") {
       const entry = record.entry as Record<string, unknown>;
       const id = typeof entry.id === "string" ? entry.id.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") : "";
-      const axis = typeof entry.axis === "string" ? entry.axis.trim() : "";
-      const targetSweetSpot = typeof entry.targetSweetSpot === "string" ? entry.targetSweetSpot.trim() : "";
-      const lowPoleRejected = typeof entry.lowPoleRejected === "string" ? entry.lowPoleRejected.trim() : "";
-      const highPoleRejected = typeof entry.highPoleRejected === "string" ? entry.highPoleRejected.trim() : "";
+      const title = typeof entry.title === "string" ? entry.title.trim() : "";
+      const rule = typeof entry.rule === "string" ? entry.rule.trim() : "";
       const surfaces = sanitizeSurfaces(entry.surfaces);
-      if (!id || !axis || !targetSweetSpot || (!lowPoleRejected && !highPoleRejected)) continue;
+      if (!id || !title || !rule) continue;
       normalized.push({
-        kind: "add_hypothesis",
+        kind: "add",
         entry: {
           id,
-          axis,
-          targetSweetSpot,
+          title,
+          rule,
           source,
-          ...(lowPoleRejected ? { lowPoleRejected } : {}),
-          ...(highPoleRejected ? { highPoleRejected } : {}),
           ...(surfaces ? { surfaces } : {}),
         },
       });
@@ -447,36 +457,33 @@ function normalizeMutations(
     }
 
     if (
-      kind === "narrow_axis" &&
+      kind === "refine" &&
       typeof record.id === "string" &&
       record.id.trim() &&
-      (record.pole === "low" || record.pole === "high") &&
-      typeof record.rejected === "string" &&
-      record.rejected.trim() &&
-      typeof record.targetSweetSpot === "string" &&
-      record.targetSweetSpot.trim()
+      typeof record.rule === "string" &&
+      record.rule.trim()
     ) {
+      const title = typeof record.title === "string" && record.title.trim() ? record.title.trim() : undefined;
       normalized.push({
-        kind: "narrow_axis",
+        kind: "refine",
         id: record.id.trim(),
-        pole: record.pole,
-        rejected: record.rejected.trim(),
-        targetSweetSpot: record.targetSweetSpot.trim(),
+        rule: record.rule.trim(),
+        ...(title ? { title } : {}),
       });
       continue;
     }
 
     if (
-      kind === "flag_conflict" &&
+      kind === "note" &&
       typeof record.id === "string" &&
       record.id.trim() &&
-      typeof record.reason === "string" &&
-      record.reason.trim()
+      typeof record.note === "string" &&
+      record.note.trim()
     ) {
       normalized.push({
-        kind: "flag_conflict",
+        kind: "note",
         id: record.id.trim(),
-        reason: record.reason.trim(),
+        note: record.note.trim(),
       });
     }
   }
@@ -486,21 +493,15 @@ function normalizeMutations(
 
 function renderMutationForGeneralityCheck(mutation: ShadowRubricMutation): string | null {
   switch (mutation.kind) {
-    case "add_hypothesis":
+    case "add":
+      return `title: ${mutation.entry.title}\nrule: ${mutation.entry.rule}`;
+    case "refine":
       return [
-        `axis: ${mutation.entry.axis}`,
-        ...(mutation.entry.lowPoleRejected ? [`lowPoleRejected: ${mutation.entry.lowPoleRejected}`] : []),
-        ...(mutation.entry.highPoleRejected ? [`highPoleRejected: ${mutation.entry.highPoleRejected}`] : []),
-        `targetSweetSpot: ${mutation.entry.targetSweetSpot}`,
+        ...(mutation.title ? [`title: ${mutation.title}`] : []),
+        `rule: ${mutation.rule}`,
       ].join("\n");
-    case "narrow_axis":
-      return [
-        `pole: ${mutation.pole}`,
-        `rejected: ${mutation.rejected}`,
-        `targetSweetSpot: ${mutation.targetSweetSpot}`,
-      ].join("\n");
-    case "flag_conflict":
-      return `conflict: ${mutation.reason}`;
+    case "note":
+      return `note: ${mutation.note}`;
     case "reinforce":
       return null;
   }
@@ -622,6 +623,8 @@ async function runStatelessObserver(params: {
   repoRoot: string;
   event: TasteSignalEvent;
   source: "chat_critique" | "manual_ide_diff";
+  brief?: string;
+  recentTurns?: string;
   config: ProserConfig;
   llm: LlmClient;
   ctx?: PiGuardContextLike;
@@ -662,27 +665,31 @@ async function runStatelessObserver(params: {
     eventLines.push("", "Manual IDE unified diff:", truncateText(params.event.unifiedDiff, MAX_DIFF_CHARS));
   }
 
-  const userContent = [
-    "=== CURRENT SHADOW RUBRIC LEDGER ===",
-    formatLedgerForObserver(existing),
-    "",
-    "=== SINGLE OBSERVATION WINDOW ===",
-    eventLines.join("\n"),
-  ].join("\n");
+  const sections: string[] = [
+    `## Learned editorial preferences\n${formatLedgerForObserver(existing)}`,
+  ];
+  if (params.brief?.trim()) {
+    sections.push(`## Current editorial brief\n${truncateText(params.brief, 2_000)}`);
+  }
+  if (params.recentTurns?.trim()) {
+    sections.push(`## Recent conversation context\n${truncateText(params.recentTurns, 2_400)}`);
+  }
+  sections.push(`## Triggering event\n${eventLines.join("\n")}`);
 
   const parsed = await completeWithTerminalTool<unknown>({
     llm: params.llm,
-    tool: SUBMIT_TASTE_UPDATES_TOOL,
+    tool: SUBMIT_ALIGNMENT_TOOL,
     request: {
       role: "tasteObserver",
       provider: roleCfg.provider,
       model: roleCfg.model,
       reasoning: roleCfg.reasoning,
       systemPrompt: buildTasteObserverPrompt(),
-      messages: [{ role: "user", content: userContent }],
+      messages: [{ role: "user", content: sections.join("\n\n") }],
     },
   });
 
+  const whisper = normalizeWhisper(parsed);
   const rawMutations = normalizeMutations(parsed, params.source);
   const mutations = await filterTransferableMutations(rawMutations, params.config, params.ctx);
   let updated: ShadowRubricEntry[];
@@ -697,6 +704,7 @@ async function runStatelessObserver(params: {
   return {
     skipped: false,
     classification,
+    ...(whisper ? { whisper } : {}),
     mutations,
     entries: updated,
   };
@@ -715,6 +723,8 @@ export async function observeUserCritique(
       docPath: params.docPath,
     },
     source: "chat_critique",
+    brief: params.brief,
+    recentTurns: params.recentTurns,
     config: params.config,
     llm: params.llm,
     ctx: params.ctx,
@@ -735,6 +745,8 @@ export async function observeManualIdeDiff(
       docPath: params.docPath,
     },
     source: "manual_ide_diff",
+    brief: params.brief,
+    recentTurns: params.recentTurns,
     config: params.config,
     llm: params.llm,
     ctx: params.ctx,
@@ -781,7 +793,7 @@ export async function filterShadowRubricForReviewer(
       for (const entry of active) {
         questions[entry.id] = {
           type: "choice",
-          instructions: `Rate how relevant the Shadow Rubric check "${entry.axis}" (${entry.targetSweetSpot}) is when reviewing this "${params.surface}" document.`,
+          instructions: `Rate how relevant the preference "${entry.title}" (${entry.rule}) is when reviewing this "${params.surface}" document.`,
           criteria: {
             high: "Directly applies to this document's surface, opening, or prose craft.",
             medium: "General craft check that may be helpful as a secondary signal.",

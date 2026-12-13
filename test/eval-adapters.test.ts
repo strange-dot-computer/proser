@@ -91,7 +91,7 @@ it("replays an append-only Fork prefix and judges real Fork and Fresh outputs by
 it("carries induced checks across Track B and exposes them to the Fresh Writer only in the ablation", async () => {
   const prompts: Record<string, string[]> = {};
   const observe = [
-    { kind: "add_hypothesis", entry: { id: "examples", axis: "Examples", lowPoleRejected: "Abstract descriptions", targetSweetSpot: shift } },
+    { kind: "add", entry: { id: "examples", title: "Examples", rule: shift } },
     { kind: "reinforce", id: "examples" },
   ];
   let observations = 0;

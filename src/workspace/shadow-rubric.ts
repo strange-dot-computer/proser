@@ -35,23 +35,19 @@ export function applyShadowMutations(
   }
 
   for (const mutation of mutations) {
-    if (mutation.kind === "add_hypothesis") {
+    if (mutation.kind === "add") {
       const { entry } = mutation;
-      const axis = normalize(entry.axis);
-      const low = normalize(entry.lowPoleRejected);
-      const high = normalize(entry.highPoleRejected);
-      if (!entry.id.trim() || !axis || !entry.targetSweetSpot.trim() || (!low && !high)) continue;
+      const title = normalize(entry.title);
+      const rule = entry.rule.trim();
+      if (!entry.id.trim() || !title || !rule) continue;
       const duplicate = [...next.values()].some((existing) =>
-        normalize(existing.axis) === axis ||
-        (low && high && normalize(existing.lowPoleRejected) === low &&
-          normalize(existing.highPoleRejected) === high),
+        normalize(existing.title) === title || normalize(existing.rule) === normalize(rule),
       );
       if (next.has(entry.id) || duplicate) continue;
-      const { lowPoleRejected, highPoleRejected, ...fields } = entry;
       recordEvidence({
-        ...fields,
-        ...(low && lowPoleRejected ? { lowPoleRejected: lowPoleRejected.trim() } : {}),
-        ...(high && highPoleRejected ? { highPoleRejected: highPoleRejected.trim() } : {}),
+        ...entry,
+        title: entry.title.trim(),
+        rule,
         status: "hypothesis",
         evidenceCount: 0,
         confidence: 0,
@@ -67,21 +63,18 @@ export function applyShadowMutations(
       case "reinforce":
         recordEvidence(entry);
         break;
-      case "narrow_axis": {
-        const pole = mutation.pole === "low" ? "lowPoleRejected" : "highPoleRejected";
-        const opposite = mutation.pole === "low" ? "highPoleRejected" : "lowPoleRejected";
-        const rejected = mutation.rejected.trim();
-        const targetSweetSpot = mutation.targetSweetSpot.trim();
-        if (entry[pole] || !entry[opposite] || !rejected || !targetSweetSpot ||
-            normalize(rejected) === normalize(entry[opposite])) break;
-        recordEvidence({ ...entry, [pole]: rejected, targetSweetSpot });
+      case "refine": {
+        const rule = mutation.rule.trim();
+        const title = mutation.title?.trim();
+        if (!rule) break;
+        recordEvidence({ ...entry, ...(title ? { title } : {}), rule });
         break;
       }
-      case "flag_conflict": {
-        const reason = mutation.reason.trim();
-        const conflicts = entry.conflicts ?? [];
-        if (reason && !conflicts.some((conflict) => normalize(conflict) === normalize(reason))) {
-          next.set(entry.id, { ...entry, conflicts: [...conflicts, reason], updatedAt });
+      case "note": {
+        const note = mutation.note.trim();
+        const notes = entry.notes ?? [];
+        if (note && !notes.some((existing) => normalize(existing) === normalize(note))) {
+          next.set(entry.id, { ...entry, notes: [...notes, note], updatedAt });
         }
         break;
       }
@@ -145,7 +138,7 @@ export function selectRelevantShadowChecks(
     let overlapBonus = 0;
     if (openingTokens.size > 0) {
       const entryTokens = tokenizeForOverlap(
-        `${entry.axis} ${entry.targetSweetSpot} ${entry.lowPoleRejected ?? ""} ${entry.highPoleRejected ?? ""}`,
+        `${entry.title} ${entry.rule} ${(entry.notes ?? []).join(" ")}`,
       );
       let hits = 0;
       for (const token of entryTokens) {
@@ -176,10 +169,8 @@ export function renderShadowRubricForReviewer(entries: readonly ShadowRubricEntr
   if (entries.length === 0) return "";
   return entries
     .flatMap((entry) => [
-      `- **${entry.axis}:** ${entry.targetSweetSpot}`,
-      ...(entry.lowPoleRejected ? [`  - Avoid: ${entry.lowPoleRejected}`] : []),
-      ...(entry.highPoleRejected ? [`  - Avoid: ${entry.highPoleRejected}`] : []),
-      ...(entry.conflicts ?? []).map((reason) => `  - Context note: ${reason}`),
+      `- **${entry.title}:** ${entry.rule}`,
+      ...(entry.notes ?? []).map((note) => `  - Context note: ${note}`),
     ])
     .join("\n");
 }
@@ -233,20 +224,18 @@ export function markShadowEntryPromoted(
 }
 
 export function renderShadowRubric(entries: readonly ShadowRubricEntry[]): string {
-  const sections = ["# Shadow Rubric"];
+  const sections = ["# Learned Editorial Preferences"];
   const active = selectActiveShadowChecks(entries);
   const hypotheses = entries.filter((entry) => entry.status === "hypothesis");
 
   for (const [title, checks] of [
-    ["Active scoring checks", active],
-    ["Hypotheses (watch only)", hypotheses],
+    ["Active preferences", active],
+    ["Observed once (watch)", hypotheses],
   ] as const) {
     if (!checks.length) continue;
     const lines = checks.flatMap((entry) => [
-      `- **${entry.axis}** (${entry.evidenceCount} evidence): ${entry.targetSweetSpot}`,
-      ...(entry.lowPoleRejected ? [`  - Low pole rejected: ${entry.lowPoleRejected}`] : []),
-      ...(entry.highPoleRejected ? [`  - High pole rejected: ${entry.highPoleRejected}`] : []),
-      ...(entry.conflicts ?? []).map((reason) => `  - Conflict: ${reason}`),
+      `- **${entry.title}** (${entry.evidenceCount} evidence): ${entry.rule}`,
+      ...(entry.notes ?? []).map((note) => `  - Note: ${note}`),
     ]);
     sections.push(`## ${title}\n\n${lines.join("\n")}`);
   }

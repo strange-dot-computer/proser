@@ -542,8 +542,35 @@ export function registerProserPiExtension(
   let repoRootOverride = defaultRepoRoot;
   let focusedDoc = defaultDoc;
   let paseoEnabledOverride = defaultPaseoEnabled;
+  let alignmentCoachEnabledOverride: boolean | undefined;
+  let displayWhispersOverride: boolean | undefined;
   let pendingRecalibration: { mode: RecalibrationMode; userNote?: string } | null = null;
   let lastRecalibrationSuggestion: string | null = null;
+
+  const extractRecentTurns = (ctx: PiExtensionContextLike, limit = 4): string | undefined => {
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    const lines: string[] = [];
+    for (const entry of branch) {
+      if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+      const msg = entry.message as { role?: unknown; content?: unknown };
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      const text =
+        typeof msg.content === "string"
+          ? msg.content.trim()
+          : Array.isArray(msg.content)
+            ? msg.content
+                .filter((b): b is { type: "text"; text: string } =>
+                  Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"))
+                .map((b) => b.text.trim())
+                .filter(Boolean)
+                .join("\n")
+            : "";
+      if (text) {
+        lines.push(`[${msg.role}]: ${text.slice(0, 500)}`);
+      }
+    }
+    return lines.length > 0 ? lines.slice(-limit).join("\n\n") : undefined;
+  };
 
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
     path.resolve(repoRootOverride ?? ctx.cwd);
@@ -894,55 +921,92 @@ export function registerProserPiExtension(
       typeof event?.prompt === "string" && event.prompt.trim()
         ? event.prompt.trim()
         : undefined;
-    if (userPrompt) {
-      const observedDoc = focusedResolved?.entry ?? docs.find((d) => d.writerTurnCount > 0);
-      const observedTarget = focusedResolved?.entry.target ?? (observedDoc && "path" in observedDoc ? observedDoc.path : undefined);
-      const observedSurface = focusedResolved?.entry.surface ?? observedDoc?.surface ?? "guide";
-      trackBackgroundObservation(
-        (async () => {
-          const priorDraftExcerpt = observedTarget
-            ? (await readTextIfExists(path.resolve(repoRoot, observedTarget)))?.slice(0, 2_400)
-            : undefined;
-          await observeUserCritique({
-            repoRoot,
-            userMessage: userPrompt,
-            priorDraftExcerpt,
-            surface: observedSurface,
-            docPath: observedTarget,
-            config,
-            llm: getLlm(ctx),
-            ctx,
-          });
-        })(),
-        "taste observation (user critique)",
-      );
-    }
+    const coachEnabled =
+      alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
+    const displayWhispers =
+      displayWhispersOverride ?? (config.alignmentCoach?.displayWhispers !== false);
+    const whispers: string[] = [];
 
-    const editedDoc =
-      (focusedResolved
-        ? docs.find((d) => d.slug === focusedResolved.slug && d.manualEditSinceLastWrite)
-        : undefined) ?? docs.find((d) => d.manualEditSinceLastWrite);
-    if (editedDoc) {
-      trackBackgroundObservation(
-        (async () => {
-          const diff = await captureManualIdeDiff(repoRoot, editedDoc.slug, editedDoc.path);
-          if (!diff) return;
+    if (coachEnabled) {
+      const recentTurns = extractRecentTurns(ctx);
+      const runCoachSafely = async <T>(fn: () => Promise<T>, label: string): Promise<T | undefined> => {
+        try {
+          return await fn();
+        } catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!message.includes("MissingModelConfigError") && !message.includes("Missing provider")) {
+            console.error(`[proser] ${label} failed: ${message}`);
+          }
+          return undefined;
+        }
+      };
+
+      if (userPrompt) {
+        const observedDoc = focusedResolved?.entry ?? docs.find((d) => d.writerTurnCount > 0);
+        const observedTarget = focusedResolved?.entry.target ?? (observedDoc && "path" in observedDoc ? observedDoc.path : undefined);
+        const observedSurface = focusedResolved?.entry.surface ?? observedDoc?.surface ?? "guide";
+        const observedPlanRel = focusedResolved
+          ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
+          : undefined;
+        const [priorDraftExcerpt, brief] = await Promise.all([
+          observedTarget
+            ? readTextIfExists(path.resolve(repoRoot, observedTarget)).then((t) => t?.slice(0, 2_400))
+            : Promise.resolve(undefined),
+          observedPlanRel
+            ? readTextIfExists(path.resolve(repoRoot, observedPlanRel)).then((t) => t ?? undefined)
+            : Promise.resolve(undefined),
+        ]);
+        const res = await runCoachSafely(
+          () =>
+            observeUserCritique({
+              repoRoot,
+              userMessage: userPrompt,
+              priorDraftExcerpt,
+              brief,
+              recentTurns,
+              surface: observedSurface,
+              docPath: observedTarget,
+              config,
+              llm: getLlm(ctx),
+              ctx,
+            }),
+          "alignment coach (user critique)",
+        );
+        if (res?.whisper) whispers.push(res.whisper);
+      }
+
+      const editedDoc =
+        (focusedResolved
+          ? docs.find((d) => d.slug === focusedResolved.slug && d.manualEditSinceLastWrite)
+          : undefined) ?? docs.find((d) => d.manualEditSinceLastWrite);
+      if (editedDoc) {
+        const diff = await captureManualIdeDiff(repoRoot, editedDoc.slug, editedDoc.path).catch(() => "");
+        if (diff) {
           const diffKey = `${repoRoot}:${editedDoc.slug}`;
           const diffHash = sha256(diff);
-          if (observedDiffHashes.get(diffKey) === diffHash) return;
-          observedDiffHashes.set(diffKey, diffHash);
-          await observeManualIdeDiff({
-            repoRoot,
-            unifiedDiff: diff,
-            surface: editedDoc.surface,
-            docPath: editedDoc.path,
-            config,
-            llm: getLlm(ctx),
-            ctx,
-          });
-        })(),
-        "taste observation (manual IDE diff)",
-      );
+          if (observedDiffHashes.get(diffKey) !== diffHash) {
+            observedDiffHashes.set(diffKey, diffHash);
+            const editedPlanPath = path.resolve(repoRoot, `.proser/plans/${editedDoc.slug}.plan.md`);
+            const brief = (await readTextIfExists(editedPlanPath)) ?? undefined;
+            const res = await runCoachSafely(
+              () =>
+                observeManualIdeDiff({
+                  repoRoot,
+                  unifiedDiff: diff,
+                  brief,
+                  recentTurns,
+                  surface: editedDoc.surface,
+                  docPath: editedDoc.path,
+                  config,
+                  llm: getLlm(ctx),
+                  ctx,
+                }),
+              "alignment coach (manual IDE diff)",
+            );
+            if (res?.whisper) whispers.push(res.whisper);
+          }
+        }
+      }
     }
 
     const availableModels = getAvailablePiModelIds(ctx);
@@ -1013,7 +1077,19 @@ export function registerProserPiExtension(
       workspaceSummary: summaryLines.join("\n"),
     });
 
-    return { systemPrompt };
+    return {
+      systemPrompt,
+      ...(whispers.length > 0
+        ? {
+            message: {
+              customType: "editorial_alignment",
+              content: `## Alignment note\n${whispers.join("\n\n")}`,
+              display: displayWhispers,
+              details: { source: "alignment_coach" },
+            },
+          }
+        : {}),
+    };
   });
 
   pi.registerTool({
@@ -1584,7 +1660,11 @@ export function registerProserPiExtension(
         const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
         const llm = getLlm(ctx);
 
-        const preWriteDiff = await captureManualIdeDiff(repoRoot, slug, entry.target).catch(() => "");
+        const coachEnabled =
+          alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
+        const preWriteDiff = coachEnabled
+          ? await captureManualIdeDiff(repoRoot, slug, entry.target).catch(() => "")
+          : "";
         if (preWriteDiff) {
           const diffKey = `${repoRoot}:${slug}`;
           const diffHash = sha256(preWriteDiff);
@@ -1600,7 +1680,7 @@ export function registerProserPiExtension(
                 llm,
                 ctx,
               }),
-              "taste observation (pre-write manual IDE diff)",
+              "alignment coach (pre-write manual IDE diff)",
             );
           }
         }
@@ -1625,12 +1705,28 @@ export function registerProserPiExtension(
         const useFreshLifecycle = routed === "fork_and_fresh" || explicitStrategy === "fresh_only" ||
           (routed === "fresh_only" && Boolean(fork)) || (state?.consecutiveTonalRevisions ?? 0) >= 2;
         const tonalCorrection = params.tonal_correction === true;
-        const freshInputs = { repoRoot, docSlug: slug, docConfig: entry, config, llm, peerDocs, tonalCorrection };
+        const background = typeof params.background === "string" ? params.background : undefined;
+        const writerConfig: ProserConfig =
+          target.paseoEnabled && config.investigator?.type !== "command"
+            ? { ...config, investigator: { ...config.investigator, type: "paseo" } }
+            : config;
+        const allowResearchTools = writerConfig.writer?.allowResearchTools !== false;
+        const freshInputs = {
+          repoRoot,
+          docSlug: slug,
+          docConfig: entry,
+          config: writerConfig,
+          llm,
+          peerDocs,
+          tonalCorrection,
+          allowResearchTools,
+          exec: options?.execOverride,
+        };
         const fresh = () => runZeroContextWriter({
           ...freshInputs,
           lifecycle: useFreshLifecycle ? section ? "fresh_section" : "fresh_doc" : lifecycle,
           anchored: params.anchored !== false, targetSection,
-          steerPrompt, background: typeof params.background === "string" ? params.background : undefined,
+          steerPrompt, background,
           dryRun: true,
         });
         const draftFork = async (): Promise<WriterRunResult> => {
@@ -1690,7 +1786,9 @@ export function registerProserPiExtension(
             const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
             const triage = (draft: string) =>
               classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
-            let winnerTriage;
+            let repairFindings: Array<{ quote?: string; detail: string; suggestion: string }> = [];
+            let skipRepair = false;
+
             if (pairwise && a?.status === "ok" && b?.status === "ok") {
               const [slopTriageA, slopTriageB] = await Promise.all([triage(a.after), triage(b.after)]);
               const review = await runPairwiseReviewer({
@@ -1698,39 +1796,42 @@ export function registerProserPiExtension(
                 telemetryA: analyzeProse(a.after, scanOptions), telemetryB: analyzeProse(b.after, scanOptions),
               });
               compiled = review.winner === "A" ? a : b;
-              winnerTriage = compiled === a ? slopTriageA : slopTriageB;
               verdicts.push(`Pairwise review: ${review.winner === "tie" ? "tie, fresh draft selected" : review.margin}.`);
-            }
-            if (gate) {
+              repairFindings = review.remainingDefects;
+            } else if (gate) {
               const telemetry = analyzeProse(compiled.after, scanOptions);
-              const slopTriage = pairwise ? winnerTriage : await triage(compiled.after);
-              const cleanSurgical = !bothDrafted && lifecycle === "continue" && compiled.lifecycle === "continue" &&
-                slopTriage && Object.values(slopTriage.scores).every((score) => score < 0.25) &&
+              const slopTriage = await triage(compiled.after);
+              skipRepair = !bothDrafted && lifecycle === "continue" && compiled.lifecycle === "continue" &&
+                Boolean(slopTriage) && Object.values(slopTriage!.scores).every((score) => score < 0.25) &&
                 telemetry.advisoryFlags.length === 0 &&
                 (await runStaticScan(repoRoot, entry.target, scanOptions, compiled.after)).lintIssues.length === 0;
               const review = await runEditorialCritic({
                 ...reviewInputs, draft: compiled.after, telemetry, slopTriage,
               });
               verdicts.push(`Pre-flight review: ${review.status}.`);
-              const passage = section ? compiled.passage?.replace(/\s+/g, " ") : undefined;
-              const findings = review.findings.filter(({ quote }) =>
-                !section || (quote && passage?.includes(quote.replace(/\s+/g, " "))),
-              ).slice(0, 2);
-              if (!cleanSurgical && review.status === "critique" && findings.length &&
-                  (config.review?.maxRepairPasses ?? 1) > 0) {
-                const repaired = await runZeroContextWriter({
-                  ...freshInputs, lifecycle: section ? "fresh_section" : "fresh_doc",
-                  targetSection: section, draftBase: compiled.after, dryRun: true,
-                  steerPrompt: findings.map(({ quote, detail, suggestion }) =>
-                    [quote, detail, suggestion].filter(Boolean).join("\n"),
-                  ).join("\n\n"),
-                });
-                if (repaired.status === "ok") {
-                  compiled = repaired;
-                  verdicts.push("Applied one targeted repair.");
-                } else {
-                  verdicts.push("Repair needs information.");
-                }
+              if (review.status === "critique") {
+                repairFindings = review.findings;
+              }
+            }
+
+            const passage = section ? compiled.passage?.replace(/\s+/g, " ") : undefined;
+            const findings = repairFindings.filter(({ quote }) =>
+              !section || (quote && passage?.includes(quote.replace(/\s+/g, " "))),
+            ).slice(0, 2);
+            if (!skipRepair && findings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0) {
+              const repaired = await runZeroContextWriter({
+                ...freshInputs, lifecycle: section ? "fresh_section" : "fresh_doc",
+                targetSection: section, draftBase: compiled.after, dryRun: true,
+                background,
+                steerPrompt: findings.map(({ quote, detail, suggestion }) =>
+                  [quote, detail, suggestion].filter(Boolean).join("\n"),
+                ).join("\n\n"),
+              });
+              if (repaired.status === "ok") {
+                compiled = repaired;
+                verdicts.push("Applied one targeted repair.");
+              } else {
+                verdicts.push("Repair needs information.");
               }
             }
           }
@@ -2136,9 +2237,36 @@ export function registerProserPiExtension(
     },
   });
 
+  pi.registerCommand("proser-coach", {
+    description:
+      "Toggle the Alignment Co-Agent and whisper visibility (/proser-coach [on|off|show|hide])",
+    async handler(args, ctx) {
+      const { config } = await resolveWorkspace(ctx);
+      const token = args.trim().toLowerCase();
+      if (token === "on" || token === "true") {
+        alignmentCoachEnabledOverride = true;
+      } else if (token === "off" || token === "false") {
+        alignmentCoachEnabledOverride = false;
+      } else if (token === "show") {
+        displayWhispersOverride = true;
+      } else if (token === "hide") {
+        displayWhispersOverride = false;
+      } else {
+        const current = alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
+        alignmentCoachEnabledOverride = !current;
+      }
+      const enabled = alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
+      const visible = displayWhispersOverride ?? (config.alignmentCoach?.displayWhispers !== false);
+      ctx.ui?.notify?.(
+        `Alignment Co-Agent is ${enabled ? "enabled" : "disabled"} (whispers ${visible ? "visible" : "hidden"}).`,
+        "info",
+      );
+    },
+  });
+
   pi.registerCommand("proser-taste", {
     description:
-      "Inspect, promote, or dismiss learned Shadow Rubric entries (/proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>])",
+      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>])",
     async handler(args, ctx) {
       const { repoRoot, config } = await resolveWorkspace(ctx);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -2148,21 +2276,16 @@ export function registerProserPiExtension(
         const entries = await loadShadowRubric(repoRoot);
         const ranked = listShadowRubricEntries(entries);
         if (ranked.length === 0) {
-          ctx.ui?.notify?.("Shadow Rubric is empty (no active or hypothesis entries).", "info");
+          ctx.ui?.notify?.("No learned editorial preferences yet.", "info");
           return;
         }
         const lines = ranked.map(({ entry, readyForPromotion }) => {
           const pct = Math.round(entry.confidence * 100);
           const badge = readyForPromotion ? " [ready to promote]" : "";
-          const poles = [
-            entry.lowPoleRejected ? `low-rejected="${entry.lowPoleRejected}"` : "",
-            entry.highPoleRejected ? `high-rejected="${entry.highPoleRejected}"` : "",
-          ]
-            .filter(Boolean)
-            .join("; ");
-          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${badge}: ${entry.axis} -> ${entry.targetSweetSpot}${poles ? ` [${poles}]` : ""}`;
+          const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
+          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${badge}: ${entry.title} -> ${entry.rule}${notes}`;
         });
-        ctx.ui?.notify?.(`Shadow Rubric (${ranked.length}):\n${lines.join("\n")}`, "info");
+        ctx.ui?.notify?.(`Learned editorial preferences (${ranked.length}):\n${lines.join("\n")}`, "info");
         return;
       }
 
@@ -2175,11 +2298,11 @@ export function registerProserPiExtension(
         const entries = await loadShadowRubric(repoRoot);
         const { entries: next, removed } = dismissShadowEntry(entries, id);
         if (!removed) {
-          ctx.ui?.notify?.(`Shadow Rubric entry not found: ${id}`, "warning");
+          ctx.ui?.notify?.(`Preference not found: ${id}`, "warning");
           return;
         }
         await saveShadowRubric(repoRoot, next);
-        ctx.ui?.notify?.(`Dismissed Shadow Rubric entry "${removed.id}" (${removed.axis}).`, "info");
+        ctx.ui?.notify?.(`Dismissed preference "${removed.id}" (${removed.title}).`, "info");
         return;
       }
 
@@ -2196,16 +2319,16 @@ export function registerProserPiExtension(
         const entries = await loadShadowRubric(repoRoot);
         const target = entries.find((entry) => entry.id === id);
         if (!target) {
-          ctx.ui?.notify?.(`Shadow Rubric entry not found: ${id}`, "warning");
+          ctx.ui?.notify?.(`Preference not found: ${id}`, "warning");
           return;
         }
         if (target.status === "promoted") {
-          ctx.ui?.notify?.(`Shadow Rubric entry "${id}" is already promoted.`, "info");
+          ctx.ui?.notify?.(`Preference "${id}" is already promoted.`, "info");
           return;
         }
         if (target.evidenceCount < 2 && !force) {
           ctx.ui?.notify?.(
-            `Shadow Rubric entry "${id}" only has ${target.evidenceCount} evidence (needs >= 2 to be cross-verified). Pass --force to promote anyway.`,
+            `Preference "${id}" only has ${target.evidenceCount} evidence (needs >= 2 to be corroborated). Pass --force to promote anyway.`,
             "warning",
           );
           return;
@@ -2227,14 +2350,14 @@ export function registerProserPiExtension(
           }
           relativeFile = `exemplars/${surface}.md`;
           const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const snippet = `## ${target.axis}\n\n${target.targetSweetSpot}`;
+          const snippet = `## ${target.title}\n\n${target.rule}`;
           nextContent = existing?.trim()
             ? `${existing.trimEnd()}\n\n${snippet}`
             : `# ${surface} voice exemplars\n\n${snippet}`;
         } else {
           relativeFile = "TASTE.md";
           const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const principleLine = `- **${target.axis}:** ${target.targetSweetSpot}`;
+          const principleLine = `- **${target.title}:** ${target.rule}`;
           nextContent = existing?.trim()
             ? `${existing.trimEnd()}\n${principleLine}`
             : `# Taste\n\n${principleLine}`;
@@ -2254,7 +2377,7 @@ export function registerProserPiExtension(
         const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
         await saveShadowRubric(repoRoot, nextEntries);
         ctx.ui?.notify?.(
-          `Promoted "${target.id}" (${target.axis}) to ${writeResult.absolutePath}.`,
+          `Promoted "${target.id}" (${target.title}) to ${writeResult.absolutePath}.`,
           "info",
         );
         return;

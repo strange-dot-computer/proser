@@ -125,7 +125,7 @@ export function buildWriterPrompt(
     tasteGuide?: string | null;
     writerGuide?: string | null;
     surfaceGuide?: string | null;
-    allowCodeRead?: boolean;
+    allowResearchTools?: boolean;
     targetSection?: string;
   },
 ): string {
@@ -159,8 +159,8 @@ export function buildWriterPrompt(
 
   styleSections.push(SENTENCE_CRAFT_PASS);
 
-  const codeReadRule = options?.allowCodeRead
-    ? "- You have read-only repository tools for targeted factual spot-checks when needed; keep lookups brief and keep prose focused on the reader."
+  const codeReadRule = options?.allowResearchTools
+    ? "- Use `read_doc` freely to read neighboring documentation files in full whenever their summaries are not enough for accurate terminology, continuity, or links. Use `investigate_code` (up to 3 calls) when a concrete codebase fact, command, default, or runnable snippet is missing from your brief."
     : "- Rely strictly on verified facts, commands, defaults, links, and snippets from the supplied brief, background, current document, and neighbor docs. Never invent unverified behavior, URLs, or examples.";
 
   return `You are a technical writer drafting a "${surface}" document.

@@ -13,6 +13,7 @@ import type {
   DocConfig,
   LlmClient,
   LlmMessage,
+  LlmToolDefinition,
   PeerDocManifest,
   ProserConfig,
   WriterGap,
@@ -32,12 +33,46 @@ import {
   selectActiveShadowChecks,
 } from "../workspace/shadow-rubric.js";
 import { loadState, saveState } from "../workspace/state.js";
+import { runInvestigator, type CommandExecutor } from "./investigator.js";
 import { buildWriterPrompt } from "./prompts.js";
-import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
 
-const MAX_WRITER_TOOL_STEPS = 4;
+const MAX_WRITER_TOOL_STEPS = 16;
+const MAX_WRITER_INVESTIGATIONS = 3;
 const PEER_SUMMARY_LIMIT = 180;
 const sentenceSegmenter = new Intl.Segmenter("en", { granularity: "sentence" });
+
+const WRITER_RESEARCH_TOOLS: LlmToolDefinition[] = [
+  {
+    name: "read_doc",
+    description:
+      "Read any markdown documentation file in the repository in full (for example, a neighboring guide or README listed in Related documents).",
+    parameters: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Repo-relative path to a markdown file (e.g. docs/quickstart.md).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "investigate_code",
+    description:
+      "Ask a read-only codebase research subagent a targeted factual question when a concrete command, flag, default, behavior, or code snippet is missing from your brief (limited to 3 calls per pass).",
+    parameters: {
+      type: "object",
+      properties: {
+        question: {
+          type: "string",
+          description: "Specific factual question to verify against the repository.",
+        },
+      },
+      required: ["question"],
+    },
+  },
+];
 
 function stripOuterMarkdownFence(text: string): string {
   const trimmed = text.trim();
@@ -234,6 +269,8 @@ export async function runZeroContextWriter(params: {
   dryRun?: boolean;
   draftBase?: string;
   shadowRubricInWriter?: boolean;
+  allowResearchTools?: boolean;
+  exec?: CommandExecutor;
   llm: LlmClient;
 }): Promise<WriterRunResult> {
   const roleCfg = resolveRoleConfig(params.config, "writer");
@@ -288,8 +325,9 @@ export async function runZeroContextWriter(params: {
     effectiveLifecycle = "fresh_doc";
   }
 
-  const allowCodeRead = !params.dryRun && Boolean(params.config.writer?.allowCodeRead);
-  const tools = allowCodeRead ? READ_ONLY_REPO_TOOLS : [];
+  const allowResearchTools =
+    params.allowResearchTools ?? Boolean(params.config.writer?.allowResearchTools);
+  const tools = allowResearchTools ? WRITER_RESEARCH_TOOLS : [];
 
   const anchored = params.anchored ?? true;
   let allMessages: LlmMessage[];
@@ -390,7 +428,7 @@ export async function runZeroContextWriter(params: {
     tasteGuide: guides.taste,
     writerGuide: guides.writer,
     surfaceGuide: guides.surface,
-    allowCodeRead,
+    allowResearchTools,
     targetSection: params.targetSection,
   });
 
@@ -398,12 +436,13 @@ export async function runZeroContextWriter(params: {
     const entries = selectActiveShadowChecks(await loadShadowRubric(params.repoRoot));
     if (entries.length > 0) {
       systemPrompt += "\n\n## Style targets\n" +
-        entries.map((entry) => `- ${entry.targetSweetSpot}`).join("\n");
+        entries.map((entry) => `- ${entry.rule}`).join("\n");
     }
   }
 
   let finalText = "";
-  const maxSteps = allowCodeRead ? MAX_WRITER_TOOL_STEPS : 1;
+  const maxSteps = allowResearchTools ? MAX_WRITER_TOOL_STEPS : 1;
+  let investigationCount = 0;
 
   for (let step = 0; step < maxSteps; step++) {
     const response = await params.llm.complete({
@@ -416,7 +455,7 @@ export async function runZeroContextWriter(params: {
       tools,
     });
 
-    if (!allowCodeRead || response.toolCalls.length === 0) {
+    if (!allowResearchTools || response.toolCalls.length === 0) {
       finalText = response.text;
       const assistantMsg: LlmMessage = {
         role: "assistant",
@@ -440,12 +479,45 @@ export async function runZeroContextWriter(params: {
       let content: string;
       let isError = false;
       try {
-        const rawPath = tc.name === "read_file" ? tc.arguments.path : tc.arguments.directory;
-        const requestedPath = path.resolve(params.repoRoot, String(rawPath ?? ""));
-        if (await isShadowRubricPath(params.repoRoot, requestedPath, tc.name !== "read_file")) {
-          throw new Error("This path is outside Writer context.");
+        if (tc.name === "read_doc") {
+          const rawPath = String(tc.arguments.path ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+          if (!rawPath) throw new Error("read_doc requires a non-empty repo-relative path.");
+          const resolvedRoot = path.resolve(params.repoRoot);
+          const requestedPath = path.resolve(resolvedRoot, rawPath);
+          if (requestedPath !== resolvedRoot && !requestedPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+            throw new Error(`Path "${rawPath}" is outside the repository root.`);
+          }
+          if (!/\.(md|mdx|txt|rst|adoc)$/i.test(requestedPath)) {
+            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use investigate_code for codebase questions.`);
+          }
+          if (await isShadowRubricPath(params.repoRoot, requestedPath)) {
+            throw new Error("This path is outside Writer context.");
+          }
+          const docText = await readTextIfExists(requestedPath);
+          if (docText === null) throw new Error(`Document not found: ${rawPath}`);
+          content = docText;
+        } else if (tc.name === "investigate_code") {
+          if (investigationCount >= MAX_WRITER_INVESTIGATIONS) {
+            throw new Error(
+              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} investigate_code calls for this pass. Draft with the facts gathered or report blocking gaps via proser-needs-info.`,
+            );
+          }
+          const question = String(tc.arguments.question ?? "").trim();
+          if (!question) throw new Error("investigate_code requires a non-empty question.");
+          investigationCount++;
+          const card = await runInvestigator({
+            repoRoot: params.repoRoot,
+            docSlug: params.docSlug,
+            question,
+            config: params.config,
+            scan: null,
+            llm: params.llm,
+            exec: params.exec,
+          });
+          content = JSON.stringify(card, null, 2);
+        } else {
+          throw new Error(`Unknown writer tool: ${tc.name}`);
         }
-        content = await executeReadOnlyRepoTool(params.repoRoot, tc.name, tc.arguments);
       } catch (err: unknown) {
         isError = true;
         content = `Error: ${err instanceof Error ? err.message : String(err)}`;

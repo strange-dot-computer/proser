@@ -246,8 +246,8 @@ describe("Proser interactive Pi extension", () => {
       },
     };
     await writeFile(path.join(repo, ".proser", "shadow-rubric.json"), JSON.stringify([{
-      id: "voice", axis: "voice", status: "active", evidenceCount: 3, confidence: 1,
-      targetSweetSpot: "REVIEWER_ONLY_TOKEN", updatedAt: "2026-12-12",
+      id: "voice", title: "Voice", status: "active", evidenceCount: 3, confidence: 1,
+      rule: "REVIEWER_ONLY_TOKEN", updatedAt: "2026-12-12",
     }]));
     registerProserPiExtension(h.fakePi, {
       defaultDoc: "README.md",
@@ -268,7 +268,7 @@ describe("Proser interactive Pi extension", () => {
     });
     await h.handlers.get("context_with_system")![0]({ messages: prefix }, ctx);
     await h.tools.get("draft_doc").execute("dispatch", {
-      lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN",
+      lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN", background: "FACT_BACKGROUND_TOKEN",
     }, undefined, undefined, ctx);
     expect(forkCalls).toHaveLength(1);
     expect(forkCalls[0].messages.slice(0, -1)).toEqual([
@@ -279,13 +279,116 @@ describe("Proser interactive Pi extension", () => {
     expect(prefix).toHaveLength(2);
     expect(h.entries).toEqual([]);
     expect(requests.map((req) => req.role)).toEqual(["writer", "critic", "writer"]);
+    expect((requests[0].tools ?? []).map((t) => t.name)).toEqual(["read_doc", "investigate_code"]);
     expect(requests[1].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
     expect(JSON.stringify(requests[1])).not.toContain("INITIAL_STEER_TOKEN");
     const repair = JSON.stringify(requests[2]);
     expect(repair).toContain("Name the CLI directly.");
+    expect(repair).toContain("FACT_BACKGROUND_TOKEN");
     expect(repair).not.toContain("REVIEWER_ONLY_TOKEN");
     expect(repair).not.toContain("INITIAL_STEER_TOKEN");
     expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+  });
+
+  it("allows Writer unlimited read_doc calls and caps investigate_code at 3 calls, and skips redundant post-pairwise critic", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(path.join(repo, "peer1.md"), "# Peer 1\n\nPEER_ONE_DETAIL.\n", "utf8");
+    await writeFile(path.join(repo, "peer2.md"), "# Peer 2\n\nPEER_TWO_DETAIL.\n", "utf8");
+    const h = createHarness();
+    const calls: LlmRequest[] = [];
+    let writerStep = 0;
+
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          calls.push(req);
+          if (req.role === "researcher") {
+            return {
+              text: "",
+              toolCalls: [{
+                id: "sub-fact",
+                name: "submit_fact_card",
+                arguments: { id: "f1", question: "q", answer: "Verified fact.", provenance: ["src/index.ts"] },
+              }],
+              stopReason: "toolUse",
+            };
+          }
+          if (req.role === "writer") {
+            writerStep++;
+            if (writerStep === 1) {
+              return {
+                text: "",
+                toolCalls: [
+                  { id: "r1", name: "read_doc", arguments: { path: "peer1.md" } },
+                  { id: "r2", name: "read_doc", arguments: { path: "peer2.md" } },
+                  { id: "i1", name: "investigate_code", arguments: { question: "Q1" } },
+                  { id: "i2", name: "investigate_code", arguments: { question: "Q2" } },
+                  { id: "i3", name: "investigate_code", arguments: { question: "Q3" } },
+                  { id: "i4", name: "investigate_code", arguments: { question: "Q4 over cap" } },
+                ],
+                stopReason: "toolUse",
+              };
+            }
+            return { text: "# Demo\n\nFresh grounded draft.\n", toolCalls: [], stopReason: "stop" };
+          }
+          // Pairwise review passes (2 parallel calls, zero extra single-draft critic call)
+          return {
+            text: "",
+            toolCalls: [{
+              id: "pw",
+              name: "submit_pairwise_review",
+              arguments: {
+                margin: "B+",
+                pillars: { altitude: "B+", voice_anti_slop: "tie", grounding: "B+", concision: "tie" },
+                rationale: "Fresh draft is grounded.",
+                remainingDefects: [],
+              },
+            }],
+            stopReason: "toolUse",
+          };
+        },
+      },
+    });
+
+    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const ctx = {
+      ...h.makeCtx(repo),
+      model,
+      getSystemPrompt: () => "Curator",
+      modelRegistry: {
+        find: () => undefined,
+        streamSimple: () => ({
+          result: async () => ({
+            stopReason: "stop" as const,
+            content: [{ type: "text" as const, text: "# Demo\n\nFork draft." }],
+          }),
+        }),
+      },
+    };
+    await h.handlers.get("context_with_system")![0]({
+      messages: [
+        { role: "system", content: "Curator", timestamp: 1 },
+        { role: "user", content: [{ type: "text", text: "Draft README." }], timestamp: 2 },
+      ],
+    }, ctx);
+
+    await h.tools.get("draft_doc").execute("pw-run", {
+      lifecycle: "fresh_doc",
+      steer_prompt: "Write a grounded README.",
+    }, undefined, undefined, ctx);
+
+    // Second writer turn saw both peer docs and the 4th investigate_code call hit the 3-call cap
+    const writerFollowUp = calls.filter((c) => c.role === "writer")[1];
+    const toolResults = writerFollowUp.messages.filter((m) => m.role === "toolResult");
+    expect(toolResults.some((m) => m.content.includes("PEER_ONE_DETAIL"))).toBe(true);
+    expect(toolResults.some((m) => m.content.includes("PEER_TWO_DETAIL"))).toBe(true);
+    expect(toolResults.filter((m) => m.toolName === "investigate_code" && !m.isError)).toHaveLength(3);
+    expect(toolResults.filter((m) => m.toolName === "investigate_code" && m.isError)).toHaveLength(1);
+
+    // Exactly 2 critic calls (the forward + swapped pairwise passes); no redundant 3rd single-draft critic
+    expect(calls.filter((c) => c.role === "critic")).toHaveLength(2);
   });
 
   it("saves one Fork and two fresh opening variants without publishing a draft", async () => {
@@ -1058,11 +1161,9 @@ describe("Proser interactive Pi extension", () => {
     await saveShadowRubric(repo, [
       {
         id: "opening-register",
-        axis: "Opening register",
+        title: "Opening register",
         status: "active",
-        lowPoleRejected: "Clipped staccato fragments",
-        highPoleRejected: "Throat-clearing essay preamble",
-        targetSweetSpot: "Open directly on the reader's concrete job in connected prose.",
+        rule: "Open directly on the reader's concrete job in connected prose.",
         source: "chat_critique",
         evidenceCount: 3,
         confidence: 0.75,
@@ -1071,10 +1172,9 @@ describe("Proser interactive Pi extension", () => {
       },
       {
         id: "caveat-restraint",
-        axis: "Caveat restraint",
+        title: "Caveat restraint",
         status: "active",
-        highPoleRejected: "Bolted-on security disclaimers in quickstarts",
-        targetSweetSpot: "Keep quickstarts focused on the happy path and link out to hardening guides.",
+        rule: "Keep quickstarts focused on the happy path and link out to hardening guides.",
         source: "manual_ide_diff",
         evidenceCount: 2,
         confidence: 2 / 3,
@@ -1083,10 +1183,9 @@ describe("Proser interactive Pi extension", () => {
       },
       {
         id: "em-dash-unsafe",
-        axis: "Cadence",
+        title: "Cadence",
         status: "active",
-        highPoleRejected: "Run-on sentences",
-        targetSweetSpot: "Use short clauses \u2014 when helpful.",
+        rule: "Use short clauses \u2014 when helpful.",
         source: "chat_critique",
         evidenceCount: 2,
         confidence: 2 / 3,
@@ -1094,10 +1193,9 @@ describe("Proser interactive Pi extension", () => {
       },
       {
         id: "single-sample",
-        axis: "Verbosity",
+        title: "Verbosity",
         status: "hypothesis",
-        highPoleRejected: "Padded paragraphs",
-        targetSweetSpot: "Trim filler words.",
+        rule: "Trim filler words.",
         source: "chat_critique",
         evidenceCount: 1,
         confidence: 0.5,
@@ -1144,14 +1242,14 @@ describe("Proser interactive Pi extension", () => {
     expect(exemplarFile).toContain("Keep quickstarts focused on the happy path");
     expect((await loadShadowRubric(repo)).find((e) => e.id === "caveat-restraint")?.status).toBe("promoted");
 
-    // dismiss removes false-positive entry from shadow-rubric.json
+    // dismiss removes false-positive entry
     await tasteCmd.handler("dismiss single-sample", ctx);
-    expect(h.notices.at(-1)).toContain('Dismissed Shadow Rubric entry "single-sample"');
+    expect(h.notices.at(-1)).toContain('Dismissed preference "single-sample"');
     const finalEntries = await loadShadowRubric(repo);
     expect(finalEntries.find((e) => e.id === "single-sample")).toBeUndefined();
   });
 
-  it("runs async TasteObserver non-blockingly on before_agent_start and feeds filtered Shadow Rubric to critique_doc", async () => {
+  it("attaches whispered alignment notes on before_agent_start, respects /proser-coach toggle, and feeds filtered preferences to critique_doc", async () => {
     const repo = await makeTempRepo();
     const llmRequests: LlmRequest[] = [];
 
@@ -1160,21 +1258,25 @@ describe("Proser interactive Pi extension", () => {
         llmRequests.push(req);
         if (req.role === "tasteObserver") {
           return {
-            text: JSON.stringify({
-              mutations: [
-                {
-                  kind: "add_hypothesis",
-                  entry: {
-                    id: "direct-opening",
-                    axis: "Direct opening",
-                    highPoleRejected: "Essayistic preamble",
-                    targetSweetSpot: "Lead with the concrete job immediately.",
+            text: "",
+            toolCalls: [{
+              id: "align-1",
+              name: "submit_alignment",
+              arguments: {
+                whisper: "Lead with what the tool does directly; do not swing into choppy fragments.",
+                mutations: [
+                  {
+                    kind: "add",
+                    entry: {
+                      id: "direct-opening",
+                      title: "Direct opening",
+                      rule: "Lead with the concrete job immediately in connected prose.",
+                    },
                   },
-                },
-              ],
-            }),
-            toolCalls: [],
-            stopReason: "stop",
+                ],
+              },
+            }],
+            stopReason: "toolUse",
           };
         }
         return {
@@ -1203,25 +1305,45 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(beforeOut.systemPrompt).toContain("Editorial Curator");
+    expect(beforeOut.message).toMatchObject({
+      customType: "editorial_alignment",
+      display: true,
+    });
+    expect(beforeOut.message.content).toContain("Lead with what the tool does directly");
 
-    await vi.waitFor(async () => {
-      const observed = await loadShadowRubric(repo);
-      expect(observed.find((e) => e.id === "direct-opening")).toMatchObject({
-        axis: "Direct opening",
-        status: "hypothesis",
-        evidenceCount: 1,
-      });
+    const observed = await loadShadowRubric(repo);
+    expect(observed.find((e) => e.id === "direct-opening")).toMatchObject({
+      title: "Direct opening",
+      status: "hypothesis",
+      evidenceCount: 1,
     });
 
-    // Seed 10 active entries and confirm critique_doc caps Shadow Rubric to 8 entries
+    // Disabling via /proser-coach off skips the Alignment Co-Agent completely
+    await h.commands.get("proser-coach").handler("off", ctx);
+    const beforeOff = await h.handlers.get("before_agent_start")![0](
+      { prompt: "This opening is still way too essayistic." },
+      ctx,
+    );
+    expect(beforeOff.message).toBeUndefined();
+    expect(llmRequests.filter((r) => r.role === "tasteObserver")).toHaveLength(1);
+
+    // Re-enable with hidden whispers
+    await h.commands.get("proser-coach").handler("on", ctx);
+    await h.commands.get("proser-coach").handler("hide", ctx);
+    const beforeHidden = await h.handlers.get("before_agent_start")![0](
+      { prompt: "Still too essayistic." },
+      ctx,
+    );
+    expect(beforeHidden.message?.display).toBe(false);
+
+    // Seed 10 active entries and confirm critique_doc caps preferences to 8 entries
     await saveShadowRubric(
       repo,
       Array.from({ length: 10 }, (_, idx) => ({
         id: `active-${idx}`,
-        axis: `Active Check ${idx}`,
+        title: `Active Check ${idx}`,
+        rule: `Good target ${idx}`,
         status: "active" as const,
-        highPoleRejected: `Bad ${idx}`,
-        targetSweetSpot: `Good target ${idx}`,
         source: "chat_critique" as const,
         evidenceCount: idx + 2,
         confidence: (idx + 2) / (idx + 3),
