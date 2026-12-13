@@ -25,8 +25,9 @@ Compare **multiple** existing docs across different surfaces (such as README, co
 - Keep each file concise, specific, and scannable (roughly 20 to 50 lines each).`;
 
 const GROUNDING_RULES = `Grounding and synthesis rules:
-- Inspect the repository's directory-grouped markdown inventory, existing docs, site navigation or config, internal briefs or plans, README, AGENTS.md (when present), and top-level layout before writing.
-- In \`submit_workspace_guides\`, optionally return \`documents\` (the authored documentation targets with repo-relative \`target\`, optional \`slug\`, \`surface\`, and bound \`plan\`) and \`scan\` (\`include\`/\`exclude\` globs such as excluding archival, research, or benchmark folders). Only include real repo-relative markdown paths present in the workspace.
+- Inspect the repository's directory-grouped markdown inventory, site navigation or config files, internal briefs or plans, README, AGENTS.md (when present), and top-level layout before writing.
+- Synthesize only the guide files listed in \`requested\` (if \`requested\` is empty, omit guide fields and return only \`documents\` and \`scan\`).
+- In \`submit_workspace_guides\`, return \`documents\` for the authored documentation targets (including monorepo site docs such as \`packages/<site>/src/content/documentation/*.md\` and package references) with clean short \`slug\`s, repo-relative \`target\`, \`surface\`, and 1-to-1 bound \`plan\` paths whenever in-repo briefs exist. Exclude archival, research, transcript, and point-in-time benchmark folders from \`documents\` and add their globs to \`scan.exclude\`. Only emit real repo-relative markdown paths present in the workspace.
 - Ground every claim in inspected files. When evidence is thin or ambiguous, state the uncertainty briefly or omit the claim rather than padding with generic advice.
 - Preserve existing human-edited rules when updating an existing \`.proser/\` guide; integrate new findings cleanly instead of appending contradicting notes.
 - Omit Unicode em dashes everywhere.`;

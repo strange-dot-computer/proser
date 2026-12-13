@@ -282,12 +282,12 @@ function buildGeneratorSystemPrompt(
 ): string {
   const sections = [
     `You are a technical writer generating ${count} genuinely distinct candidate wording options for a "${surface}" passage.`,
-    "Keep every option scoped strictly to the requested passage (tagline, heading, opening, or paragraph). Do not write a full document unless asked.",
+    "Keep every option scoped strictly to the requested passage (tagline, heading, opening, or paragraph). Vary structure, rhythm, and entry angle across options rather than swapping synonyms. Do not write a full document unless asked.",
     "Omit Unicode em dashes everywhere.",
   ];
   if (hasProposals) {
     sections.push(
-      "Existing draft proposals are supplied ONLY as clues to intended meaning. Do NOT lightly paraphrase them: produce meaningfully different angles, structures, and openings that compete on merit.",
+      "Existing draft proposals are supplied ONLY as clues to intended meaning. Do NOT lightly paraphrase them: produce meaningfully different angles, openings, and sentence structures that compete on merit.",
     );
   }
   if (guides.product) sections.push(`## Product context\n${guides.product}`);
@@ -376,19 +376,20 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
   ]);
 
   // Preserve every non-empty editorial proposal intact (deduplicated).
-  const editorialProposals: CandidateOption[] = [];
+  const rawProposals: string[] = [];
   const seenTexts = new Set<string>();
   for (const raw of params.proposals ?? []) {
     if (typeof raw !== "string") continue;
     const text = raw.trim();
     if (!text || seenTexts.has(text)) continue;
     seenTexts.add(text);
-    editorialProposals.push({
-      source: "editorial_proposal",
-      angle: editorialProposals.length === 0 ? "Editorial proposal" : `Editorial proposal ${editorialProposals.length + 1}`,
-      text,
-    });
+    rawProposals.push(text);
   }
+  const editorialProposals: CandidateOption[] = rawProposals.map((text, idx) => ({
+    source: "editorial_proposal",
+    angle: rawProposals.length === 1 ? "Editorial proposal" : `Editorial proposal ${idx + 1}`,
+    text,
+  }));
 
   const sharedContextBlocks: string[] = [`Goal: ${goal}`];
   if (resolvedTarget) {
@@ -574,18 +575,21 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
       }),
     ]);
 
-    const fwdWinner = normalizePairwiseWinner(
-      forwardPass.winner,
-      normalizePillars(forwardPass.scoresA),
-      normalizePillars(forwardPass.scoresB),
-    );
+    const fwdScoresA = normalizePillars(forwardPass.scoresA);
+    const fwdScoresB = normalizePillars(forwardPass.scoresB);
+    const swpScoresA = normalizePillars(swappedPass.scoresA);
+    const swpScoresB = normalizePillars(swappedPass.scoresB);
+    const fwdWinner = normalizePairwiseWinner(forwardPass.winner, fwdScoresA, fwdScoresB);
     const swpWinner = invertWinner(
-      normalizePairwiseWinner(
-        swappedPass.winner,
-        normalizePillars(swappedPass.scoresA),
-        normalizePillars(swappedPass.scoresB),
-      ),
+      normalizePairwiseWinner(swappedPass.winner, swpScoresA, swpScoresB),
     );
+
+    const avgFinalistPillars = (a: ReviewerPillarScores, b: ReviewerPillarScores): ReviewerPillarScores => ({
+      altitude: clampTier((a.altitude + b.altitude) / 2),
+      voice_anti_slop: clampTier((a.voice_anti_slop + b.voice_anti_slop) / 2),
+      grounding: clampTier((a.grounding + b.grounding) / 2),
+      concision: clampTier((a.concision + b.concision) / 2),
+    });
 
     const fwdRationale =
       typeof forwardPass.rationale === "string" ? forwardPass.rationale.trim() : "";
@@ -604,6 +608,10 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
         ? `Position-swapped finalist check disagreed [close call]. ${joined}`
         : "Position-swapped finalist check disagreed [close call].";
     } else {
+      first.pillars = avgFinalistPillars(fwdScoresA, swpScoresB);
+      first.average = averagePillars(first.pillars);
+      second.pillars = avgFinalistPillars(fwdScoresB, swpScoresA);
+      second.average = averagePillars(second.pillars);
       if (fwdWinner === "B") {
         [rankedEntries[0], rankedEntries[1]] = [rankedEntries[1]!, rankedEntries[0]!];
       } else if (fwdWinner === "tie") {

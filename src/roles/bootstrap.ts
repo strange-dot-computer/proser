@@ -296,9 +296,10 @@ export async function bootstrapWorkspace(params: {
       ...(readme ? [readme] : []), "AGENTS.md", ...configFiles.slice(0, 14),
       ...[...plans.keys()].slice(0, 12), ...targets.slice(0, 24),
     ])];
+    const configFileSet = new Set(configFiles);
     const evidence = await Promise.all(evidenceFiles.map(async (file) => ({
       path: file,
-      content: (await readEvidence(repoRoot, file))?.slice(0, file === readme ? 16_000 : 4_000),
+      content: (await readEvidence(repoRoot, file))?.slice(0, file === readme || configFileSet.has(file) ? 16_000 : 4_000),
     })));
     const role = resolveRoleConfig(config, "planner");
     const response = await completeWithTerminalTool<RawBootstrapResponse>({

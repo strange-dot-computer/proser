@@ -2973,7 +2973,7 @@ export function registerProserPiExtension(
     name: "explore_wording",
     label: "Explore Wording",
     description:
-      "Read-only, passage-scoped wording workshop that benchmarks Editorial proposals blindly alongside cold challengers without writing to disk.",
+      "Read-only, passage-scoped wording workshop safe to call during alignment or brainstorming. Optionally pass your own drafted proposals (and optional doc/section or freeform context); generates cold challengers, scores and ranks all options blindly, and returns tradeoffs without modifying any files.",
     parameters: {
       type: "object",
       properties: {
