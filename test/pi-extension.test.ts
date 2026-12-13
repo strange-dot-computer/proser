@@ -1982,14 +1982,27 @@ describe("Proser interactive Pi extension", () => {
     expect(coachPrompts[0]).toContain("[grounded-headings] favored Candidate 1");
     expect(beforeOut.message?.content).toContain("grounded-headings");
 
-    // manage_taste lists, promotes grounded-headings into .proser/TASTE.md, and dismisses drop-me
+    // manage_taste lists, previews generalized wording, promotes grounded-headings into .proser/TASTE.md, and dismisses drop-me
     const listed = await h.tools.get("manage_taste").execute("mt-1", { action: "list" }, undefined, undefined, ctx);
     expect(listed.content[0].text).toContain("grounded-headings");
     expect(listed.content[0].text).toContain("[ready to propose]");
 
+    const previewed = await h.tools.get("manage_taste").execute(
+      "mt-preview",
+      { action: "preview_promote", id: "grounded-headings" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(previewed.details.status).toBe("preview");
+
     const promoted = await h.tools.get("manage_taste").execute(
       "mt-2",
-      { action: "promote", id: "grounded-headings" },
+      {
+        action: "promote",
+        id: "grounded-headings",
+        override_rule: "Use plain engineering headings instead of snappy slogans.",
+      },
       undefined,
       undefined,
       ctx,

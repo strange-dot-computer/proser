@@ -212,8 +212,12 @@ export function renderShadowRubricForReviewer(entries: readonly ShadowRubricEntr
   return entries
     .flatMap((entry) => {
       const tag = entry.status === "hypothesis" ? " (tentative)" : "";
+      const ruleLines = entry.rule.trim().split(/\r?\n/);
+      const firstLine = ruleLines[0] ?? "";
+      const restLines = ruleLines.slice(1).map((line) => (line.trim() ? `  ${line}` : ""));
       return [
-        `- [${entry.id}]${tag} **${entry.title}:** ${entry.rule}`,
+        `- [${entry.id}]${tag} **${entry.title}:** ${firstLine}`,
+        ...restLines,
         ...(entry.notes ?? []).map((note) => `  - Context note: ${note}`),
       ];
     })

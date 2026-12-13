@@ -6,6 +6,8 @@ import { runEditorialCritic, runPairwiseReviewer } from "../src/roles/critic.js"
 import {
   classifyTasteSignal,
   filterShadowRubricForReviewer,
+  filterTransferableMutations,
+  generalizeRuleForPromotion,
   observeManualIdeDiff,
   observeUserCritique,
 } from "../src/roles/taste-observer.js";
@@ -139,7 +141,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       ctx: durableCtx,
     });
     expect(critiqueRes.skipped).toBe(false);
-    expect(classifyCalls).toHaveLength(2);
+    expect(classifyCalls).toHaveLength(1);
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
@@ -153,12 +155,61 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       evidenceCount: 1,
     });
 
-    // Post-extraction decision-model generality gate drops project-contaminated mutations
-    // while keeping transferable craft rules (including quoted universal patterns) and skipping reinforce.
-    const { ctx: generalityCtx, classifyCalls: generalityCalls } = makeClassifierCtx((context) => {
-      if ("taste_signal" in context.questions) {
-        return { taste_signal: { type: "choice", choice: "durable_taste", probabilities: { durable_taste: 0.94 }, confidence: 0.94 } };
-      }
+    // Repo-local hypotheses preserve concrete verbatim quotes and contrastive examples at capture time;
+    // generalization happens explicitly at promotion time via generalizeRuleForPromotion (and filterTransferableMutations remains available for cross-repo checks).
+    const concreteObserverLlm: LlmClient = {
+      async complete(): Promise<LlmResponse> {
+        return {
+          text: JSON.stringify({
+            mutations: [
+              {
+                kind: "add",
+                entry: {
+                  id: "ground-headings",
+                  title: "Grounded headings",
+                  rule: 'Author: "avoid [...] \'one container, one bucket\' staccato sharp LLM compulsion"\nPrefer concrete technical headings over punchy slogans.\nContrast: "One container, one bucket" -> "Stateless object-storage deployment"',
+                },
+              },
+            ],
+          }),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+    const concreteRes = await observeUserCritique({
+      repoRoot,
+      userMessage: 'Avoid "one container, one bucket" staccato sharp LLM compulsion.',
+      surface: "readme",
+      config,
+      llm: concreteObserverLlm,
+      ctx: durableCtx,
+    });
+    const storedConcrete = concreteRes.entries.find((e) => e.id === "ground-headings");
+    expect(storedConcrete?.rule).toContain("one container, one bucket");
+    expect(storedConcrete?.rule).toContain("Stateless object-storage deployment");
+
+    const distilled = await generalizeRuleForPromotion({
+      entry: storedConcrete!,
+      config,
+      llm: {
+        async complete(): Promise<LlmResponse> {
+          return {
+            text: JSON.stringify({
+              title: "Grounded technical headings",
+              rule: 'Use plain engineering headings rather than staccato slogans (for example, "Zero config, zero toil" -> "Configuration defaults").',
+            }),
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        },
+      },
+    });
+    expect(distilled.rule).not.toContain("bucket");
+    expect(distilled.rule).toContain("Configuration defaults");
+
+    // Direct transferability filter helper still drops project-contaminated mutations when explicitly called
+    const { ctx: generalityCtx } = makeClassifierCtx((context) => {
       const mutations = (context.state.mutations as Array<{ key: string; text: string }>) ?? [];
       return Object.fromEntries(
         mutations.map((item) => [
@@ -172,48 +223,21 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
         ]),
       );
     });
-    const mixedObserverLlm: LlmClient = {
-      async complete(): Promise<LlmResponse> {
-        return {
-          text: JSON.stringify({
-            mutations: [
-              {
-                kind: "add",
-                entry: {
-                  id: "hono-routing",
-                  title: "Framework routing",
-                  rule: "Always lead with Hono router examples over raw fetch handlers and SQLite helpers.",
-                },
-              },
-              {
-                kind: "add",
-                entry: {
-                  id: "false-binary-rhetoric",
-                  title: "False binary framing",
-                  rule: 'Explain the concrete mechanism directly instead of synthetic contrasts like "not just X, it is Y".',
-                },
-              },
-            ],
-          }),
-          toolCalls: [],
-          stopReason: "stop",
-        };
-      },
-    };
-    const filteredRes = await observeUserCritique({
-      repoRoot,
-      userMessage: "Use Hono instead of raw fetch, and stop using 'not just X, it is Y' phrasing.",
-      surface: "readme",
+    const keptTransferable = await filterTransferableMutations(
+      [
+        {
+          kind: "add",
+          entry: { id: "hono-routing", title: "Framework", rule: "Lead with Hono and SQLite.", source: "chat_critique" },
+        },
+        {
+          kind: "add",
+          entry: { id: "false-binary", title: "False binary", rule: "Explain mechanisms directly.", source: "chat_critique" },
+        },
+      ],
       config,
-      llm: mixedObserverLlm,
-      ctx: generalityCtx,
-    });
-    expect(filteredRes.mutations.map((m) => (m.kind === "add" ? m.entry.id : m.id))).toEqual([
-      "false-binary-rhetoric",
-    ]);
-    expect(filteredRes.entries.some((e) => e.id === "hono-routing")).toBe(false);
-    expect(filteredRes.entries.some((e) => e.id === "false-binary-rhetoric")).toBe(true);
-    expect(generalityCalls).toHaveLength(2);
+      generalityCtx,
+    );
+    expect(keptTransferable.map((m) => (m.kind === "add" ? m.entry.id : m.id))).toEqual(["false-binary"]);
 
     // Style-changing manual IDE diff fires and reinforces (reinforce bypasses generality check)
     const reinforceLlm: LlmClient = {

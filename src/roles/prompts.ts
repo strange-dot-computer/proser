@@ -311,7 +311,7 @@ Evidence and output rules:
 - For every pillar scored <= 2, include a matching entry in "findings" with an exact verbatim "quote" from the draft and a concrete positive "suggestion" (what to say or restructure instead).
 - Report at most 3 highest-leverage findings, ordered from most severe to least severe.
 - Return \`status: "pass"\` and empty \`findings\` when all 4 pillars are >= 3; otherwise return \`status: "critique"\`.
-- When \`## Author preferences\` entries carry \`[id]\` tags, optionally report which IDs were clearly \`met\` or \`violated\` in \`preferenceSignals\` (treat \`(tentative)\` entries as softer tie-breaking signals rather than hard blockers).
+- When \`## Author preferences\` entries carry \`[id]\` tags, optionally report which IDs were clearly \`met\` or \`violated\` in \`preferenceSignals\` (treat \`(tentative)\` entries as softer tie-breaking signals, and treat any quoted phrases or contrastive examples inside preferences as illustrative of the underlying pattern rather than an exhaustive literal phrase blocklist).
 - Call \`submit_review\` with your pillar scores, summary, findings, and optional preference signals.`;
 }
 
@@ -334,7 +334,7 @@ Rules:
 - Score both Draft A (\`scoresA\`) and Draft B (\`scoresB\`) on all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers from 1 to 5.
 - Set \`winner\` to \`"A"\`, \`"B"\`, or \`"tie"\` based on which draft serves a first-time reader better overall (use \`"tie"\` only for a genuine coin-flip).
 - In \`remainingDefects\`, list at most 3 concrete, verbatim-quoted defects still present in the winning draft (or an empty array when clean or a tie with no standout defect). Include an exact verbatim \`quote\` from the winning draft and a concrete positive \`suggestion\`.
-- When \`## Author preferences\` entries carry \`[id]\` tags, optionally note in \`preferenceAttribution\` which IDs noticeably favored Draft A or Draft B (treat \`(tentative)\` entries as softer signals).
+- When \`## Author preferences\` entries carry \`[id]\` tags, optionally note in \`preferenceAttribution\` which IDs noticeably favored Draft A or Draft B (treat \`(tentative)\` entries as softer signals, and treat any quoted phrases or contrastive examples as illustrative of the underlying pattern rather than a literal phrase blocklist).
 - Call \`submit_pairwise_review\` with \`winner\`, \`scoresA\`, \`scoresB\`, \`rationale\`, \`remainingDefects\`, and optional \`preferenceAttribution\`.`;
 }
 

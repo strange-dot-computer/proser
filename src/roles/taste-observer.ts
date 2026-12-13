@@ -386,9 +386,14 @@ Evaluating hypotheses against outcomes:
 - If a hypothesis proved too blunt or caused an overcorrection, \`refine\` its rule with the missing nuance or boundary.
 - If the author's response falsifies a hypothesis or shows it is steering drafts in the wrong direction, \`drop\` it so it is eliminated cleanly.
 
-Preference rules:
-- Write each \`rule\` in plain, natural prose. When a preference sits between two extremes, state that directly in plain English (for example: "Avoid abstract warmups, but keep sentences connected rather than choppy").
-- Keep \`title\`, \`rule\`, and \`note\` project- and domain-agnostic: omit product names, frameworks, file formats, CLI flags, code symbols, and draft-specific quotes so each rule transfers cleanly across unrelated repositories.
+Preference rules (free-form Markdown fragments, suggested shape - not mandatory):
+- Write each \`rule\` as a natural, concise Markdown fragment that preserves the real nuance of the author's feedback rather than collapsing it into a thin abstract label.
+- When helpful, include:
+  1. The author's lightly abridged verbatim words (allowing only \`[...]\` omissions or \`[substitutions]\`),
+  2. Your plain-English interpretation of the preference (including both sides of a tradeoff when it sits between two extremes), and
+  3. A brief contrastive bad -> good example if one is available.
+- When a single plain sentence captures the preference cleanly, just write that sentence.
+- Concrete quotes or examples from the current repository are welcome while a hypothesis stays in this repo's working set; they will be generalized if promoted outside the repo.
 
 Allowed mutations:
 - \`add\`: Record a new candidate preference (\`id\`, short \`title\`, plain \`rule\`, optional \`surfaces\` only when specific to one document type).
@@ -725,8 +730,7 @@ async function runStatelessObserver(params: {
   });
 
   const whisper = normalizeWhisper(parsed);
-  const rawMutations = normalizeMutations(parsed, params.source);
-  const mutations = await filterTransferableMutations(rawMutations, params.config, params.ctx);
+  const mutations = normalizeMutations(parsed, params.source);
   let updated: ShadowRubricEntry[];
   if (mutations.length === 0) {
     updated = existing;
@@ -790,6 +794,57 @@ export async function observeManualIdeDiff(
     dryRun: params.dryRun,
     updatedAt: params.updatedAt,
   });
+}
+
+export async function generalizeRuleForPromotion(params: {
+  entry: ShadowRubricEntry;
+  config: ProserConfig;
+  llm: LlmClient;
+}): Promise<{ title: string; rule: string }> {
+  const roleCfg = resolveRoleConfig(params.config, "tasteObserver");
+  const systemPrompt = `You are distilling a repository-local editorial preference into a concise, portable principle for a cross-repository style guide.
+
+Rules:
+- Preserve the exact craft nuance, cadence boundary, and humanity of the original preference; do not flatten it into a generic slogan.
+- Replace project-specific product names, frameworks, file paths, or domain nouns with neutral engineering stand-ins so the rule and any contrastive example transfer cleanly to unrelated projects.
+- Keep it compact (1 to 3 short sentences or a concise principle plus one short contrastive example). Omit Unicode em dashes.
+- Output ONLY JSON: {"title": "...", "rule": "..."}.`;
+
+  const response = await params.llm.complete({
+    role: "tasteObserver",
+    provider: roleCfg.provider,
+    model: roleCfg.model,
+    reasoning: roleCfg.reasoning,
+    systemPrompt,
+    messages: [
+      {
+        role: "user",
+        content: [
+          `Title: ${params.entry.title}`,
+          `Rule:\n${params.entry.rule}`,
+          ...(params.entry.notes?.length ? [`Notes:\n${params.entry.notes.join("\n")}`] : []),
+        ].join("\n\n"),
+        timestamp: Date.now(),
+      },
+    ],
+  });
+
+  try {
+    const parsed = extractJsonBlock<{ title?: unknown; rule?: unknown }>(response.text);
+    const title = typeof parsed.title === "string" && parsed.title.trim()
+      ? parsed.title.trim()
+      : params.entry.title;
+    const rule = typeof parsed.rule === "string" && parsed.rule.trim()
+      ? parsed.rule.trim()
+      : params.entry.rule;
+    return { title, rule };
+  } catch {
+    const text = response.text.trim();
+    return {
+      title: params.entry.title,
+      rule: text || params.entry.rule,
+    };
+  }
 }
 
 export async function filterShadowRubricForReviewer(

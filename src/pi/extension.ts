@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { appendFile, lstat, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -45,6 +46,7 @@ import {
 } from "../roles/recalibrator.js";
 import {
   filterShadowRubricForReviewer,
+  generalizeRuleForPromotion,
   observeManualIdeDiff,
   observeUserCritique,
 } from "../roles/taste-observer.js";
@@ -2657,27 +2659,39 @@ export function registerProserPiExtension(
     name: "manage_taste",
     label: "Manage Learned Taste",
     description:
-      "List candidate editorial preferences discovered during collaboration, promote an author-approved preference into .proser/TASTE.md (or an exemplar guide), or dismiss a preference the author rejects.",
+      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved preference into repo .proser/TASTE.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "promote", "dismiss"],
-          description: "Inspect candidate preferences, promote an approved one, or dismiss a rejected one.",
+          enum: ["list", "preview_promote", "promote", "dismiss"],
+          description: "List candidates, preview a generalized promotion wording, commit an approved preference, or dismiss a rejected one.",
         },
         id: {
           type: "string",
-          description: "Preference ID (required for promote and dismiss).",
+          description: "Preference ID (required for preview_promote, promote, and dismiss).",
         },
         target: {
           type: "string",
-          enum: ["taste", "exemplar"],
-          description: "Where to commit a promoted preference (default: taste -> .proser/TASTE.md).",
+          enum: ["taste", "global_taste", "exemplar"],
+          description: "Where to commit a promoted preference (default: taste -> .proser/TASTE.md; global_taste -> ~/.proser/TASTE.md).",
         },
         surface: {
           type: "string",
           description: "Optional document surface when target is exemplar.",
+        },
+        generalize: {
+          type: "boolean",
+          description: "Distill and replace project-specific nouns/examples with neutral engineering stand-ins (automatic for global_taste unless override_rule is provided).",
+        },
+        override_title: {
+          type: "string",
+          description: "Optional author-approved title to commit instead of the draft hypothesis title.",
+        },
+        override_rule: {
+          type: "string",
+          description: "Optional author-approved Markdown rule text to commit instead of the raw hypothesis.",
         },
         force: {
           type: "boolean",
@@ -2734,7 +2748,7 @@ export function registerProserPiExtension(
         };
       }
 
-      if (action === "promote") {
+      if (action === "preview_promote" || action === "promote") {
         const entries = await loadShadowRubric(repoRoot);
         const targetEntry = entries.find((entry) => entry.id === id);
         if (!targetEntry) {
@@ -2749,7 +2763,7 @@ export function registerProserPiExtension(
             details: { status: "already_promoted", id },
           };
         }
-        if (targetEntry.evidenceCount < 2 && params.force !== true) {
+        if (action === "promote" && targetEntry.evidenceCount < 2 && params.force !== true) {
           return {
             content: [
               {
@@ -2761,7 +2775,86 @@ export function registerProserPiExtension(
           };
         }
 
-        const promoteAsExemplar = params.target === "exemplar";
+        const promoteTarget = typeof params.target === "string" ? params.target.toLowerCase() : "taste";
+        const overrideTitle = typeof params.override_title === "string" && params.override_title.trim()
+          ? params.override_title.trim()
+          : undefined;
+        const overrideRule = typeof params.override_rule === "string" && params.override_rule.trim()
+          ? params.override_rule.trim()
+          : undefined;
+        const shouldGeneralize =
+          !overrideRule &&
+          (params.generalize === true || promoteTarget === "global_taste" || action === "preview_promote");
+
+        let finalTitle = overrideTitle ?? targetEntry.title;
+        let finalRule = overrideRule ?? targetEntry.rule;
+        if (shouldGeneralize) {
+          const distilled = await generalizeRuleForPromotion({
+            entry: targetEntry,
+            config,
+            llm: getLlm(ctx),
+          });
+          finalTitle = overrideTitle ?? distilled.title;
+          finalRule = distilled.rule;
+        }
+
+        if (action === "preview_promote") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Proposed generalized wording for "${targetEntry.id}" (not yet committed):\n- **${finalTitle}:** ${finalRule}`,
+              },
+            ],
+            details: {
+              status: "preview",
+              id: targetEntry.id,
+              title: finalTitle,
+              rule: finalRule,
+            },
+          };
+        }
+
+        const formatPrincipleBlock = (title: string, rule: string) => {
+          const ruleLines = rule.trim().split(/\r?\n/);
+          const first = ruleLines[0] ?? "";
+          const rest = ruleLines.slice(1).map((line) => (line.trim() ? `  ${line}` : ""));
+          return [`- **${title}:** ${first}`, ...rest].join("\n");
+        };
+
+        if (promoteTarget === "global_taste") {
+          const globalPath = path.join(os.homedir(), ".proser", "TASTE.md");
+          const existing = await readTextIfExists(globalPath);
+          const block = formatPrincipleBlock(finalTitle, finalRule);
+          const nextContent = existing?.trim()
+            ? `${existing.trimEnd()}\n${block}`
+            : `# Taste\n\n${block}`;
+          const lint = lintPlan(
+            nextContent.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
+            { forbidEmDash: resolveStaticScanOptions(config).forbidEmDash },
+          );
+          if (!lint.valid) {
+            const reason = lint.errors.map((issue) => issue.message).join("\n");
+            return {
+              content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${reason}` }],
+              details: { error: "hygiene_blocked", reason },
+            };
+          }
+          await writeFileAtomic(globalPath, `${nextContent.trimEnd()}\n`);
+          const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
+          await saveShadowRubric(repoRoot, nextEntries);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Committed generalized "${targetEntry.id}" (${finalTitle}) to ${globalPath}.`,
+              },
+            ],
+            details: { status: "promoted", id: targetEntry.id, path: globalPath, title: finalTitle, rule: finalRule },
+          };
+        }
+
+        const promoteAsExemplar = promoteTarget === "exemplar";
         const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
         const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
         const surface = (explicitSurface || targetEntry.surfaces?.[0] || focusedSurface || "guide").trim();
@@ -2777,17 +2870,17 @@ export function registerProserPiExtension(
           }
           relativeFile = `exemplars/${surface}.md`;
           const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const snippet = `## ${targetEntry.title}\n\n${targetEntry.rule}`;
+          const snippet = `## ${finalTitle}\n\n${finalRule}`;
           nextContent = existing?.trim()
             ? `${existing.trimEnd()}\n\n${snippet}`
             : `# ${surface} voice exemplars\n\n${snippet}`;
         } else {
           relativeFile = "TASTE.md";
           const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const principleLine = `- **${targetEntry.title}:** ${targetEntry.rule}`;
+          const block = formatPrincipleBlock(finalTitle, finalRule);
           nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n${principleLine}`
-            : `# Taste\n\n${principleLine}`;
+            ? `${existing.trimEnd()}\n${block}`
+            : `# Taste\n\n${block}`;
         }
 
         const writeResult = await validateAndWriteProserGuide({
@@ -2809,10 +2902,10 @@ export function registerProserPiExtension(
           content: [
             {
               type: "text",
-              text: `Committed "${targetEntry.id}" (${targetEntry.title}) to ${writeResult.absolutePath}.`,
+              text: `Committed "${targetEntry.id}" (${finalTitle}) to ${writeResult.absolutePath}.`,
             },
           ],
-          details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath },
+          details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
         };
       }
 
