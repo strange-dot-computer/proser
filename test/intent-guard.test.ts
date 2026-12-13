@@ -166,11 +166,36 @@ describe("Proser Pi tool_call intent guard", () => {
       await mkdir(path.join(repoRoot, ".proser"));
       await writeFile(path.join(repoRoot, ".proser/CURATOR.md"), "# Legacy Editorial guide");
       const check = (file: string, toolName = "edit") => guard.evaluate({ toolName, input: { path: file } }, configured, { cwd: repoRoot }, { repoRoot });
-      for (const file of [".proser/EDITORIAL.md", ".proser/CURATOR.md", ".proser/PRODUCT.md", "docs/product.md", "docs/brief.md", "docs/taste.md", "docs/guide.md"]) {
+      for (const file of [
+        ".proser/config.json",
+        ".proser/EDITORIAL.md",
+        ".proser/CURATOR.md",
+        ".proser/PRODUCT.md",
+        ".proser/PLANS.md",
+        ".proser/WRITER.md",
+        ".proser/REVIEW.md",
+        "docs/product.md",
+        "docs/brief.md",
+        "docs/taste.md",
+        "docs/guide.md",
+      ]) {
         expect(await check(file)).toBeUndefined();
         expect(await check(file, "write")).toBeUndefined();
       }
-      for (const file of ["README.md", "target.md", ".proser/config.json"]) expect(await check(file)).toMatchObject({ block: true });
+      for (const file of [
+        "README.md",
+        "target.md",
+        ".proser/state.json",
+        ".proser/shadow-rubric.json",
+        ".proser/shadow-rubric.md",
+        ".proser/coach-log.jsonl",
+        ".proser/runs/readme/review.json",
+        ".proser/snapshots/readme.md",
+        ".proser/locks/config.json.lock",
+        ".proser/facts/readme.json",
+      ]) {
+        expect(await check(file)).toMatchObject({ block: true });
+      }
       expect((await check("docs/unbound.md"))?.reason).toContain("configure_doc");
     } finally { await rm(repoRoot, { recursive: true, force: true }); }
   });
@@ -207,6 +232,9 @@ describe("Proser Pi tool_call intent guard", () => {
 
     expect(
       await guard.evaluate({ toolName: "read_doc", input: { doc: "README.md" } }, config, ctx),
+    ).toBeUndefined();
+    expect(
+      await guard.evaluate({ toolName: "explore_wording", input: { goal: "Tighten tagline" } }, config, ctx),
     ).toBeUndefined();
     expect(
       await guard.evaluate({ toolName: "find", input: { pattern: "*.md" } }, config, ctx),

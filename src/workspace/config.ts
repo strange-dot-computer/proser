@@ -442,7 +442,17 @@ export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
 }
 
 export function isForbiddenDocPath(rel: string): boolean {
-  return [".proser/config.json", ".proser/state.json", ".proser/shadow-rubric.json", ".proser/coach-log.jsonl", ".proser/runs"].some((p) => rel === p || rel.startsWith(`${p}/`));
+  return [
+    ".proser/config.json",
+    ".proser/state.json",
+    ".proser/shadow-rubric.json",
+    ".proser/shadow-rubric.md",
+    ".proser/coach-log.jsonl",
+    ".proser/runs",
+    ".proser/snapshots",
+    ".proser/locks",
+    ".proser/facts",
+  ].some((p) => rel === p || rel.startsWith(`${p}/`));
 }
 
 export async function resolveRepoPath(repoRoot: string, value: string): Promise<string> {
@@ -486,6 +496,32 @@ export async function updateRepoDocConfig(repoRoot: string, docKeyOrPath: string
     repo.docs = { ...(repo.docs ?? {}), [slug]: updated };
     await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(repo, null, 2)}\n`);
     return { slug, entry: updated };
+  }, 5_000);
+}
+
+export async function removeRepoDocConfig(
+  repoRoot: string,
+  docKeyOrPath: string,
+): Promise<{ slug: string; removed: boolean }> {
+  return withDocLock(repoRoot, "config.json", async () => {
+    const raw = await readTextIfExists(getRepoConfigPath(repoRoot));
+    const repo = raw ? (JSON.parse(raw) as Partial<ProserConfig>) : {};
+    const docs = { ...(repo.docs ?? {}) };
+    const normalized = docKeyOrPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const slugCandidate = slugifyDoc(normalized);
+    const matchKey =
+      (docs[docKeyOrPath] ? docKeyOrPath : undefined) ??
+      Object.entries(docs).find(
+        ([, entry]) => entry.target.replace(/\\/g, "/").replace(/^\.\//, "") === normalized,
+      )?.[0] ??
+      (docs[slugCandidate] ? slugCandidate : undefined);
+    if (!matchKey) {
+      return { slug: slugCandidate, removed: false };
+    }
+    delete docs[matchKey];
+    repo.docs = docs;
+    await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(repo, null, 2)}\n`);
+    return { slug: matchKey, removed: true };
   }, 5_000);
 }
 

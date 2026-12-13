@@ -62,6 +62,7 @@ import {
   runZeroContextMultiDraft,
   runZeroContextWriter,
 } from "../roles/writer.js";
+import { exploreWording } from "../roles/wording-explorer.js";
 import { analyzeProse, listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
@@ -81,6 +82,7 @@ import {
   inferSurface,
   getRepoConfigPath,
   loadConfig,
+  removeRepoDocConfig,
   resolveDocEntry,
   resolveCrossFamilyRoleConfig,
   resolveLayeredGuides,
@@ -289,6 +291,7 @@ const CORE_PROSER_TOOLS = [
   "exploration_agent",
   "coding_agent",
   "draft_doc",
+  "explore_wording",
   "select_draft",
   "critique_doc",
   "manage_taste",
@@ -361,7 +364,7 @@ async function discoverWorkspaceDocs(
     startDir,
     include: config.scan?.include,
     exclude: config.scan?.exclude,
-    limit: 200,
+    limit: 1000,
     skipDotDirs: true,
   });
 
@@ -1587,7 +1590,7 @@ export function registerProserPiExtension(
   pi.registerTool({
     name: "configure_doc",
     label: "Configure Document",
-    description: "Bind a document to an existing editorial brief and configure its metadata.",
+    description: "Bind a document to an existing editorial brief, configure its metadata, or remove a document entry from .proser/config.json.",
     parameters: {
       type: "object",
       properties: {
@@ -1596,10 +1599,31 @@ export function registerProserPiExtension(
         surface: { type: "string" },
         exemplar: { type: "string" },
         peer_docs: { type: "array", items: { type: "string" } },
+        remove: { type: "boolean", description: "Remove this document entry from .proser/config.json." },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {
       try {
+        if (params.remove === true) {
+          const keyOrPath =
+            typeof params.doc === "string" && params.doc.trim() ? params.doc.trim() : focusedDoc;
+          if (!keyOrPath) {
+            return {
+              content: [{ type: "text", text: "Pass `doc` (path or slug) to remove a document from .proser/config.json." }],
+              details: { ok: false, error: "missing_doc" },
+            };
+          }
+          const result = await removeRepoDocConfig(getRepoRoot(ctx), keyOrPath);
+          return {
+            content: [{
+              type: "text",
+              text: result.removed
+                ? `.proser/config.json updated: removed "${result.slug}".`
+                : `No configured entry matched "${keyOrPath}" in .proser/config.json.`,
+            }],
+            details: { ok: true, slug: result.slug, removed: result.removed },
+          };
+        }
         const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
         if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { ok: false, error: "missing_doc" } };
         const patch: Partial<DocConfig> = {
@@ -2601,6 +2625,22 @@ export function registerProserPiExtension(
             `Repairs applied to Candidate ${appliedRank}: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
           );
         }
+        const appliedFindingsSet = new Set(repairAppliedFindings);
+        const unresolvedDefects = repairFindings.filter((f) => !appliedFindingsSet.has(f));
+        if (unresolvedDefects.length > 0) {
+          headerLines.push(
+            "Remaining review notes on applied draft:",
+            ...unresolvedDefects.slice(0, 3).map((f) => {
+              const parts = [
+                f.section ? `[${f.section}]` : "",
+                f.quote ? `"${f.quote}"` : "",
+                f.detail,
+                f.suggestion ? `Suggestion: ${f.suggestion}` : "",
+              ].filter(Boolean);
+              return `- ${parts.join(" - ")}`;
+            }),
+          );
+        }
         headerLines.push(
           postScan.lintIssues.length > 0
             ? `Static scan: ${postScan.lintIssues.length} issue(s).`
@@ -2668,6 +2708,7 @@ export function registerProserPiExtension(
             closeCall,
             ...(compareCommand ? { compareCommand } : {}),
             ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
+            remainingDefects: unresolvedDefects,
             turnCount: nextTurnCount,
             lintIssues: postScan.lintIssues,
             gaps: collectedGaps,
@@ -2927,6 +2968,143 @@ export function registerProserPiExtension(
     const files = result.files.length ? result.files.join(", ") : "no guide changes";
     return `${result.dryRun ? "Preview" : "Workspace setup complete"}. ${Object.keys(result.docs).length} configured documents. Guides: ${files}.`;
   };
+
+  pi.registerTool({
+    name: "explore_wording",
+    label: "Explore Wording",
+    description:
+      "Read-only, passage-scoped wording workshop that benchmarks Editorial proposals blindly alongside cold challengers without writing to disk.",
+    parameters: {
+      type: "object",
+      properties: {
+        goal: {
+          type: "string",
+          description: "What the phrasing, heading, opening, or paragraph needs to achieve.",
+        },
+        proposals: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional draft options to keep intact and benchmark blindly alongside cold challengers.",
+        },
+        doc: {
+          type: "string",
+          description: "Optional repo-relative doc path or slug to anchor surrounding context and bound plan.",
+        },
+        section: {
+          type: "string",
+          description: "Optional H2 heading or __lead__ when anchored to a doc.",
+        },
+        context: {
+          type: "string",
+          description: "Optional surrounding text, sibling headings, or verified facts (especially useful when unanchored).",
+        },
+        surface: {
+          type: "string",
+          description: "Optional surface name for loading surface guides when unanchored.",
+        },
+        count: {
+          type: "number",
+          description: "Number of cold divergent challengers to generate (default 2, clamped 1..3).",
+        },
+        provider: {
+          type: "string",
+          description: "Optional provider override for the writer and reviewer.",
+        },
+        model: {
+          type: "string",
+          description: "Optional model override for the writer and reviewer.",
+        },
+        reasoning: {
+          type: "string",
+          enum: ["none", "low", "medium", "high"],
+          description: "Optional reasoning effort override.",
+        },
+      },
+      required: ["goal"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      try {
+        const goal = typeof params.goal === "string" ? params.goal.trim() : "";
+        if (!goal) {
+          return {
+            content: [{ type: "text", text: "`goal` is required for explore_wording." }],
+            details: { ok: false, error: "missing_goal" },
+          };
+        }
+        const { repoRoot, config: baseConfig } = await resolveWorkspace(ctx);
+        const explicitDoc = typeof params.doc === "string" && params.doc.trim() ? params.doc.trim() : undefined;
+        const section = typeof params.section === "string" && params.section.trim() ? params.section.trim() : undefined;
+        const effectiveDoc = explicitDoc ?? (section && focusedDoc ? focusedDoc : undefined);
+        const surface = typeof params.surface === "string" && params.surface.trim()
+          ? (params.surface.trim() as DocSurface)
+          : effectiveDoc
+            ? resolveDocEntry(baseConfig, effectiveDoc).entry.surface
+            : "guide";
+
+        const overridden = applyPerCallRoleOverride(baseConfig, ["writer", "critic"], params, ctx);
+        const withWriter = withCrossFamilyRole(overridden, "writer", ctx, ctx.model?.provider, surface);
+        const config = withCrossFamilyRole(withWriter, "critic", ctx, ctx.model?.provider, surface);
+
+        const proposals = Array.isArray(params.proposals)
+          ? params.proposals.filter((item): item is string => typeof item === "string")
+          : undefined;
+        const count = typeof params.count === "number" ? params.count : undefined;
+
+        const result = await exploreWording({
+          repoRoot,
+          config,
+          llm: getLlm(ctx),
+          goal,
+          ...(proposals ? { proposals } : {}),
+          ...(effectiveDoc ? { doc: effectiveDoc } : {}),
+          ...(section ? { section } : {}),
+          ...(typeof params.context === "string" && params.context.trim() ? { context: params.context.trim() } : {}),
+          ...(typeof params.surface === "string" && params.surface.trim() ? { surface } : {}),
+          ...(count !== undefined ? { count } : {}),
+        });
+
+        const headerLines: string[] = [
+          `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
+          `Goal: ${result.goal}`,
+        ];
+        if (result.coldChallengerOutscoredEditorial) {
+          headerLines.push("Note: A cold challenger outscored Editorial's own proposal(s) in blind ranking.");
+        }
+        if (result.pairwiseRationale) {
+          headerLines.push(`Top-2 check: ${result.pairwiseRationale}`);
+        }
+
+        const formatPillars = (p: ReviewerPillarScores) =>
+          `altitude ${p.altitude} | voice ${p.voice_anti_slop} | grounding ${p.grounding} | concision ${p.concision}`;
+
+        const blocks = result.ranked.map((opt) => {
+          const lines = [
+            `#### #${opt.rank} [${opt.source}] - ${opt.average.toFixed(1)}/5 (${formatPillars(opt.pillars)})`,
+            `Angle: ${opt.angle}`,
+            opt.text,
+            `Tradeoff: ${opt.tradeoff}`,
+          ];
+          if (opt.notes.length > 0) {
+            lines.push(`Notes: ${opt.notes.join("; ")}`);
+          }
+          return lines.join("\n");
+        });
+
+        return {
+          content: [{ type: "text", text: [...headerLines, "", ...blocks].join("\n\n") }],
+          details: {
+            ok: true,
+            ...result,
+          },
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+          details: { ok: false },
+        };
+      }
+    },
+  });
 
   pi.registerTool({
     name: "bootstrap_workspace",

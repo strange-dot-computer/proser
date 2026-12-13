@@ -112,12 +112,17 @@ describe("Proser interactive Pi extension", () => {
     expect((await call("configure_doc", { plan: "" })).details.ok).toBe(false);
     await h.handlers.get("session_start")![0]({}, ctx);
     expect(h.getActiveTools()).toContain("configure_doc");
+    expect(h.getActiveTools()).toContain("explore_wording");
     const listed = JSON.parse((await call("list_docs", { format: "json" })).content[0].text);
     expect(listed.some((entry: { path: string }) => entry.path === "docs/brief.md")).toBe(false);
     expect(await h.handlers.get("tool_call")![0]({ toolName: "edit", input: { path: "docs/brief.md" } }, ctx)).toBeUndefined();
     expect((await call("read_plan", {})).content[0].text).toContain("Original brief");
     await call("write_plan", { content: "Updated brief" });
     expect(await readFile(path.join(repo, "docs/brief.md"), "utf8")).toBe("Updated brief\n");
+    const removed = await call("configure_doc", { doc: "readme", remove: true });
+    expect(removed.details).toMatchObject({ ok: true, slug: "readme", removed: true });
+    const afterRemove = JSON.parse(await readFile(path.join(repo, ".proser/config.json"), "utf8"));
+    expect(afterRemove.docs).toEqual({});
     homeSpy.mockRestore();
   });
 
@@ -2429,5 +2434,112 @@ describe("Proser interactive Pi extension", () => {
     expect(switched.details.status).toBe("ok");
     const afterSwitch = await readFile(path.join(repo, "README.md"), "utf8");
     expect(afterSwitch).toContain("Verdict compiles authorization policies into parameterized SQL queries.");
+  });
+
+  it("surfaces unresolved remainingDefects in draft_doc output and details", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, ".proser/config.json"),
+      JSON.stringify({
+        defaults: { provider: "mock", model: "mock" },
+        review: { maxRepairPasses: 1 },
+        docs: { readme: { target: "README.md", surface: "readme" } },
+      }),
+    );
+    await writeFile(path.join(repo, "README.md"), "# Demo\n\nOld opening.\n");
+
+    const draftText = "# Demo\n\nFirst weak line.\n\nSecond weak line.\n\nThird surviving defect.\n";
+    let writerCalls = 0;
+    const llm: LlmClient = {
+      async complete(request) {
+        const toolNames = (request.tools ?? []).map((t) => t.name);
+        if (toolNames.includes("submit_draft_options")) {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "multi",
+              name: "submit_draft_options",
+              arguments: {
+                options: [{ angle: "direct", markdown: draftText }],
+              },
+            }],
+          };
+        }
+        if (toolNames.includes("submit_review")) {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "rev",
+              name: "submit_review",
+              arguments: {
+                status: "critique",
+                pillars: { altitude: 2, voice_anti_slop: 2, grounding: 3, concision: 3 },
+                summary: "Three concrete defects found.",
+                findings: [
+                  {
+                    category: "voice",
+                    pillar: "voice_anti_slop",
+                    section: "Intro",
+                    quote: "First weak line.",
+                    detail: "Opening line is vague.",
+                    suggestion: "Lead with the CLI command.",
+                  },
+                  {
+                    category: "altitude",
+                    pillar: "altitude",
+                    section: "Intro",
+                    quote: "Second weak line.",
+                    detail: "Second line repeats the first.",
+                    suggestion: "Cut the repetition.",
+                  },
+                  {
+                    category: "framing",
+                    pillar: "grounding",
+                    section: "Details",
+                    quote: "Third surviving defect.",
+                    detail: "Claim lacks a runnable example.",
+                    suggestion: "Add a short terminal snippet.",
+                  },
+                ],
+              },
+            }],
+          };
+        }
+        writerCalls += 1;
+        return {
+          text: writerCalls === 1 ? draftText : "# Demo\n\nSharp CLI command.\n\nThird surviving defect.\n",
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: llm });
+    const ctx = h.makeCtx(repo);
+    const res = await h.tools.get("draft_doc").execute(
+      "tc-rem",
+      { doc: "README.md", direction: "Rewrite the intro." },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(res.details.status).toBe("ok");
+    expect(res.details.remainingDefects).toHaveLength(1);
+    expect(res.details.remainingDefects[0]).toMatchObject({
+      section: "Details",
+      quote: "Third surviving defect.",
+      detail: "Claim lacks a runnable example.",
+      suggestion: "Add a short terminal snippet.",
+    });
+    const outText = res.content[0].text;
+    expect(outText).toContain("Remaining review notes on applied draft:");
+    expect(outText).toContain("Third surviving defect.");
+    expect(outText).toContain("Claim lacks a runnable example.");
+    expect(outText).toContain("Add a short terminal snippet.");
+    expect(outText).not.toContain('Remaining review notes on applied draft:\n- [Intro] "First weak line."');
   });
 });
