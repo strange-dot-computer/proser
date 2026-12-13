@@ -1218,7 +1218,7 @@ describe("Proser interactive Pi extension", () => {
     expect(lastPaseo).toContain("high");
   });
 
-  it("hooks session_before_compact to return an editorial recalibration handoff and save it under .proser/handoffs/", async () => {
+  it("saves a neutral ordinary compaction handoff and cancels if the model returns no content", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, ".proser", "plans"), { recursive: true });
     await writeFile(
@@ -1294,7 +1294,7 @@ describe("Proser interactive Pi extension", () => {
     expect(compactResult?.compaction?.summary).toContain("## 1. Locked user invariants & settled product truths");
     expect(compactResult?.compaction?.summary).toContain("Keep `proser pi` command intact.");
     expect(compactResult?.compaction?.details?.source).toBe("proser-recalibrator");
-    expect(compactResult?.compaction?.details?.mode).toBe("diagnostic");
+    expect(compactResult?.compaction?.details?.mode).toBe("neutral");
 
     const handoffPath = compactResult?.compaction?.details?.handoffPath as string;
     expect(handoffPath).toContain(path.join(repo, ".proser", "handoffs", "readme-"));
@@ -1305,7 +1305,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.notices.at(-1)).toMatch(/no usable handoff.*compaction cancelled/i);
   });
 
-  it("supports /proser-recalibrate (ctx.compact-backed and direct) and emits gentle recalibration suggestions on >80K context or >=2 tonal revisions", async () => {
+  it("supports explicit recalibration modes and keeps automatic compaction suggestions in the UI", async () => {
     const repo = await makeTempRepo();
     const llmCalls: LlmRequest[] = [];
     const fakeLlm: LlmClient = {
@@ -1375,18 +1375,12 @@ describe("Proser interactive Pi extension", () => {
     expect(llmCalls.at(-1)?.systemPrompt).toMatch(/DIAGNOSTIC/i);
     expect(h.notices.some((n) => n.includes(".proser/handoffs/readme-"))).toBe(true);
 
-    // 3) Gentle suggestion when context > 80K tokens
-    const highTokenCtx = {
-      ...h.makeCtx(repo),
-      getContextUsage: () => ({ tokens: 85_000, contextWindow: 200_000, percent: 42.5 }),
-    };
-    const highTokenPrompt = await h.handlers.get("before_agent_start")![0]({}, highTokenCtx);
-    expect(highTokenPrompt.message.content).toContain("/proser-recalibrate");
-    expect(h.notices.some((n) => n.includes("/proser-recalibrate") && n.includes("85K"))).toBe(true);
+    await h.commands.get("proser-recalibrate").handler("", ctxWithCompact);
+    const diagnostic = await h.handlers.get("session_before_compact")![0]({}, ctxWithCompact);
+    expect(diagnostic?.compaction?.details?.mode).toBe("diagnostic");
 
-    // 4) Gentle suggestion when consecutiveTonalRevisions >= 2 (with low context tokens)
     const state = await loadState(repo);
-    state.docs["readme"] = {
+    state.docs.readme = {
       target: "README.md",
       lastCompiledHash: "abc",
       lastCompiledAt: new Date().toISOString(),
@@ -1394,13 +1388,23 @@ describe("Proser interactive Pi extension", () => {
       consecutiveTonalRevisions: 2,
     };
     await saveState(repo, state);
-    const tonalCtx = {
-      ...h.makeCtx(repo),
-      getContextUsage: () => ({ tokens: 12_000, contextWindow: 200_000, percent: 6 }),
+    const beforeTurn = h.handlers.get("before_agent_start")![0];
+    const noticeCount = h.notices.length;
+    const low = await beforeTurn({}, {
+      ...directCtx, getContextUsage: () => ({ tokens: 80_000, contextWindow: 1_000_000, percent: 8 }),
+    });
+    expect(low.message.content).not.toContain("/compact");
+    expect(h.notices).toHaveLength(noticeCount);
+
+    const highContext = {
+      ...directCtx, getContextUsage: () => ({ tokens: 680_000, contextWindow: 1_000_000, percent: 68 }),
     };
-    const tonalPrompt = await h.handlers.get("before_agent_start")![0]({}, tonalCtx);
-    expect(tonalPrompt.message.content).toContain("/proser-recalibrate");
-    expect(h.notices.some((n) => n.includes("2 consecutive tonal revisions"))).toBe(true);
+    const high = await beforeTurn({}, highContext);
+    expect(high.systemPrompt).toBe(low.systemPrompt);
+    expect(high.message).toBeUndefined();
+    expect(h.notices.at(-1)).toContain("68% (~680K / 1M). Run /compact");
+    await beforeTurn({}, highContext);
+    expect(h.notices).toHaveLength(noticeCount + 1);
   });
 
   it("preserves distinct taste promotions and makes concurrent repeats idempotent", async () => {
@@ -1798,7 +1802,7 @@ describe("Proser interactive Pi extension", () => {
     });
   });
 
-  it("keeps before_agent_start systemPrompt stable across focus, recalibration suggestions, and explicit taste promotions", async () => {
+  it("keeps before_agent_start systemPrompt stable across focus and explicit taste promotions", async () => {
     const repo = await makeTempRepo();
     await writeFile(path.join(repo, "guide.md"), "# Guide\n");
     const fakeLlm: LlmClient = {
@@ -1851,7 +1855,6 @@ describe("Proser interactive Pi extension", () => {
     const changed = await h.handlers.get("before_agent_start")![0]({ prompt: "Never use em dashes." }, highContext);
     expect(changed.systemPrompt).toBe(beforeFirst.systemPrompt);
     expect(changed.message?.content).toContain("focusedDoc: guide.md");
-    expect(changed.message?.content).toContain("85K");
     expect(changed.message?.content).toContain("Use periods instead of em dashes.");
     expect(changed.message?.content).not.toContain("workspaceDocs");
     expect((await h.handlers.get("before_agent_start")![0]({}, highContext)).message).toBeUndefined();

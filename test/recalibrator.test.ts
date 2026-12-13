@@ -6,7 +6,6 @@ import {
   MAX_HANDOFF_TOKENS,
   buildRecalibrationHandoff,
   buildRecalibratorSystemPrompt,
-  estimateTokenCount,
   serializeTranscriptForRecalibration,
   shouldSuggestRecalibration,
   type RecalibrationTranscriptTurn,
@@ -63,7 +62,7 @@ describe("Recalibrator editorial handoff", () => {
     },
   );
 
-  it("distills a 15-turn tonal-reversal transcript in a fresh read-only call and persists <= 1,500-token handoff", async () => {
+  it("distills a 15-turn tonal-reversal transcript in a fresh read-only call and persists the handoff", async () => {
     const repoRoot = await makeTempDir();
     const requests: LlmRequest[] = [];
     const fakeLlm: LlmClient = {
@@ -147,7 +146,7 @@ describe("Recalibrator editorial handoff", () => {
       expect(prompt).toContain("## 1. Locked user invariants & settled product truths");
       expect(prompt).toContain("## 2. Traps & dead ends from prior thread");
       expect(prompt).toContain("## 3. Current document state & immediate next move");
-      expect(prompt).toContain("1,500 tokens");
+      expect(prompt).toContain("3,000 tokens");
       expect(prompt).toMatch(/verbatim|never discard/i);
     }
 
@@ -160,7 +159,7 @@ describe("Recalibrator editorial handoff", () => {
     expect(neutralPrompt).not.toEqual(diagnosticPrompt);
   });
 
-  it("enforces the <= 1,500-token cap while preserving Section 1 Locked Invariants verbatim", async () => {
+  it("preserves a valid handoff beyond the soft target without dropping any sections", async () => {
     const lockedLine = "- INVARIANT_TOKEN_ALPHA: Never rename `proser_dispatch_writer` or add Docker prerequisites.";
     const oversizedSection2 = Array.from(
       { length: 220 },
@@ -195,8 +194,8 @@ describe("Recalibrator editorial handoff", () => {
       llm: fakeLlm,
     });
 
-    expect(result.estimatedTokens).toBeLessThanOrEqual(MAX_HANDOFF_TOKENS);
-    expect(estimateTokenCount(result.handoff)).toBeLessThanOrEqual(MAX_HANDOFF_TOKENS);
+    expect(result.estimatedTokens).toBeGreaterThan(MAX_HANDOFF_TOKENS);
+    expect(result.handoff).toContain(oversizedSection2);
     expect(result.handoff).toContain(lockedLine);
     expect(result.handoff).toContain("README.md");
     expect(result.handoff).toContain("## 3. Current document state & immediate next move");
@@ -257,23 +256,20 @@ describe("Recalibrator editorial handoff", () => {
     expect(serialized.length).toBeLessThanOrEqual(6200);
   });
 
-  it("suggests recalibration when context exceeds 80K tokens or consecutive tonal revisions reach 2", () => {
-    expect(
-      shouldSuggestRecalibration({ contextTokens: 45_000, consecutiveTonalRevisions: 1 }),
-    ).toBeNull();
+  it("suggests compaction at 65% of the window using the reported percentage when available", () => {
+    expect(shouldSuggestRecalibration({ contextTokens: 80_000, contextWindow: 1_000_000 })).toBeNull();
+    expect(shouldSuggestRecalibration({ contextTokens: 650_000, contextWindow: 1_000_000 }))
+      .toBe("Context is at 65% (~650K / 1M). Run /compact if you want to summarize this thread.");
+    expect(shouldSuggestRecalibration({ contextTokens: 680_000, contextWindow: 1_000_000, contextPercent: 30 }))
+      .toBeNull();
+    expect(shouldSuggestRecalibration({ contextPercent: 68 })).toContain("68%.");
+  });
 
-    const byTokens = shouldSuggestRecalibration({
-      contextTokens: 82_500,
-      consecutiveTonalRevisions: 0,
-    });
-    expect(byTokens).toContain("/proser-recalibrate");
-    expect(byTokens).toContain("83K");
-
-    const byTonal = shouldSuggestRecalibration({
-      contextTokens: 12_000,
-      consecutiveTonalRevisions: 2,
-    });
-    expect(byTonal).toContain("/proser-recalibrate");
-    expect(byTonal).toMatch(/tonal/i);
+  it("uses the 250K fallback only without window or percentage data", () => {
+    expect(shouldSuggestRecalibration({ contextTokens: 249_999 })).toBeNull();
+    expect(shouldSuggestRecalibration({ contextTokens: 250_000, contextWindow: null, contextPercent: null }))
+      .toBe("Context is at ~250K tokens. Run /compact if you want to summarize this thread.");
+    expect(shouldSuggestRecalibration({ contextTokens: 260_000, contextPercent: 0 })).toBeNull();
+    expect(shouldSuggestRecalibration({ contextTokens: 260_000, contextWindow: 0 })).toBeNull();
   });
 });

@@ -930,7 +930,7 @@ export function registerProserPiExtension(
     const pending = pendingRecalibration;
     pendingRecalibration = null;
 
-    const mode: RecalibrationMode = pending?.mode ?? "diagnostic";
+    const mode: RecalibrationMode = pending?.mode ?? "neutral";
     const userNote = pending?.userNote ?? event.customInstructions?.trim() ?? undefined;
     const preparedMessages = [
       ...(event.preparation?.turnPrefixMessages ?? []),
@@ -1293,14 +1293,13 @@ export function registerProserPiExtension(
       return value ? [value] : [];
     });
 
+    const usage = ctx.getContextUsage?.();
     const recalibrationSuggestion = shouldSuggestRecalibration({
-      contextTokens: ctx.getContextUsage?.()?.tokens,
-      consecutiveTonalRevisions: focusedResolved
-        ? (state.docs[focusedResolved.slug]?.consecutiveTonalRevisions ?? 0)
-        : docs.reduce((max, doc) => Math.max(max, doc.consecutiveTonalRevisions), 0),
+      contextTokens: usage?.tokens,
+      contextWindow: usage?.contextWindow,
+      contextPercent: usage?.percent,
     });
     if (recalibrationSuggestion && recalibrationSuggestion !== lastRecalibrationSuggestion) {
-      contextLines.push(`recalibrationSuggestion: ${recalibrationSuggestion}`);
       ctx.ui?.notify?.(recalibrationSuggestion, "info");
     }
     lastRecalibrationSuggestion = recalibrationSuggestion;

@@ -5,9 +5,10 @@ import { writeFileAtomic } from "../workspace/fs.js";
 
 export type RecalibrationMode = "diagnostic" | "neutral";
 
-export const MAX_HANDOFF_TOKENS = 1500;
-export const RECALIBRATION_CONTEXT_TOKEN_THRESHOLD = 80_000;
-export const RECALIBRATION_TONAL_REVISION_THRESHOLD = 2;
+export const MAX_HANDOFF_TOKENS = 3000;
+const COMPACTION_CONTEXT_PERCENT_THRESHOLD = 65;
+const COMPACTION_FALLBACK_TOKEN_THRESHOLD = 250_000;
+const compactTokenCount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
 const MAX_TOOL_RESULT_CHARS = 16_000;
 const DEFAULT_MAX_TRANSCRIPT_CHARS = 160_000;
@@ -112,26 +113,25 @@ export function parseRecalibrateArgs(rawArgs: string): {
 
 export function shouldSuggestRecalibration(signals: {
   contextTokens?: number | null;
-  consecutiveTonalRevisions?: number;
+  contextWindow?: number | null;
+  contextPercent?: number | null;
 }): string | null {
-  const reasons: string[] = [];
-  if (
-    typeof signals.contextTokens === "number" &&
-    signals.contextTokens > RECALIBRATION_CONTEXT_TOKEN_THRESHOLD
-  ) {
-    const approxK = Math.round(signals.contextTokens / 1000);
-    reasons.push(`Editorial agent context is ~${approxK}K tokens (over 80K)`);
+  const { contextTokens, contextWindow, contextPercent } = signals;
+  const tokens = contextTokens ?? 0;
+  const window = contextWindow ?? 0;
+  const hasCounts = tokens > 0 && window > 0 && Number.isFinite(tokens) && Number.isFinite(window);
+  const percent = contextPercent ?? (hasCounts ? (tokens / window) * 100 : undefined);
+  const action = "Run /compact if you want to summarize this thread.";
+
+  if (percent !== undefined && Number.isFinite(percent) && percent >= COMPACTION_CONTEXT_PERCENT_THRESHOLD) {
+    const counts = hasCounts ? ` (~${compactTokenCount.format(tokens)} / ${compactTokenCount.format(window)})` : "";
+    return `Context is at ${Math.round(percent)}%${counts}. ${action}`;
   }
-  if (
-    typeof signals.consecutiveTonalRevisions === "number" &&
-    signals.consecutiveTonalRevisions >= RECALIBRATION_TONAL_REVISION_THRESHOLD
-  ) {
-    reasons.push(`${signals.consecutiveTonalRevisions} consecutive tonal revisions on this doc`);
+  if (contextPercent == null && contextWindow == null &&
+      Number.isFinite(tokens) && tokens >= COMPACTION_FALLBACK_TOKEN_THRESHOLD) {
+    return `Context is at ~${compactTokenCount.format(tokens)} tokens. ${action}`;
   }
-  if (reasons.length === 0) {
-    return null;
-  }
-  return `Fresh-eyes suggestion: ${reasons.join(" and ")}. Run /proser-recalibrate to distill locked invariants into a clean Editorial handoff.`;
+  return null;
 }
 
 function truncateText(text: string, maxChars: number, label = "truncated"): string {
@@ -239,7 +239,7 @@ export function serializeTranscriptForRecalibration(
   ].join("\n");
 }
 
-export function buildRecalibratorSystemPrompt(mode: RecalibrationMode): string {
+export function buildRecalibratorSystemPrompt(mode: RecalibrationMode, targetTokens = MAX_HANDOFF_TOKENS): string {
   const modeGuidance =
     mode === "diagnostic"
       ? `Framing mode: DIAGNOSTIC
@@ -256,7 +256,7 @@ export function buildRecalibratorSystemPrompt(mode: RecalibrationMode): string {
 ${modeGuidance}
 
 Output requirements:
-- Keep the handoff at or under 1,500 tokens. Be terse, concrete, and information-dense.
+- Aim for about ${targetTokens.toLocaleString("en-US")} tokens. Be terse, concrete, and information-dense.
 - Omit full document prose, long chat quotes, raw tool dumps, and Unicode em dashes.
 - Use these exact three level-2 markdown headings in order:
 
@@ -394,34 +394,10 @@ function splitSections(raw: string): {
   };
 }
 
-function trimLinesToCharBudget(body: string, maxChars: number, suffix: string): string {
-  if (body.length <= maxChars) return body;
-  const lines = body.split("\n");
-  const kept: string[] = [];
-  let used = 0;
-  const limit = Math.max(0, maxChars - suffix.length - 1);
-  for (const line of lines) {
-    const nextUsed = used + (kept.length > 0 ? 1 : 0) + line.length;
-    if (nextUsed > limit) break;
-    kept.push(line);
-    used = nextUsed;
-  }
-  if (kept.length === 0 && limit > 0) {
-    return `${body.slice(0, limit).trimEnd()}\n${suffix}`;
-  }
-  return [...kept, suffix].join("\n");
-}
-
-export function enforceHandoffStructureAndBudget(
+function enforceHandoffStructure(
   raw: string,
-  options: {
-    maxTokens: number;
-    targetDocPath?: string;
-    planPath?: string;
-    userNote?: string;
-  },
+  options: { targetDocPath?: string; planPath?: string; userNote?: string },
 ): string {
-  const maxChars = options.maxTokens * 4;
   const trimmed = raw.trim();
   const parsed = splitSections(trimmed);
   const body = parsed ? [parsed.sec1, parsed.sec2, parsed.sec3].join("\n") : trimmed;
@@ -452,68 +428,23 @@ export function enforceHandoffStructureAndBudget(
     sec3 = [...requiredRefs, sec3].filter(Boolean).join("\n");
   }
 
-  const assemble = (a: string, b: string, c: string) =>
-    [
-      SECTION_1_HEADING,
-      a || "- (none recorded)",
-      "",
-      SECTION_2_HEADING,
-      b || "- (none recorded)",
-      "",
-      SECTION_3_HEADING,
-      c || "- (none recorded)",
-    ].join("\n");
-
-  const initial = assemble(sec1, sec2, sec3);
-  if (initial.length <= maxChars) {
-    return initial;
-  }
-
-  // Always preserve Section 1 (Locked user invariants) first, then Section 3 (paths + next move),
-  // trimming Section 2 before touching Section 3 or Section 1.
-  const headingsOverhead =
-    SECTION_1_HEADING.length +
-    SECTION_2_HEADING.length +
-    SECTION_3_HEADING.length +
-    10;
-  const availableBodyChars = Math.max(200, maxChars - headingsOverhead);
-
-  const minSec3Budget = Math.min(sec3.length, Math.max(300, Math.floor(availableBodyChars * 0.25)));
-  const maxSec1Budget = Math.max(200, availableBodyChars - minSec3Budget - 120);
-  const keptSec1 =
-    sec1.length <= maxSec1Budget
-      ? sec1
-      : trimLinesToCharBudget(sec1, maxSec1Budget, "- ... (invariants truncated at hard budget)");
-
-  const remainingAfterSec1 = Math.max(120, availableBodyChars - keptSec1.length);
-  const sec3Budget = Math.min(sec3.length, Math.max(minSec3Budget, Math.floor(remainingAfterSec1 * 0.45)));
-  const keptSec3 =
-    sec3.length <= sec3Budget
-      ? sec3
-      : trimLinesToCharBudget(sec3, sec3Budget, "- ... (state trimmed to budget)");
-
-  const sec2Budget = Math.max(60, remainingAfterSec1 - keptSec3.length);
-  const keptSec2 =
-    sec2.length <= sec2Budget
-      ? sec2
-      : trimLinesToCharBudget(
-          sec2,
-          sec2Budget,
-          "- ... (additional traps trimmed to fit 1,500-token budget)",
-        );
-
-  const bounded = assemble(keptSec1, keptSec2, keptSec3);
-  if (bounded.length <= maxChars) {
-    return bounded;
-  }
-  return bounded.slice(0, maxChars).trimEnd();
+  return [
+    SECTION_1_HEADING,
+    sec1 || "- (none recorded)",
+    "",
+    SECTION_2_HEADING,
+    sec2 || "- (none recorded)",
+    "",
+    SECTION_3_HEADING,
+    sec3 || "- (none recorded)",
+  ].join("\n");
 }
 
 export async function buildRecalibrationHandoff(
   params: BuildRecalibrationHandoffParams,
 ): Promise<RecalibrationHandoffResult> {
   const mode: RecalibrationMode = params.mode ?? "diagnostic";
-  const maxTokens = params.maxTokens ?? MAX_HANDOFF_TOKENS;
+  const targetTokens = params.maxTokens ?? MAX_HANDOFF_TOKENS;
   const targetDoc = normalizeTargetDoc(params.targetDoc);
   const plan = normalizePlan(params.plan);
   const shadowRubricText = formatShadowRubric(params.shadowRubric);
@@ -533,7 +464,7 @@ export async function buildRecalibrationHandoff(
           reasoning: "medium" as ReasoningEffort,
         };
 
-  const systemPrompt = buildRecalibratorSystemPrompt(mode);
+  const systemPrompt = buildRecalibratorSystemPrompt(mode, targetTokens);
   const userPayload = buildUserPayload({
     serializedTranscript,
     targetDoc,
@@ -552,11 +483,10 @@ export async function buildRecalibrationHandoff(
     systemPrompt,
     messages: [{ role: "user", content: userPayload }],
     tools: [],
-    maxTokens: Math.max(16_384, maxTokens),
+    maxTokens: Math.max(16_384, targetTokens),
   });
 
-  const handoff = enforceHandoffStructureAndBudget(response.text, {
-    maxTokens,
+  const handoff = enforceHandoffStructure(response.text, {
     targetDocPath: targetDoc?.path,
     planPath: plan?.path,
     userNote: params.userNote,
