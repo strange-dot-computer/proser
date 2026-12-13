@@ -282,7 +282,7 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
       whisper: {
         type: "string",
         description:
-          "Optional 1-2 sentence observational taste or calibration note (never a task directive, tool instruction, or paraphrase of the user's request; omit when no non-obvious taste insight exists).",
+          "1-2 sentence observational taste or calibration note whenever you record/refine/reinforce taste or spot a framing sensibility or promotion-ready preference (never a task directive, tool instruction, or paraphrase of the user's request; omit only when the turn has no taste or calibration signal).",
       },
       mutations: {
         type: "array",

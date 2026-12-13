@@ -684,7 +684,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     const prompt = buildTasteObserverPrompt();
     expect(prompt).toContain("Observations ONLY, never task directives");
     expect(prompt).toContain("NEVER tell the editorial agent what action to take");
-    expect(prompt).toContain("Silence is better than restating the prompt");
+    expect(prompt).toContain("Whenever you add, refine, or reinforce a taste preference");
     expect(prompt).toContain("Distinguishing taste from document facts");
     expect(prompt).not.toContain("\u2014");
   });
