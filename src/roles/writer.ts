@@ -321,9 +321,6 @@ export async function runZeroContextWriter(params: {
   } else {
     // Rotate to a fresh Writer session.
     const userParts: string[] = [];
-    if (exemplarContent?.trim()) {
-      userParts.push("=== GOLDEN VOICE EXEMPLAR (STYLE REFERENCE ONLY) ===", exemplarContent.trim());
-    }
     if (planContent?.trim()) {
       userParts.push("=== EDITORIAL BRIEF / PLAN ===", planContent.trim());
     }
@@ -332,6 +329,12 @@ export async function runZeroContextWriter(params: {
     }
     if (params.background?.trim()) {
       userParts.push("=== VERIFIED BACKGROUND & FACTS ===", params.background.trim());
+    }
+    if (exemplarContent?.trim()) {
+      userParts.push(
+        "=== GOLDEN VOICE EXEMPLAR (CADENCE & REGISTER ONLY — NEVER COPY PHRASING, OPENINGS, OR STRUCTURE) ===",
+        exemplarContent.trim(),
+      );
     }
     const peerDocPaths = [...(params.docConfig.peerDocs ?? []), ...(params.peerDocs ?? [])];
     if (params.config.writer?.includeFullPeerDocs) {

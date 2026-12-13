@@ -46,6 +46,7 @@ export interface RunEvalOptions {
   runId?: string;
   calibration?: Calibration;
   allowUncalibrated?: boolean;
+  judgeRubric?: string;
   judges: readonly EvalModel[];
   generatorModels?: readonly EvalModel[];
   executors?: Partial<Record<EvalVariantId, EvalVariantExecutor>>;
@@ -246,6 +247,7 @@ export async function runEvalMatrix(options: RunEvalOptions) {
       const params: Omit<PairwiseOptions, "llm"> = {
         judges: panel, surface: fixture.surface, draftA: a.draft, draftB: b.draft,
         telemetryA, telemetryB, brief: evalBrief(fixture), criteria: fixture.dynamicCriteria,
+        ...(options.judgeRubric ? { shadowRubric: options.judgeRubric } : {}),
       };
       const id = fingerprint([CACHE_VERSION, fixture.id, candidate.track, candidate.turn, kind, a, b, params, options.runtime?.cacheKey]);
       const file = path.join(cacheDir, `battle-${id}.json`);

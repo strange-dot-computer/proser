@@ -93,7 +93,7 @@ export function builtinEvalExecutor(variant: EvalVariantId): EvalVariantExecutor
       const model = resolveRoleConfig(config, "writer");
       const steerPrompt = track === "A" ? fixture.trackA.prompt : critiques.at(-1)!.userCritiqueVerbatim;
       const background = evalBrief(fixture);
-      const docConfig = { target: "draft.md", plan: "plan.md", exemplar: "exemplar.txt", surface: fixture.surface };
+      const docConfig = { target: "draft.md", plan: "plan.md", surface: fixture.surface };
       const safeConfig = { ...config, writer: { allowCodeRead: false, includeFullPeerDocs: false } };
       if (variant === "v0_raw_model") {
         const response = await llm.complete({
@@ -106,7 +106,6 @@ export function builtinEvalExecutor(variant: EvalVariantId): EvalVariantExecutor
         return { markdown: output.markdown, generatorModels: [model] };
       }
       await writeFileAtomic(path.join(scratchDir, "plan.md"), background);
-      await writeFileAtomic(path.join(scratchDir, "exemplar.txt"), fixture.goldenExemplar);
       if (previousDraft !== undefined) await writeFileAtomic(path.join(scratchDir, "draft.md"), previousDraft);
       const compressed = variant === "v2_compressed_reviewer";
       const writerParams = {
@@ -163,10 +162,9 @@ async function runPairwiseVariant(variant: EvalVariantId, context: EvalExecution
   const config = { ...context.config, writer: { allowCodeRead: false, includeFullPeerDocs: false } };
   const llm = requireFinished(context.llm);
   const classify = runtime?.classify;
-  const docConfig = { target: "draft.md", plan: "plan.md", exemplar: "exemplar.txt", surface: fixture.surface };
+  const docConfig = { target: "draft.md", plan: "plan.md", surface: fixture.surface };
   const brief = evalBrief(fixture);
   await writeFileAtomic(path.join(scratchDir, docConfig.plan), brief);
-  await writeFileAtomic(path.join(scratchDir, docConfig.exemplar), fixture.goldenExemplar);
   if (previousDraft !== undefined) await writeFileAtomic(path.join(scratchDir, docConfig.target), previousDraft);
 
   const critique = track === "B" ? critiques.at(-1)! : undefined;

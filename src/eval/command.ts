@@ -58,7 +58,7 @@ export async function handleEval(
   const allowed = command === "mine" && arg === "index" ? ["repos"]
     : command === "mine" && arg === "extract" ? ["repos", "tier", "model", "max-sessions", "max-windows", "max-tokens"]
     : command === "calibrate" && !arg ? ["pairs", "judges", "generators", "max-tokens", "via-pi"]
-    : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi", "allow-uncalibrated"]
+    : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi", "allow-uncalibrated", "judge-rubric"]
     : command === "blind" && arg ? ["export-shadow"]
     : undefined;
   if (!allowed || extra.length) throw new Error("Expected eval mine index, mine extract, calibrate, run, or blind <run-dir>.");
@@ -208,8 +208,10 @@ export async function handleEval(
     throw error;
   });
   const calibration = rawCalibration ? JSON.parse(rawCalibration) as RunEvalOptions["calibration"] : undefined;
+  const judgeRubricPath = flag("judge-rubric");
+  const judgeRubric = judgeRubricPath ? await readFile(resolve(judgeRubricPath), "utf8") : undefined;
   const result = await runEvalMatrix({
-    repoRoot, config, fixtures, judges, generatorModels, llm, calibration, allowUncalibrated,
+    repoRoot, config, fixtures, judges, generatorModels, llm, calibration, allowUncalibrated, judgeRubric,
     variants, track, maxFixtures, maxTokens, runId, executors, runtime: pi?.forConfig(config),
   });
   if (flags.json) print(result);
