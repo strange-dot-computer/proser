@@ -4,7 +4,7 @@ import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
 import { parseMarkdownSections } from "../markdown/sections.js";
 import { extractJsonBlock } from "../roles/prompts.js";
 import type { ProserConfig } from "../types.js";
-import { resolveDocEntry } from "../workspace/config.js";
+import { isForbiddenDocPath, resolveDocEntry } from "../workspace/config.js";
 import { readTextIfExists } from "../workspace/fs.js";
 
 export type ToolCallIntent =
@@ -419,6 +419,7 @@ async function evaluateDirectEditPath(
   repoRoot: string,
   cwd: string,
   rawPath: unknown,
+  config: ProserConfig,
 ): Promise<
   | { allowed: true }
   | { allowed: false; reason: string; isTargetMarkdownDoc?: boolean; relPosix?: string }
@@ -449,6 +450,21 @@ async function evaluateDirectEditPath(
   const realRel = path.relative(realRepo, realTarget).split(path.sep).join("/");
   const insideRepo = Boolean(realRel) && realRel !== ".." && !realRel.startsWith("../") && !path.isAbsolute(realRel);
 
+  const realPaths = async (values: string[]) => Promise.all(values.filter((v) => {
+    if (!v || path.isAbsolute(v)) return false;
+    const rel = path.relative(resolvedRepo, path.resolve(resolvedRepo, v));
+    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  }).map((v) => resolveNearestRealpath(path.resolve(repoRoot, v))));
+  const targets = await realPaths(Object.values(config.docs).map((entry) => entry.target));
+  const plans = await realPaths(Object.values(config.docs).flatMap((entry) => entry.plan ? [entry.plan] : []));
+  const guides = config.guides;
+  const guideValues = guides ? [guides.taste, guides.curator, guides.planner, guides.plan, guides.writer, guides.review, guides.coldReader, ...Object.values(guides.surfaces ?? {})].flatMap((v) => v ? (Array.isArray(v) ? v : [v]) : []) : [];
+  const guidePaths = await realPaths(guideValues);
+  const forbidden = isForbiddenDocPath(relPosix) || isForbiddenDocPath(realRel);
+  const isTarget = targets.includes(realTarget);
+  if (insideRepo && !forbidden && !isTarget && (plans.includes(realTarget) || guidePaths.includes(realTarget))) return { allowed: true };
+  if (forbidden || (isTarget && matchesAllowed)) return { allowed: false, reason: "Direct edit/write is blocked on document targets and internal .proser/ state files." };
+
   if (!matchesAllowed) {
     if (relPosix === ".proser" || relPosix.startsWith(".proser/")) {
       return {
@@ -464,7 +480,7 @@ async function evaluateDirectEditPath(
       isTargetMarkdownDoc,
       relPosix: realRel,
       reason:
-        "Direct file edit/write is only allowed on editorial plans and guides under .proser/ (or an explicit surgical wording/typo fix requested on this turn). Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
+        "Direct file edit/write is only allowed on editorial plans and guides under .proser/ (or an explicit surgical wording/typo fix requested on this turn). If this file is an editorial plan or brief, map it with `configure_doc` (setting `plan`) so `edit`, `write_plan`, `read_plan`, and `draft_doc` use it directly. Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
     };
   }
 
@@ -498,7 +514,7 @@ export function createToolCallIntentGuard() {
       // Allow built-in edit/write for editorial plans and guides under .proser/,
       // plus turn-scoped surgical `edit` patches on target markdown docs when explicitly requested by the user.
       if (event.toolName === "edit" || event.toolName === "write") {
-        const decision = await evaluateDirectEditPath(target.repoRoot, ctx.cwd, event.input?.path);
+        const decision = await evaluateDirectEditPath(target.repoRoot, ctx.cwd, event.input?.path, config);
         if (decision.allowed) {
           return undefined;
         }

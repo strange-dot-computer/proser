@@ -80,6 +80,7 @@ import {
   resolvePlanLintOptions,
   resolveStaticScanOptions,
   slugifyDoc,
+  updateRepoDocConfig,
 } from "../workspace/config.js";
 import { fileExists, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import {
@@ -282,6 +283,7 @@ const CORE_PROSER_TOOLS = [
   "set_workspace",
   "read_plan",
   "write_plan",
+  "configure_doc",
   "update_guide",
   "investigate_code",
   "draft_doc",
@@ -375,7 +377,9 @@ async function discoverWorkspaceDocs(
     byPath.set(normTarget, { slug, entry: { ...entry, target: normTarget }, registered: true });
   }
 
+  const configuredPlans = new Set(Object.values(config.docs).flatMap((entry) => entry.plan ? [entry.plan.replace(/\\/g, "/").replace(/^\.\//, "")] : []));
   for (const rel of discoveredPaths) {
+    if (configuredPlans.has(rel) && !byPath.has(rel)) continue;
     const isRootGuidance = !rel.includes("/") && PROSER_GUIDANCE_ROOT_FILES.has(rel.toLowerCase());
     if (isRootGuidance && !byPath.has(rel)) {
       continue;
@@ -1524,6 +1528,39 @@ export function registerProserPiExtension(
         ],
         details: { ok: true, workspaceRoot: resolved, branch, docCount: docs.length },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "configure_doc",
+    label: "Configure Document",
+    description: "Bind a document to an existing editorial brief and configure its metadata.",
+    parameters: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Document path or slug; optional when focused." },
+        plan: { type: "string", description: "Repo-relative editorial brief path." },
+        surface: { type: "string" },
+        exemplar: { type: "string" },
+        peer_docs: { type: "array", items: { type: "string" } },
+      },
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      try {
+        const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
+        if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { ok: false, error: "missing_doc" } };
+        const patch: Partial<DocConfig> = {
+          target: target.entry.target,
+          ...(typeof params.plan === "string" ? { plan: params.plan } : {}),
+          ...(typeof params.surface === "string" ? { surface: params.surface } : {}),
+          ...(typeof params.exemplar === "string" ? { exemplar: params.exemplar } : {}),
+          ...(Array.isArray(params.peer_docs) ? { peerDocs: params.peer_docs as string[] } : {}),
+        };
+        const result = await updateRepoDocConfig(target.repoRoot, target.slug, patch);
+        return { content: [{ type: "text", text: `.proser/config.json updated: ${JSON.stringify({ slug: result.slug, ...result.entry })}` }], details: { ok: true, slug: result.slug, ...result.entry } };
+      } catch (error) {
+        return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], details: { ok: false } };
+      }
     },
   });
 

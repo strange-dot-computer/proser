@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { StaticScanOptions } from "../scanner/static-scanner.js";
@@ -402,6 +402,52 @@ export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
   }
 
   return config;
+}
+
+export function isForbiddenDocPath(rel: string): boolean {
+  return [".proser/config.json", ".proser/state.json", ".proser/shadow-rubric.json", ".proser/coach-log.jsonl", ".proser/runs"].some((p) => rel === p || rel.startsWith(`${p}/`));
+}
+
+export async function resolveRepoPath(repoRoot: string, value: string): Promise<string> {
+  if (!value.trim() || path.isAbsolute(value)) throw new Error(`Path must be repo-relative: ${value}`);
+  const root = await realpath(repoRoot);
+  const absolute = path.resolve(repoRoot, value);
+  const relative = path.relative(path.resolve(repoRoot), absolute).split(path.sep).join("/");
+  if (!relative || relative === ".." || relative.startsWith("../") || isForbiddenDocPath(relative)) throw new Error(`Unsafe document path: ${value}`);
+  let current = absolute;
+  const suffix: string[] = [];
+  while (true) {
+    try { current = path.join(await realpath(current), ...suffix.reverse()); break; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      const parent = path.dirname(current);
+      if (parent === current) throw err;
+      suffix.push(path.basename(current)); current = parent;
+    }
+  }
+  const realRel = path.relative(root, current).split(path.sep).join("/");
+  if (!realRel || realRel === ".." || realRel.startsWith("../") || path.isAbsolute(realRel) || isForbiddenDocPath(realRel)) throw new Error(`Unsafe document path: ${value}`);
+  return realRel;
+}
+
+export async function updateRepoDocConfig(repoRoot: string, docKeyOrPath: string, patch: Partial<DocConfig>): Promise<{ slug: string; entry: DocConfig }> {
+  const raw = await readTextIfExists(getRepoConfigPath(repoRoot));
+  const repo = raw ? JSON.parse(raw) as Partial<ProserConfig> : {};
+  const config = { ...createDefaultConfig(), docs: repo.docs ?? {} };
+  const { slug, entry } = resolveDocEntry(config, docKeyOrPath);
+  const safePatch: Partial<DocConfig> = {};
+  for (const key of ["target", "surface", "plan", "exemplar", "peerDocs"] as const) {
+    if (patch[key] !== undefined) Object.assign(safePatch, { [key]: patch[key] });
+  }
+  const updated = { ...entry, ...safePatch };
+  const target = await resolveRepoPath(repoRoot, updated.target);
+  const plan = updated.plan !== undefined ? await resolveRepoPath(repoRoot, updated.plan) : undefined;
+  if (plan === target) throw new Error("The plan must not equal the target document.");
+  if (updated.exemplar !== undefined) await resolveRepoPath(repoRoot, updated.exemplar);
+  for (const peer of updated.peerDocs ?? []) await resolveRepoPath(repoRoot, peer);
+  repo.docs = { ...(repo.docs ?? {}), [slug]: updated };
+  await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(repo, null, 2)}\n`);
+  return { slug, entry: updated };
 }
 
 export async function saveConfig(repoRoot: string, config: ProserConfig): Promise<void> {

@@ -89,6 +89,38 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("configures a repo-only brief and routes plan tools to it", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(path.join(repo, ".proser/config.json"), JSON.stringify({ custom: true, docs: {} }));
+    await mkdir(path.join(repo, "docs"));
+    await writeFile(path.join(repo, "docs/brief.md"), "Original brief\n");
+    const globalHome = await mkdtemp(path.join(os.tmpdir(), "proser-global-"));
+    tempDirs.push(globalHome);
+    await mkdir(path.join(globalHome, ".config/proser"), { recursive: true });
+    await writeFile(path.join(globalHome, ".config/proser/config.json"), JSON.stringify({ defaults: { provider: "secret-provider", model: "secret-model" } }));
+    const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(globalHome);
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    const ctx = h.makeCtx(repo);
+    const call = (name: string, params: object) => h.tools.get(name).execute("id", params, undefined, undefined, ctx);
+    expect((await call("configure_doc", { plan: "docs/brief.md", surface: "guide", peer_docs: ["README.md"] })).details.ok).toBe(true);
+    const saved = JSON.parse(await readFile(path.join(repo, ".proser/config.json"), "utf8"));
+    expect(saved).toEqual({ custom: true, docs: { readme: { target: "README.md", surface: "guide", plan: "docs/brief.md", peerDocs: ["README.md"] } } });
+    expect((await call("configure_doc", { plan: "README.md" })).details.ok).toBe(false);
+    expect((await call("configure_doc", { plan: ".proser/shadow-rubric.json" })).details.ok).toBe(false);
+    expect((await call("configure_doc", { plan: "../outside.md" })).details.ok).toBe(false);
+    expect((await call("configure_doc", { plan: "" })).details.ok).toBe(false);
+    await h.handlers.get("session_start")![0]({}, ctx);
+    expect(h.getActiveTools()).toContain("configure_doc");
+    const listed = JSON.parse((await call("list_docs", { format: "json" })).content[0].text);
+    expect(listed.some((entry: { path: string }) => entry.path === "docs/brief.md")).toBe(false);
+    expect(await h.handlers.get("tool_call")![0]({ toolName: "edit", input: { path: "docs/brief.md" } }, ctx)).toBeUndefined();
+    expect((await call("read_plan", {})).content[0].text).toContain("Original brief");
+    await call("write_plan", { content: "Updated brief" });
+    expect(await readFile(path.join(repo, "docs/brief.md"), "utf8")).toBe("Updated brief\n");
+    homeSpy.mockRestore();
+  });
+
   it("restores workspace state when the session tree changes", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();

@@ -154,6 +154,23 @@ describe("Proser Pi tool_call intent guard", () => {
   });
 
 
+  it("allows configured plans and guides without allowing targets or internal state", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-config-guard-"));
+    try {
+      const guard = createToolCallIntentGuard();
+      const configured = createDefaultConfig();
+      configured.docs = { readme: { target: "README.md", surface: "readme", plan: "docs/brief.md" }, bad: { target: "target.md", surface: "guide", plan: "target.md" } };
+      configured.guides = { taste: "docs/taste.md", surfaces: { guide: ["docs/guide.md"] } };
+      const check = (file: string, toolName = "edit") => guard.evaluate({ toolName, input: { path: file } }, configured, { cwd: repoRoot }, { repoRoot });
+      for (const file of ["docs/brief.md", "docs/taste.md", "docs/guide.md"]) {
+        expect(await check(file)).toBeUndefined();
+        expect(await check(file, "write")).toBeUndefined();
+      }
+      for (const file of ["README.md", "target.md", ".proser/config.json"]) expect(await check(file)).toMatchObject({ block: true });
+      expect((await check("docs/unbound.md"))?.reason).toContain("configure_doc");
+    } finally { await rm(repoRoot, { recursive: true, force: true }); }
+  });
+
   it("classifies changes to locked invariants of the focused plan and allows an intentional retry", async () => {
     const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-guard-"));
     try {
