@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { initWorkspace } from "../src/workspace/config.js";
 import {
   saveHumanReviewRound,
+  skipHumanReviewFollowUp,
   describeReviewRound,
   followUpCandidates,
   pendingReviewRounds,
@@ -55,6 +56,7 @@ it("records two blind rounds without writing the draft and ingests each round on
       feedback: "Either works.", annotations: [], followUp: true,
     });
     expect(followUpCandidates(run, replay)).toBeUndefined();
+    expect(replay.followUpRounds?.[0]).toMatchObject({ judgeWinnerRank: 2, agreedWithJudge: false });
     expect(pendingReviewRounds(replay).map(({ index }) => index)).toEqual([1]);
     expect((await listPendingHumanReviews(repoRoot))[0]).toEqual(replay);
     await markHumanReviewIngested(repoRoot, runDir);
@@ -65,6 +67,32 @@ it("records two blind rounds without writing the draft and ingests each round on
       await writeFile(path.join(repoRoot, runDir, "human-review.json"), JSON.stringify(legacy));
       expect(await loadHumanReview(repoRoot, runDir)).toMatchObject({ winner, appliedToDoc: true });
     }
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+it("closes a skipped follow-up without reopening ingestion or allowing a stale vote", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-human-review-skip-"));
+  try {
+    const runDir = ".proser/runs/readme/review";
+    const ranked = [1, 2, 3].map((rank) => ({
+      rank, file: `candidate-${rank}.md`, model: null, source: null, average: null, angle: null,
+    }));
+    await mkdir(path.join(repoRoot, runDir), { recursive: true });
+    await writeFile(path.join(repoRoot, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked }));
+    for (const { file, rank } of ranked) await writeFile(path.join(repoRoot, runDir, file), `Draft ${rank}`);
+    const vote = { repoRoot, runDir, winner: "A" as const, feedback: "First vote", annotations: [] };
+    await saveHumanReviewRound({ ...vote, blindMapping: { A: ranked[0], B: ranked[1] } });
+    const ingested = await markHumanReviewIngested(repoRoot, runDir);
+    const run = (await findLatestComparableRun(repoRoot))!;
+    const skipped = await skipHumanReviewFollowUp(repoRoot, run);
+    expect(skipped).toEqual({ ...ingested, followUpSkipped: true });
+    expect(await skipHumanReviewFollowUp(repoRoot, run)).toEqual(skipped);
+    expect(await listPendingHumanReviews(repoRoot)).toEqual([]);
+    await expect(saveHumanReviewRound({
+      ...vote, blindMapping: { A: ranked[0], B: ranked[2] }, followUp: true,
+    })).rejects.toThrow("comparison round is unavailable");
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
   }

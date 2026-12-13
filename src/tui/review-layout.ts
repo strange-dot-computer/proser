@@ -8,7 +8,7 @@ import type { ReaderMode } from "./reader-mode.js";
 export type View = CompareViewMode | ReaderMode;
 export type ReviewHit =
   | { kind: "view"; view: View }
-  | { kind: "diff" | "save" | "feedback" | "note" | "saveAnnotation" | "cancelAnnotation" }
+  | { kind: "diff" | "skip" | "save" | "feedback" | "note" | "saveAnnotation" | "cancelAnnotation" }
   | { kind: "verdict"; verdict: HumanReviewVerdict }
   | { kind: "edit" | "delete"; index: number }
   | { kind: "line"; option: HumanReviewAnnotation["option"]; line: number };
@@ -21,11 +21,11 @@ export interface HitRegion {
   hit: ReviewHit;
 }
 
-export function controlRegions(y: number, controls: { label: string; hit: ReviewHit }[], x = 1): HitRegion[] {
+export function controlRegions(y: number, controls: { label: string; hit: ReviewHit }[], x = 1, gap = 1): HitRegion[] {
   return controls.map(({ label, hit }) => {
     const width = stringWidth(label);
     const region = { x, y, width, hit };
-    x += width + 1;
+    x += width + gap;
     return region;
   });
 }
@@ -36,25 +36,25 @@ interface FormControl {
   active?: boolean;
 }
 
-export function layoutFormActions(y: number, columns: number, left: FormControl[], right: FormControl[]) {
-  const rowWidth = (items: FormControl[]) =>
-    items.reduce((width, { label }) => width + stringWidth(label), 0) + Math.max(0, items.length - 1);
-  const wrap = (items: FormControl[]) => {
+export function layoutFormActions(y: number, columns: number, left: FormControl[], right: FormControl[], rightGap = 1) {
+  const rowWidth = (items: FormControl[], gap = 1) =>
+    items.reduce((width, { label }) => width + stringWidth(label), 0) + Math.max(0, items.length - 1) * gap;
+  const wrap = (items: FormControl[], gap = 1) => {
     const rows: FormControl[][] = [];
     for (const item of items) {
       const row = rows.at(-1);
-      if (row && rowWidth(row) + 1 + stringWidth(item.label) <= columns) row.push(item);
+      if (row && rowWidth(row, gap) + gap + stringWidth(item.label) <= columns) row.push(item);
       else rows.push([item]);
     }
     return rows;
   };
-  const rows = left.length && right.length && rowWidth(left) + 1 + rowWidth(right) <= columns
+  const rows = left.length && right.length && rowWidth(left) + 1 + rowWidth(right, rightGap) <= columns
     ? [{ left, right }]
-    : [...wrap(left).map((items) => ({ left: items, right: [] })), ...wrap(right).map((items) => ({ left: [], right: items }))];
+    : [...wrap(left).map((items) => ({ left: items, right: [] })), ...wrap(right, rightGap).map((items) => ({ left: [], right: items }))];
 
   return rows.map((row, index) => [
     ...controlRegions(y + index, row.left).map((region, i) => ({ ...row.left[i], ...region })),
-    ...controlRegions(y + index, row.right, Math.max(1, columns - rowWidth(row.right) + 1))
+    ...controlRegions(y + index, row.right, Math.max(1, columns - rowWidth(row.right, rightGap) + 1), rightGap)
       .map((region, i) => ({ ...row.right[i], ...region })),
   ].map((control) => ({ ...control, width: Math.min(control.width, columns - control.x + 1) })));
 }

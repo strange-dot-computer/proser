@@ -652,14 +652,15 @@ describe("Proser interactive Pi extension", () => {
     expect(reviewJson.eliminated).toHaveLength(1);
   });
 
-  it("feeds a saved blind decision and candidate excerpts to the Coach once and returns verbatim feedback", async () => {
+  it("feeds every saved blind round to Editorial and the Coach once, with verdicts and verbatim feedback", async () => {
     const repo = await makeTempRepo();
     const runDir = ".proser/runs/readme/2026-12-14-review";
     await mkdir(path.join(repo, runDir), { recursive: true });
-    const ranked = [1, 2].map((rank) => ({ rank, file: `candidate-${rank}.md`, model: "mock", source: "writer", average: 4, angle: null }));
+    const ranked = [1, 2, 3].map((rank) => ({ rank, file: `candidate-${rank}.md`, model: "mock", source: "writer", average: 4, angle: null }));
     await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked, appliedCandidate: 1 }));
     await writeFile(path.join(repo, runDir, ranked[0].file), "# The winning opening");
     await writeFile(path.join(repo, runDir, ranked[1].file), "# The losing opening");
+    await writeFile(path.join(repo, runDir, ranked[2].file), "# The challenger");
     const { saveHumanReviewRound } = await import("../src/workspace/human-review.js");
     const feedback = "The first lands.\n  Keep that pacing.";
     await saveHumanReviewRound({
@@ -667,27 +668,38 @@ describe("Proser interactive Pi extension", () => {
       blindMapping: { A: ranked[1], B: ranked[0] }, feedback,
       annotations: [{ id: "opening", option: "B", startLine: 1, endLine: 1, quote: "", note: "Keep this hook." }],
     });
+    const followUpFeedback = "The challenger lands.\n  Keep the cadence.";
+    await saveHumanReviewRound({
+      repoRoot: repo, runDir, winner: "A", followUp: true,
+      blindMapping: { A: ranked[2], B: ranked[0] }, feedback: followUpFeedback,
+      annotations: [{ id: "challenge", option: "A", startLine: 1, endLine: 1, quote: "", note: "Keep this cadence." }],
+    });
+    const expectReview = (input: string) => {
+      expect(input).toContain(feedback);
+      expect(input).toContain("Candidate 1 beat Candidate 2");
+      expect(input).toContain("Option B (Candidate 1) lines 1–1\nQuote:\n# The winning opening\nNote:\nKeep this hook.");
+      expect(input).toContain(followUpFeedback);
+      expect(input).toContain("Candidate 3 beat Candidate 1");
+      expect(input).toContain("Option A (Candidate 3) lines 1–1\nQuote:\n# The challenger\nNote:\nKeep this cadence.");
+    };
     const h = createHarness();
     const complete = vi.fn(async (request: LlmRequest) => {
       const input = request.messages[0].content;
-      expect(input).toContain(feedback);
+      expectReview(input);
       expect(input).toContain("Round 1 · Option B (Candidate 1)\n# The winning opening");
       expect(input).toContain("Round 1 · Option A (Candidate 2)\n# The losing opening");
-      expect(input).toContain("Candidate 1 beat Candidate 2");
-      expect(input).toContain("Option B (Candidate 1) lines 1–1\nQuote:\n# The winning opening\nNote:\nKeep this hook.");
+      expect(input).toContain("Round 2 · Option A (Candidate 3)\n# The challenger");
       return { text: '{"mutations":[]}', toolCalls: [], stopReason: "stop" };
     });
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: { complete } });
     const ctx = h.makeCtx(repo);
     const hook = h.handlers.get("before_agent_start")![0];
     const next = await hook({ prompt: "" }, ctx);
-    expect(next.message.content).toContain(feedback);
-    expect(next.message.content).toContain("Candidate 1 beat Candidate 2");
-    expect(next.message.content).toContain("Option B (Candidate 1) lines 1–1\nQuote:\n# The winning opening\nNote:\nKeep this hook.");
+    expectReview(next.message.content);
     expect((await hook({ prompt: "" }, ctx)).message).toBeUndefined();
     expect(complete).toHaveBeenCalledTimes(1);
     const log = JSON.parse((await readFile(path.join(repo, ".proser/coach-log.jsonl"), "utf8")).trim());
-    expect(log).toMatchObject({ trigger: "human_review", feedback });
+    expect(log).toMatchObject({ trigger: "human_review", rounds: [{ feedback }, { feedback: followUpFeedback }] });
   });
 
   it("starts workspace-wide with no upfront doc, discovers all docs via list_docs, and coordinates multi-doc Writer sessions independently", async () => {

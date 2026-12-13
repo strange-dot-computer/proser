@@ -16,10 +16,8 @@ import {
 } from "./state.js";
 
 export interface Reveal {
-  rows: string[];
-  agreement: string;
+  rounds: { title?: string; rows: string[]; agreement: string }[];
   confirmation: string;
-  followUp?: string;
 }
 
 export interface ReviewSubmission {
@@ -28,15 +26,24 @@ export interface ReviewSubmission {
   annotations: HumanReviewAnnotation[];
 }
 
-export interface ComparisonProps {
-  options: [{ label: string; markdown: string }, { label: string; markdown: string }];
-  target: string;
-  initialMode?: ReaderMode;
-  savedReveal?: Reveal;
-  onSubmit(input: ReviewSubmission): Promise<Reveal>;
+const emptyDrafts = [{ label: "", markdown: "" }, { label: "", markdown: "" }] as const;
+
+export interface ComparisonRound {
+  options: readonly [{ label: string; markdown: string }, { label: string; markdown: string }];
+  indicator?: string;
+  onSubmit(input: ReviewSubmission): Promise<ComparisonScreen>;
+  onSkip(): Promise<Reveal | void> | Reveal | void;
 }
 
-type Result = "next" | "quit" | "follow-up";
+export type ComparisonScreen = ComparisonRound | Reveal;
+
+export interface ComparisonProps {
+  screen: ComparisonScreen;
+  target: string;
+  initialMode?: ReaderMode;
+}
+
+type Result = "next" | "quit";
 
 function useDimensions() {
   const { stdout } = useStdout();
@@ -83,13 +90,16 @@ function inputRows(input: TextInput, layout: ReturnType<typeof layoutTextInput>,
   });
 }
 
-function Comparison({ options, target, initialMode, savedReveal, onSubmit }: ComparisonProps) {
+function Comparison({ screen: initialScreen, target, initialMode }: ComparisonProps) {
   const { exit } = useApp();
   const { stdout, write } = useStdout();
   const { columns, lines } = useDimensions();
   const [reader, setReader] = useState<ReaderState>({ active: 0, offset: 0, lens: false, modeOverride: initialMode });
   const [review, setReview] = useState(() => initialReview(columns, initialMode));
-  const [reveal, setReveal] = useState(savedReveal);
+  const [stage, setStage] = useState(initialScreen);
+  const reveal = "rounds" in stage ? stage : undefined;
+  const round = "options" in stage ? stage : undefined;
+  const options = round?.options ?? emptyDrafts;
   const [error, setError] = useState<string>();
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -152,7 +162,10 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
   const verdictActions = layoutFormActions(1, columns, verdicts.map((verdict) => ({
     label: formatVerdictRadio(verdict, review.verdict === verdict), hit: { kind: "verdict", verdict },
     active: review.verdict === verdict || (!review.verdict && review.focus === "verdict"),
-  })), [{ label: COPY.submit, hit: { kind: "save" }, active: review.focus === "save" }]);
+  })), [
+    { label: COPY.skip, hit: { kind: "skip" }, active: review.focus === "skip" },
+    { label: COPY.submit, hit: { kind: "save" }, active: review.focus === "save" },
+  ], 2);
   const { dock, showViewControls, showCanvas, feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote } = reviewDockLayout({
     lines, flow, ide: review.ide, annotations: review.annotations.length,
     composing: Boolean(review.composer), notice: Boolean(error || busy),
@@ -183,19 +196,44 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     }
   };
 
-  const submit = () => {
+  const finishReview = async (action: () => ComparisonScreen | void | Promise<ComparisonScreen | void>) => {
     if (saving.current || review.composer) return;
-    if (!review.verdict) {
+    saving.current = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const next = await action();
+      if (!next) {
+        exit("next");
+        return;
+      }
+      if ("options" in next) {
+        setReview(initialReview(columns, reader.modeOverride));
+        setReader((state) => ({ ...state, active: 0, offset: 0 }));
+        press.current = undefined;
+      }
+      setStage(next);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
+  };
+
+  const submit = () => {
+    if (!round || saving.current || review.composer) return;
+    const { verdict, feedback, annotations } = review;
+    if (!verdict) {
       setError(COPY.verdictRequired);
       setReview((state) => ({ ...state, focus: "verdict" }));
       return;
     }
-    saving.current = true;
-    setBusy(true);
-    setError(undefined);
-    void onSubmit({ winner: review.verdict, feedback: review.feedback.feedback, annotations: review.annotations })
-      .then(setReveal, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
-      .finally(() => { saving.current = false; setBusy(false); });
+    void finishReview(() => round.onSubmit({ winner: verdict, feedback: feedback.feedback, annotations }));
+  };
+
+  const skip = () => {
+    if (round) void finishReview(round.onSkip);
   };
 
   const activate = (hit: ReviewHit) => {
@@ -210,6 +248,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         break;
       case "diff": setReader((state) => ({ ...state, lens: !state.lens })); break;
       case "save": submit(); break;
+      case "skip": skip(); break;
       case "verdict": setReview((state) => ({ ...state, focus: "verdict", verdict: hit.verdict })); setError(undefined); break;
       case "feedback": setReview((state) => state.composer ? state : { ...state, focus: "feedback" }); break;
       case "edit": setReview((state) => startAnnotation({ ...state, selected: hit.index }, state.annotations[hit.index])); break;
@@ -244,8 +283,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     if (!pasting.current && key.ctrl && input === "c") { exit("quit"); return; }
     if (reveal) {
       if (pasting.current) return;
-      if (input === "n" && reveal.followUp) exit("follow-up");
-      else if (input === "q" || key.return) exit(input === "q" ? "quit" : "next");
+      if (input === "q" || key.return) exit(input === "q" ? "quit" : "next");
       return;
     }
     if (pasting.current) {
@@ -286,6 +324,8 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
       } else if (key.backspace || key.delete || input === "d") {
         setReview((state) => deleteAnnotation(state, state.selected));
       }
+    } else if (review.focus === "skip" && (key.return || input === " ")) {
+      skip();
     } else if (review.focus === "save" && key.return) {
       submit();
     } else if (review.focus === "verdict") {
@@ -303,15 +343,18 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
 
   if (reveal) {
     screen.push(<Text bold color="cyan">{COMPARE_REVEAL_COPY.title}</Text>);
-    for (const row of reveal.rows) screen.push(<Text wrap="truncate-end">{terminalText(row)}</Text>);
-    screen.push(<Text bold>{terminalText(reveal.agreement)}</Text>, <Text>{terminalText(reveal.confirmation)}</Text>);
-    if (reveal.followUp) screen.push(<Text color="cyan" wrap="truncate-end">[n] {reveal.followUp}</Text>);
+    for (const { title, rows, agreement } of reveal.rounds) {
+      if (title) screen.push(<Text bold color="cyan">{title}</Text>);
+      for (const row of rows) screen.push(<Text wrap="truncate-end">{terminalText(row)}</Text>);
+      screen.push(<Text bold wrap="truncate-end">{terminalText(agreement)}</Text>);
+    }
+    screen.push(<Text wrap="truncate-end">{terminalText(reveal.confirmation)}</Text>);
     screen.push(<Text dimColor>{COMPARE_REVEAL_COPY.exitHint}</Text>);
   } else if (flowReading) {
-    screen.push(<Text bold wrap="truncate-end">{reader.stacked ? COPY.stacked : options[reader.active].label} · {COPY.flow} · {COMPARE_HEADER_COPY.diffLens[reader.lens ? "on" : "off"]}</Text>);
+    screen.push(<Text bold wrap="truncate-end">{round?.indicator && `${round.indicator} · `}{reader.stacked ? COPY.stacked : options[reader.active].label} · {COPY.flow} · {COMPARE_HEADER_COPY.diffLens[reader.lens ? "on" : "off"]}</Text>);
     screen.push(<Text dimColor wrap="truncate-end">{columns < 60 ? COPY.compactFlowHints : COPY.flowHints}</Text>);
   } else {
-    screen.push(<Text bold wrap="truncate-end">{terminalText(target)} · {COMPARE_HEADER_COPY.blindBadge}</Text>);
+    screen.push(<Text bold wrap="truncate-end">{round?.indicator && `${round.indicator} · `}{terminalText(target)} · {COMPARE_HEADER_COPY.blindBadge}</Text>);
     if (showViewControls) controls([
       { label: `[${COMPARE_HEADER_COPY.viewMode["side-by-side"]}]`, hit: { kind: "view", view: "side-by-side" }, active: !flow && side },
       { label: `[${COMPARE_HEADER_COPY.viewMode.single}]`, hit: { kind: "view", view: "single" }, active: !flow && !side },
@@ -388,7 +431,7 @@ export async function runComparison(props: ComparisonProps): Promise<Result> {
   });
   try {
     const result = await app.waitUntilExit();
-    return result === "next" || result === "follow-up" ? result : "quit";
+    return result === "next" ? result : "quit";
   } finally {
     app.cleanup();
   }

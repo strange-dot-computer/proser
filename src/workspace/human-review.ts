@@ -141,7 +141,8 @@ async function readHumanReview(repoRoot: string, runDir: string): Promise<HumanR
       !["A", "B", "C", "tie", "blend", "none"].includes(record.winner) ||
       !record.blindMapping || typeof record.blindMapping !== "object" ||
       (record.annotations !== undefined && !Array.isArray(record.annotations)) ||
-      (record.followUpRounds !== undefined && !Array.isArray(record.followUpRounds))) {
+      (record.followUpRounds !== undefined && !Array.isArray(record.followUpRounds)) ||
+      (record.followUpSkipped !== undefined && record.followUpSkipped !== true)) {
     throw new Error(`Invalid human review in ${runDir}.`);
   }
   return record;
@@ -210,12 +211,25 @@ export function reviewExcerpt(markdown: string, startLine: number, endLine: numb
   return markdown.split(/\r?\n/).slice(startLine - 1, endLine).join("\n");
 }
 
-export function followUpCandidates(run: ComparableRun, review: HumanReviewRecord): HumanReviewCandidate[] | undefined {
+export function followUpCandidates(run: ComparableRun, review: HumanReviewRecord): [HumanReviewCandidate, HumanReviewCandidate] | undefined {
   const next = run.ranked[2];
   const finalist = run.ranked.slice(0, 2).find((candidate) =>
     candidate.rank === (review.winningCandidateRank ?? run.ranked[0].rank));
-  if (!next || !finalist || review.followUpRounds?.length || review.blindMapping.C) return undefined;
+  if (!next || !finalist || review.followUpRounds?.length || review.followUpSkipped || review.blindMapping.C ||
+      (review.winner !== "A" && review.winner !== "B" && review.winner !== "tie")) return undefined;
   return [finalist, next];
+}
+
+export async function skipHumanReviewFollowUp(repoRoot: string, run: ComparableRun): Promise<HumanReviewRecord> {
+  const runDir = await resolveRun(repoRoot, run.runDir);
+  return withDocLock(repoRoot, `human-review-${sha256(runDir)}`, async () => {
+    const previous = await readHumanReview(repoRoot, runDir);
+    if (previous?.followUpSkipped || previous?.followUpRounds?.length) return previous;
+    if (!previous || !followUpCandidates(run, previous)) throw new Error("This comparison round is unavailable.");
+    const record = { ...previous, followUpSkipped: true } as const;
+    await saveHumanReview(repoRoot, record);
+    return record;
+  }, 5_000);
 }
 
 export async function saveHumanReviewRound(params: {
@@ -257,12 +271,12 @@ export async function saveHumanReviewRound(params: {
       seen.add(annotation.id);
       return { ...annotation, quote: reviewExcerpt(draft, annotation.startLine, annotation.endLine) };
     });
-    const judgeWinnerRank = params.followUp ? null : run.judgeWinnerRank;
+    const judgeWinnerRank = params.followUp ? Math.min(a.rank, b.rank) : run.judgeWinnerRank;
     const winningCandidateRank = winner === "tie" ? null : blindMapping[winner].rank;
     const round: HumanReviewRound = {
       winner, blindMapping, winningCandidateRank, judgeWinnerRank, feedback,
       reviewedAt: new Date().toISOString(),
-      agreedWithJudge: params.followUp ? null : winningCandidateRank === judgeWinnerRank,
+      agreedWithJudge: winningCandidateRank === judgeWinnerRank,
       ...(annotations.length ? { annotations } : {}),
     };
     const record: HumanReviewRecord = previous

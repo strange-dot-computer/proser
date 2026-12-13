@@ -1,14 +1,14 @@
 import {
-  followUpCandidates, loadHumanReview, readHumanReviewCandidate, resolveCompareTarget, saveHumanReviewRound,
+  followUpCandidates, loadHumanReview, readHumanReviewCandidate, resolveCompareTarget, saveHumanReviewRound, skipHumanReviewFollowUp,
 } from "../workspace/human-review.js";
-import type { HumanReviewRecord, HumanReviewRound } from "../types.js";
+import type { HumanReviewCandidate, HumanReviewRecord, HumanReviewRound } from "../types.js";
 import { draftLabels, optionLetters, shuffleBlindOptions } from "./blind-options.js";
 import {
-  blindOptionLabel, COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, COMPARE_REVIEW_COPY,
-  formatJudgeAgreement, formatProvenanceLine,
+  blindOptionLabel, COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY,
+  formatComparisonRound, formatProvenanceLine,
 } from "./copy.js";
 import type { ReaderMode } from "./reader-mode.js";
-import type { Reveal } from "./comparison.js";
+import type { ComparisonRound, ComparisonScreen, Reveal } from "./comparison.js";
 
 export async function resolveComparison(cwd: string, inputPath?: string) {
   const target = await resolveCompareTarget(cwd, inputPath);
@@ -16,67 +16,73 @@ export async function resolveComparison(cwd: string, inputPath?: string) {
   return target;
 }
 
-function comparisonReveal(round: HumanReviewRecord | HumanReviewRound, followUp?: string): Reveal {
+function revealRound(round: HumanReviewRecord | HumanReviewRound, title?: string): Reveal["rounds"][number] {
   const mapping: HumanReviewRecord["blindMapping"] = round.blindMapping;
-  const entries = optionLetters.flatMap((letter) => {
+  const rows = optionLetters.flatMap((letter, index) => {
     const candidate = mapping[letter];
-    return candidate ? [{ letter, candidate }] : [];
+    return candidate ? [formatProvenanceLine({
+      label: blindOptionLabel(index), candidateNumber: candidate.rank,
+      model: candidate.model ?? undefined, source: candidate.source ?? undefined, judgeScore: candidate.average,
+      isWinner: letter === round.winner, isJudgePick: candidate.rank === round.judgeWinnerRank,
+    })] : [];
   });
-  const picked = entries.findIndex(({ letter }) => letter === round.winner);
-  const judge = entries.findIndex(({ candidate }) => candidate.rank === round.judgeWinnerRank);
+  if (round.winner === "tie") rows.push(COMPARE_REVEAL_COPY.tiePick);
   return {
-    rows: entries.map(({ candidate }, index) =>
-      formatProvenanceLine({
-        label: blindOptionLabel(index), candidateNumber: candidate.rank,
-        model: candidate.model ?? undefined, judgeScore: candidate.average,
-        isWinner: index === picked, isJudgePick: index === judge,
-      }) + (candidate.source ? ` | ${candidate.source}` : "")),
-    agreement: round.agreedWithJudge !== null
-      ? COMPARE_REVEAL_COPY.judgeAgreement[round.agreedWithJudge ? "agreed" : "overrode"]
-      : formatJudgeAgreement({
-          decisionKind: picked < 0 ? "tie" : "option",
-          pickedOptionIndex: picked < 0 ? undefined : picked, judgeWinnerIndex: judge < 0 ? undefined : judge,
-        }),
-    confirmation: COMPARE_REVEAL_COPY.savedPrefix + ("appliedToDoc" in round && round.appliedToDoc
+    title, rows,
+    agreement: round.agreedWithJudge === null
+      ? COMPARE_REVEAL_COPY.noJudgePick
+      : COMPARE_REVEAL_COPY.judgeAgreement[round.agreedWithJudge ? "agreed" : "overrode"],
+  };
+}
+
+function comparisonReveal(review: HumanReviewRecord, multipleRounds: boolean): Reveal {
+  return {
+    rounds: [review, ...(review.followUpRounds ?? [])].map((round, index) =>
+      revealRound(round, multipleRounds ? formatComparisonRound(index + 1) : undefined)),
+    confirmation: COMPARE_REVEAL_COPY.savedPrefix + (review.appliedToDoc
       ? COMPARE_REVEAL_COPY.legacyAppliedSuffix
       : COMPARE_REVEAL_COPY.savedNoDiskSuffix),
-    followUp,
   };
 }
 
 export async function runCompare(cwd: string, inputPath?: string, initialMode?: ReaderMode): Promise<void> {
   const { repoRoot, run } = await resolveComparison(cwd, inputPath);
-  let saved = await loadHumanReview(repoRoot, run.runDir);
-  const { runComparison } = await import("./comparison.js");
-  const nextLabel = (record: HumanReviewRecord) => followUpCandidates(run, record)
-    ? record.winner === "tie" ? COMPARE_REVIEW_COPY.nextRoundAfterTie : COMPARE_REVIEW_COPY.nextRound
-    : undefined;
+  const saved = await loadHumanReview(repoRoot, run.runDir);
+  const finalists = run.ranked.slice(0, 2);
+  const multipleRounds = run.ranked.length === 3 && !saved?.blindMapping.C;
+  const reveal = (review: HumanReviewRecord) => comparisonReveal(review, multipleRounds);
+  const draftByRank = new Map<number, string>();
 
-  let followUp = false;
-  while (true) {
-    const pool = followUp && saved ? followUpCandidates(run, saved) : run.ranked.slice(0, 2);
-    if (!pool) return;
+  function openRound(pool: HumanReviewCandidate[], followUp: boolean): ComparisonRound {
     const [a, b] = shuffleBlindOptions(pool);
-    const drafts = await Promise.all([a, b].map(async (candidate) => {
-      const markdown = await readHumanReviewCandidate(repoRoot, run.runDir, candidate);
-      if (markdown === null) throw new Error(COMPARE_HEADER_COPY.emptyState);
-      return markdown;
-    }));
-    const result = await runComparison({
-      options: draftLabels([drafts[0], drafts[1]]),
-      target: run.target,
-      initialMode,
-      savedReveal: !followUp && saved
-        ? comparisonReveal(saved.followUpRounds?.at(-1) ?? saved, nextLabel(saved))
-        : undefined,
+    return {
+      options: draftLabels([draftByRank.get(a.rank)!, draftByRank.get(b.rank)!]),
+      indicator: multipleRounds ? formatComparisonRound(followUp ? 2 : 1, 2) : undefined,
       async onSubmit(submission) {
-        saved = await saveHumanReviewRound({
+        const record = await saveHumanReviewRound({
           ...submission, repoRoot, runDir: run.runDir, blindMapping: { A: a, B: b }, followUp,
         });
-        return comparisonReveal(saved.followUpRounds?.at(-1) ?? saved, nextLabel(saved));
+        const next = followUpCandidates(run, record);
+        return next ? openRound(next, true) : reveal(record);
       },
-    });
-    if (result !== "follow-up" || followUp) return;
-    followUp = true;
+      async onSkip() {
+        if (followUp) return reveal(await skipHumanReviewFollowUp(repoRoot, run));
+      },
+    };
   }
+
+  const resume = saved && followUpCandidates(run, saved);
+  let screen: ComparisonScreen;
+  if (saved && !resume) {
+    screen = reveal(saved);
+  } else {
+    await Promise.all(run.ranked.map(async (candidate) => {
+      const markdown = await readHumanReviewCandidate(repoRoot, run.runDir, candidate);
+      if (markdown === null) throw new Error(COMPARE_HEADER_COPY.emptyState);
+      draftByRank.set(candidate.rank, markdown);
+    }));
+    screen = openRound(resume || finalists, Boolean(resume));
+  }
+  const { runComparison } = await import("./comparison.js");
+  await runComparison({ screen, target: run.target, initialMode });
 }

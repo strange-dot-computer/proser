@@ -96,7 +96,7 @@ export interface TextInput extends TextSnapshot {
   undo?: TextSnapshot[];
 }
 
-export type ReviewFocus = "feedback" | "annotations" | "verdict" | "save";
+export type ReviewFocus = "feedback" | "annotations" | "verdict" | "skip" | "save";
 export type AnnotationAnchor = Pick<HumanReviewAnnotation, "option" | "startLine" | "endLine" | "quote">;
 export interface ReviewState {
   ide: boolean;
@@ -118,7 +118,7 @@ export function initialReview(columns: number, mode?: ReaderMode): ReviewState {
 }
 
 export function cycleReviewFocus(state: ReviewState, backwards: boolean): ReviewState {
-  const controls: ReviewFocus[] = ["feedback", ...(state.annotations.length ? ["annotations" as const] : []), "verdict", "save"];
+  const controls: ReviewFocus[] = ["feedback", ...(state.annotations.length ? ["annotations" as const] : []), "verdict", "skip", "save"];
   const index = controls.indexOf(state.focus);
   return { ...state, focus: controls[(index + (backwards ? -1 : 1) + controls.length) % controls.length] };
 }
@@ -131,7 +131,7 @@ export function moveReviewVertically(state: ReviewState, step: -1 | 1, width: nu
     if (step > 0 && state.selected === last) return { ...state, focus: "verdict" };
     return { ...state, selected: Math.max(0, Math.min(last, state.selected + step)) };
   }
-  if (state.focus === "verdict" || state.focus === "save") {
+  if (state.focus === "verdict" || state.focus === "skip" || state.focus === "save") {
     if (step > 0) return state;
     return last >= 0 ? { ...state, focus: "annotations", selected: last } : { ...state, focus: "feedback" };
   }

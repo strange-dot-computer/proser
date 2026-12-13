@@ -8,6 +8,7 @@ export interface ProvenanceRow {
   label: string;
   candidateNumber: number;
   model?: string;
+  source?: string;
   judgeScore?: number | null;
   isWinner?: boolean;
   isJudgePick?: boolean;
@@ -33,6 +34,7 @@ export const COMPARE_REVIEW_COPY = {
   feedback: "Shared feedback",
   annotations: "Annotations",
   saveNote: "[ Save ↵ ]",
+  skip: "[ Skip ]",
   submit: "[ Submit Ctrl+↵ ]",
   cancel: "[ Cancel Esc ]",
   delete: "[×]",
@@ -44,9 +46,11 @@ export const COMPARE_REVIEW_COPY = {
   flowHints: "1/2 Option · S Stack · D Diff · F Viewport · I Feedback · ↵ Verdict · Q Quit",
   compactFlowHints: "1/2 · S Stack · D Diff · F Pane · I Note · ↵ Vote · Q",
   shortcutHints: "1/2 Option · S Stack · D Diff · F Flow · I Feedback · Enter Verdict · Q Quit",
-  nextRound: "Compare winner vs next candidate",
-  nextRoundAfterTie: "Compare finalist vs next candidate",
 } as const;
+
+export function formatComparisonRound(round: number, total?: number): string {
+  return `Round ${round}${total === undefined ? "" : ` of ${total}`}`;
+}
 
 export function formatAnnotationPassage(option: "A" | "B", start: number, end: number, quote: string): string {
   return `Option ${option} L${start}${end === start ? "" : `-${end}`}: "${quote}"`;
@@ -64,7 +68,9 @@ export const COMPARE_REVEAL_COPY = {
     neutral: "No single winner",
   },
   winnerTag: "Your pick",
-  judgePickTag: "Judge #1",
+  judgePickTag: "Judge pick",
+  tiePick: "Your pick: Tie",
+  noJudgePick: "No judge pick recorded",
   savedPrefix: "Review saved",
   savedNoDiskSuffix: " (no files modified).",
   legacyAppliedSuffix: " (legacy review applied to disk).",
@@ -88,6 +94,7 @@ export function formatProvenanceLine(row: ProvenanceRow): string {
   if (row.model) {
     parts.push(row.model);
   }
+  if (row.source) parts.push(row.source);
   if (typeof row.judgeScore === "number" && Number.isFinite(row.judgeScore)) {
     parts.push(`judge ${row.judgeScore.toFixed(1)}/5`);
   }

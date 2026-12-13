@@ -3,14 +3,131 @@ import { closeSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
 import { COMPARE_REVIEW_COPY, formatVerdictRadio } from "../src/tui/copy.js";
-import { resolveComparison } from "../src/tui/compare.js";
+import { resolveComparison, runCompare } from "../src/tui/compare.js";
+import { runComparison, type ComparisonScreen } from "../src/tui/comparison.js";
+import { runInteractiveEvalBlind } from "../src/tui/eval-blind.js";
+import { loadHumanReview } from "../src/workspace/human-review.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
 import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
 import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
+
+vi.mock("../src/tui/comparison.js", () => ({ runComparison: vi.fn() }));
+
+function roundScreen(screen: ComparisonScreen) {
+  if (!("options" in screen)) throw new Error("Expected a blind round before reveal.");
+  return screen;
+}
+
+async function withComparisonRun(count: number, exercise: (repo: string, runDir: string) => Promise<void>) {
+  const repo = await mkdtemp(path.join(os.tmpdir(), "proser-compare-"));
+  const runDir = ".proser/runs/readme/review";
+  try {
+    await mkdir(path.join(repo, runDir), { recursive: true });
+    const ranked = Array.from({ length: count }, (_, index) => ({
+      rank: index + 1, file: `candidate-${index + 1}.md`, model: `model-${index + 1}`, source: "writer", average: 4,
+    }));
+    await writeFile(path.join(repo, "README.md"), "Unchanged");
+    await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked }));
+    for (const { file, rank } of ranked) await writeFile(path.join(repo, runDir, file), `# Draft ${rank}`);
+    await exercise(repo, runDir);
+  } finally {
+    vi.mocked(runComparison).mockReset();
+    await rm(repo, { recursive: true, force: true });
+  }
+}
+
+it("advances the winning draft into another blind round and reveals both votes at the end", async () => {
+  await withComparisonRun(3, async (repo, runDir) => {
+    vi.mocked(runComparison).mockImplementationOnce(async ({ screen }) => {
+      const first = roundScreen(screen);
+      expect(first.indicator).toBe("Round 1 of 2");
+      const winner = first.options[0].markdown;
+      const next = roundScreen(await first.onSubmit({ winner: "A", feedback: "First round", annotations: [] }));
+      expect(next.indicator).toBe("Round 2 of 2");
+      expect(next.options.map(({ label }) => label)).toEqual(["Option A", "Option B"]);
+      expect(next.options.map(({ markdown }) => markdown).sort()).toEqual([winner, "# Draft 3"].sort());
+      const pick = next.options[0].markdown === "# Draft 3" ? "A" : "B";
+      const final = await next.onSubmit({ winner: pick, feedback: "", annotations: [] });
+      expect(final).toMatchObject({
+        rounds: [{ title: "Round 1" }, { title: "Round 2", agreement: "Overrode judge" }],
+        confirmation: "Review saved (no files modified).",
+      });
+      if (!("rounds" in final)) throw new Error("Expected the final reveal.");
+      expect(final.rounds[1].rows.join("\n")).toContain("Candidate 3 | model-3 | writer | judge 4.0/5 | [Your pick]");
+      expect(await loadHumanReview(repo, runDir)).toMatchObject({
+        feedback: "First round", followUpRounds: [{ feedback: "", winningCandidateRank: 3 }],
+      });
+      return "next";
+    });
+    await runCompare(repo);
+    expect(runComparison).toHaveBeenCalledTimes(1);
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe("Unchanged");
+  });
+});
+
+it("resumes a tied first round at round two and reveals only the prior vote after Skip", async () => {
+  await withComparisonRun(3, async (repo, runDir) => {
+    vi.mocked(runComparison).mockImplementationOnce(async ({ screen }) => {
+      await roundScreen(screen).onSubmit({ winner: "tie", feedback: "", annotations: [] });
+      return "quit";
+    }).mockImplementationOnce(async ({ screen }) => {
+      const round = roundScreen(screen);
+      expect(round.indicator).toBe("Round 2 of 2");
+      expect(round.options.map(({ markdown }) => markdown).sort()).toEqual(["# Draft 1", "# Draft 3"]);
+      expect(await round.onSkip()).toMatchObject({
+        rounds: [{ title: "Round 1", rows: expect.arrayContaining(["Your pick: Tie"]) }],
+      });
+      return "next";
+    }).mockImplementationOnce(async ({ screen }) => {
+      expect(screen).toMatchObject({ rounds: [{ title: "Round 1" }] });
+      return "next";
+    });
+    await runCompare(repo);
+    await runCompare(repo);
+    await runCompare(repo);
+    expect(await loadHumanReview(repo, runDir)).toMatchObject({ winner: "tie", followUpSkipped: true });
+  });
+});
+
+it.each([2, 3])("skips a %i-candidate run before any vote without writing a review", async (count) => {
+  await withComparisonRun(count, async (repo, runDir) => {
+    vi.mocked(runComparison).mockImplementationOnce(async ({ screen }) => {
+      expect(await roundScreen(screen).onSkip()).toBeUndefined();
+      return "next";
+    });
+    await runCompare(repo);
+    expect(await loadHumanReview(repo, runDir)).toBeNull();
+  });
+});
+
+it("checkpoints an eval blind Skip and advances to the next battle", async () => {
+  const repo = await mkdtemp(path.join(os.tmpdir(), "proser-eval-blind-"));
+  try {
+    const battles = ["first", "second"].map((id) => ({
+      id, fixtureId: id, a: { draft: "A", label: "Model A" }, b: { draft: "B", label: "Model B" }, judgment: { winner: "A" },
+    }));
+    await writeFile(path.join(repo, "summary.json"), JSON.stringify({ battles }));
+    vi.mocked(runComparison).mockImplementationOnce(async ({ screen, target }) => {
+      expect(target).toBe("first");
+      expect(await roundScreen(screen).onSkip()).toBeUndefined();
+      return "next";
+    }).mockImplementationOnce(async ({ target }) => {
+      expect(target).toBe("second");
+      expect(JSON.parse(await readFile(path.join(repo, "blind-reviews.json"), "utf8")))
+        .toMatchObject([{ battleId: "first", human: "skip", note: "" }]);
+      return "quit";
+    });
+    expect(await runInteractiveEvalBlind(repo)).toMatchObject({ reviewed: 0 });
+    expect(runComparison).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.mocked(runComparison).mockReset();
+    await rm(repo, { recursive: true, force: true });
+  }
+});
 
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {
   expect(wrapWords("alpha beta gamma", 8)).toEqual(["alpha", "beta", "gamma"]);
@@ -104,9 +221,10 @@ it("focuses feedback in IDE mode and cycles the dock in order", () => {
   const withNote = { ...initial, annotations: [annotation] };
   const notes = cycleReviewFocus(withNote, false);
   const verdict = cycleReviewFocus(notes, false);
-  const save = cycleReviewFocus(verdict, false);
-  expect([notes.focus, verdict.focus, save.focus, cycleReviewFocus(save, false).focus])
-    .toEqual(["annotations", "verdict", "save", "feedback"]);
+  const skip = cycleReviewFocus(verdict, false);
+  const save = cycleReviewFocus(skip, false);
+  expect([notes.focus, verdict.focus, skip.focus, save.focus, cycleReviewFocus(save, false).focus])
+    .toEqual(["annotations", "verdict", "skip", "save", "feedback"]);
   expect(cycleReviewFocus(withNote, true).focus).toBe("save");
   expect(escapeReview(escapeReview(initial))).toMatchObject({ ide: true, focus: "feedback" });
 });
@@ -340,6 +458,14 @@ it("hit-tests the rendered right edge of form actions, including after wrapping"
   expect(hitTest(wide, 33, 12)).toBeUndefined();
   expect(hitTest(wide, 34, 12)).toEqual(save.hit);
   expect(hitTest(wide, 50, 12)).toEqual(save.hit);
+
+  const skip = { label: COMPARE_REVIEW_COPY.skip, hit: { kind: "skip" as const } };
+  const actions = layoutFormActions(12, 50, [verdict], [skip, save], 2).flat();
+  expect(hitTest(actions, 24, 12)).toEqual(skip.hit);
+  expect(hitTest(actions, 31, 12)).toEqual(skip.hit);
+  expect(hitTest(actions, 32, 12)).toBeUndefined();
+  expect(hitTest(actions, 33, 12)).toBeUndefined();
+  expect(hitTest(actions, 34, 12)).toEqual(save.hit);
 
   const narrow = layoutFormActions(12, 17, [verdict], [save]).flat();
   expect(hitTest(narrow, 17, 12)).toBeUndefined();

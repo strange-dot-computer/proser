@@ -562,4 +562,5 @@ export interface HumanReviewRecord extends Omit<HumanReviewRound, "winner" | "bl
   appliedToDoc: boolean;
   blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;
   followUpRounds?: HumanReviewRound[];
+  followUpSkipped?: true;
 }
