@@ -2,16 +2,18 @@ import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDecisionChoices, COMPARE_DECISION_COPY, COMPARE_DRAWER_KEYBINDINGS,
-  COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, formatHeaderStatus, formatKeybindingLegend,
+  COMPARE_FLOW_COPY, COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, formatHeaderStatus, formatKeybindingLegend,
   type DecisionChoice,
 } from "./copy.js";
 import {
-  classifyDiff, graphemes, layoutReader, parseReaderMarkdown, terminalText, wrapRanges, wrapWords,
+  classifyDiff, graphemes, layoutReader, parseReaderMarkdown, renderFlowDraft, terminalText, wrapRanges, wrapWords,
   type ReaderRow,
 } from "./reader.js";
 import {
-  initialDecision, readerPair, readerView, updateDecision, updateReader, type DecisionState, type ReaderState,
+  initialDecision, mouseWheelLines, readerMode, readerPair, readerView, updateDecision, updateReader, type DecisionState, type ReaderState,
 } from "./state.js";
+
+import type { ReaderMode } from "./reader-mode.js";
 
 export interface Reveal {
   rows: string[];
@@ -23,6 +25,7 @@ export interface ComparisonProps {
   options: Array<{ label: string; markdown: string }>;
   target: string;
   allowApply: boolean;
+  initialMode?: ReaderMode;
   savedReveal?: Reveal;
   onSubmit(input: { choice: DecisionChoice; feedback: string; apply: boolean }): Promise<Reveal>;
 }
@@ -120,11 +123,11 @@ function DecisionDrawer({ state, choices, target, columns, lines, saving, error 
   );
 }
 
-function Comparison({ options, target, allowApply, savedReveal, onSubmit }: ComparisonProps) {
+function Comparison({ options, target, allowApply, initialMode, savedReveal, onSubmit }: ComparisonProps) {
   const { exit } = useApp();
-  const { stdout } = useStdout();
+  const { stdout, write } = useStdout();
   const { columns, lines } = useDimensions();
-  const [reader, setReader] = useState<ReaderState>({ active: 0, offset: 0, lens: false });
+  const [reader, setReader] = useState<ReaderState>({ active: 0, offset: 0, lens: false, modeOverride: initialMode });
   const [decision, setDecision] = useState(() => initialDecision(0, allowApply));
   const [panel, setPanel] = useState<"reader" | "decision">("reader");
   const [reveal, setReveal] = useState<Reveal | undefined>(savedReveal);
@@ -140,18 +143,41 @@ function Comparison({ options, target, allowApply, savedReveal, onSubmit }: Comp
     return () => { stdout.write("\x1b[?2004l"); };
   }, [stdout]);
 
+  const flow = readerMode(reader, columns) === "flow";
+  const reading = panel === "reader" && !reveal;
+  const trackMouse = reading && !flow;
+  useEffect(() => {
+    if (!trackMouse) return;
+    stdout.write("\x1b[?1000h\x1b[?1006h");
+    return () => { stdout.write("\x1b[?1000l\x1b[?1006l"); };
+  }, [stdout, trackMouse]);
+
   const mode = readerView(reader, columns);
   const side = mode === "side-by-side";
   const [leftIndex, rightIndex] = readerPair(reader.active, options.length, side);
   const leftWidth = side ? Math.max(1, Math.floor((columns - 3) / 2)) : columns;
   const rightWidth = Math.max(1, columns - leftWidth - 3);
   const markdown = useMemo(() => options.map(({ markdown }) => parseReaderMarkdown(markdown)), [options]);
-  const diff = useMemo(() => classifyDiff(
+  const diff = useMemo(() => flow ? [] : classifyDiff(
     markdown[leftIndex].map(({ key }) => key), markdown[rightIndex].map(({ key }) => key),
-  ), [markdown, leftIndex, rightIndex]);
+  ), [flow, markdown, leftIndex, rightIndex]);
   const readerLayout = useMemo(() => layoutReader(
     markdown[leftIndex], markdown[rightIndex], diff, leftWidth, rightWidth, side,
   ), [markdown, leftIndex, rightIndex, diff, leftWidth, rightWidth, side]);
+  const flowOutput = useMemo(() => {
+    if (!reading || !flow) return null;
+    const color = stdout.hasColors?.() ?? true;
+    const indexes = reader.stacked ? options.map((_, index) => index) : [reader.active];
+    return indexes.map((index) => {
+      const against = reader.stacked && index !== 0 ? 0 : (index + 1) % options.length;
+      const label = terminalText(options[index].label);
+      const banner = color ? `\x1b[1;36m${label}\x1b[0m` : label;
+      return `${banner}\n\n${renderFlowDraft(markdown[index], columns, color, reader.lens ? markdown[against] : undefined)}`;
+    }).join("\n\n");
+  }, [reading, flow, stdout, reader.stacked, reader.active, reader.lens, options, markdown, columns]);
+  useEffect(() => {
+    if (flowOutput !== null) write(`\x1b[2J\x1b[3J\x1b[H${flowOutput}\n\n`);
+  }, [flowOutput, reader.lens, write]);
   const activeOption = options[reader.active];
   const wordCount = useMemo(() => markdown.map((lines) =>
     lines.flatMap(({ spans }) => spans.map(({ text }) => text).join("").match(/\S+/g) ?? []).length), [markdown]);
@@ -170,6 +196,8 @@ function Comparison({ options, target, allowApply, savedReveal, onSubmit }: Comp
   useInput((input, key) => {
     if (input === "[200~") { pasting.current = true; return; }
     if (input === "[201~") { pasting.current = false; return; }
+    const wheel = mouseWheelLines(input);
+    if (wheel !== undefined && (!trackMouse || wheel === 0)) return;
     if (saving.current || key.eventType === "release") return;
     if (key.ctrl && input === "c" && !pasting.current) { exit("quit"); return; }
     if (reveal) {
@@ -230,6 +258,16 @@ function Comparison({ options, target, allowApply, savedReveal, onSubmit }: Comp
   }
   if (panel === "decision") {
     return <DecisionDrawer state={decision} choices={choices} target={target} columns={columns} lines={lines} saving={busy} error={error} />;
+  }
+
+  if (flow) {
+    const focus = reader.stacked ? COMPARE_FLOW_COPY.allOptions : activeOption.label;
+    return (
+      <Box flexDirection="column" height={2}>
+        <Text bold wrap="truncate-end">{focus} · {COMPARE_FLOW_COPY.mode} · {COMPARE_HEADER_COPY.diffLens[reader.lens ? "on" : "off"]}</Text>
+        <Text dimColor wrap="truncate-end">{columns < 65 ? COMPARE_FLOW_COPY.compactControls : COMPARE_FLOW_COPY.controls}</Text>
+      </Box>
+    );
   }
 
   return (

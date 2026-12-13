@@ -1,12 +1,13 @@
 import { runBlindReview } from "../eval/blind-review.js";
 import { draftLabels, reviewWinner } from "./blind-options.js";
+import type { ReaderMode } from "./reader-mode.js";
 import { runComparison } from "./comparison.js";
 import {
   blindOptionLabel, COMPARE_REVEAL_COPY, formatJudgeAgreement,
   formatProvenanceLine, formatSavedConfirmation,
 } from "./copy.js";
 
-export function runInteractiveEvalBlind(runDir: string, exportShadow?: string) {
+export function runInteractiveEvalBlind(runDir: string, exportShadow?: string, initialMode?: ReaderMode) {
   return runBlindReview({
     runDir, exportShadow,
     reviewBattle({ battle, swapped, save }) {
@@ -16,6 +17,7 @@ export function runInteractiveEvalBlind(runDir: string, exportShadow?: string) {
         options: draftLabels(order.map((index) => originals[index].draft)),
         target: battle.fixtureId,
         allowApply: false,
+        initialMode,
         async onSubmit({ choice, feedback }) {
           const winner = reviewWinner(choice);
           await save(winner === "blend" || winner === "none" || winner === "C" ? "skip" : winner, feedback);

@@ -1,3 +1,4 @@
+import type { ReaderMode } from "./reader-mode.js";
 import type { Key } from "ink";
 import {
   buildDecisionChoices, type CompareViewMode, type DecisionChoice,
@@ -6,9 +7,25 @@ import { graphemes, jumpSection, terminalText } from "./reader.js";
 
 export interface ReaderState {
   viewOverride?: CompareViewMode;
+  modeOverride?: ReaderMode;
+  stacked?: boolean;
   active: number;
   offset: number;
   lens: boolean;
+}
+
+export function readerMode(state: Pick<ReaderState, "modeOverride">, columns: number): ReaderMode {
+  return state.modeOverride ?? (columns < 65 ? "flow" : "viewport");
+}
+
+export function mouseWheelLines(input: string): number | undefined {
+  const report = /^(?:\x1b)?\[<(\d+);\d+;\d+([Mm])$/.exec(input);
+  if (!report) return undefined;
+  if (report[2] === "M") {
+    if (report[1] === "64") return -3;
+    if (report[1] === "65") return 3;
+  }
+  return 0;
 }
 
 export function readerView(state: ReaderState, columns: number): CompareViewMode {
@@ -29,18 +46,26 @@ type Status = {
 };
 
 export function updateReader(state: ReaderState, input: string, key: Partial<Key>, status: Status): ReaderState {
-  if (key.tab || input === "v") {
+  const mode = readerMode(state, status.columns);
+  if (input === "f" && !key.ctrl) {
+    return { ...state, modeOverride: mode === "flow" ? "viewport" : "flow" };
+  }
+  if (input === "a" && !key.ctrl) return mode === "flow" ? { ...state, stacked: !state.stacked } : state;
+  if (mode === "viewport" && (key.tab || input === "v")) {
     return { ...state, viewOverride: readerView(state, status.columns) === "single" ? "side-by-side" : "single" };
   }
   if (input === "d" && !key.ctrl) return { ...state, lens: !state.lens };
   const option = /^[123]$/.test(input) ? Number(input) - 1 : undefined;
   if (key.leftArrow || key.rightArrow || (option !== undefined && option < status.optionCount)) {
     const step = key.leftArrow ? -1 : 1;
-    return { ...state, active: option ?? (state.active + step + status.optionCount) % status.optionCount };
+    return { ...state, stacked: false, active: option ?? (state.active + step + status.optionCount) % status.optionCount };
   }
 
+  if (mode === "flow") return state;
   let offset = Math.min(state.offset, status.maxOffset);
-  if (key.pageUp || (key.ctrl && input === "u")) offset -= status.viewport;
+  const wheel = mouseWheelLines(input);
+  if (wheel !== undefined) offset += wheel;
+  else if (key.pageUp || (key.ctrl && input === "u")) offset -= status.viewport;
   else if (key.pageDown || (key.ctrl && input === "d")) offset += status.viewport;
   else if (key.upArrow || input === "k") offset--;
   else if (key.downArrow || input === "j") offset++;

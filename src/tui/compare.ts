@@ -1,6 +1,6 @@
 import { loadConfig } from "../workspace/config.js";
 import {
-  applyHumanReviewDecision, findLatestComparableRun, loadComparableRun, loadHumanReview,
+  applyHumanReviewDecision, loadHumanReview, resolveCompareTarget,
   readHumanReviewCandidate, StaleHumanReviewDraftError,
 } from "../workspace/human-review.js";
 import type { HumanReviewRecord } from "../types.js";
@@ -9,12 +9,13 @@ import {
   blindOptionLabel, buildDecisionChoices, COMPARE_HEADER_COPY, formatJudgeAgreement,
   formatProvenanceLine, formatSavedConfirmation,
 } from "./copy.js";
+import type { ReaderMode } from "./reader-mode.js";
 import type { Reveal } from "./comparison.js";
 
-export async function resolveComparison(repoRoot: string, runDir?: string) {
-  const run = runDir ? await loadComparableRun(repoRoot, runDir) : await findLatestComparableRun(repoRoot);
-  if (!run) throw new Error(COMPARE_HEADER_COPY.emptyState);
-  return run;
+export async function resolveComparison(cwd: string, inputPath?: string) {
+  const target = await resolveCompareTarget(cwd, inputPath);
+  if (!target) throw new Error(COMPARE_HEADER_COPY.emptyState);
+  return target;
 }
 
 function mappedOptions(record: HumanReviewRecord) {
@@ -52,8 +53,8 @@ function comparisonReveal(record: HumanReviewRecord): Reveal {
   };
 }
 
-export async function runCompare(repoRoot: string, runDir?: string): Promise<void> {
-  const run = await resolveComparison(repoRoot, runDir);
+export async function runCompare(cwd: string, inputPath?: string, initialMode?: ReaderMode): Promise<void> {
+  const { repoRoot, run } = await resolveComparison(cwd, inputPath);
   const saved = await loadHumanReview(repoRoot, run.runDir);
   const ordered = saved ? mappedOptions(saved).map(({ candidate }) => candidate) : shuffleBlindOptions(run.ranked);
   const mapping = blindMapping(ordered);
@@ -68,6 +69,7 @@ export async function runCompare(repoRoot: string, runDir?: string): Promise<voi
     options: draftLabels(drafts),
     target: run.target,
     allowApply: true,
+    initialMode,
     savedReveal: saved ? comparisonReveal(saved) : undefined,
     async onSubmit({ choice, feedback, apply }) {
       try {

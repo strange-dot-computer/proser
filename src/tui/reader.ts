@@ -193,3 +193,23 @@ export function jumpSection(sections: readonly number[], offset: number, directi
   if (direction === 1) return sections.find((section) => section > offset) ?? offset;
   return sections.findLast((section) => section < offset) ?? 0;
 }
+
+export function renderFlowDraft(
+  lines: MarkdownLine[],
+  width: number,
+  color: boolean,
+  comparison?: MarkdownLine[],
+): string {
+  const changed = comparison ? new Set(classifyDiff(
+    lines.map(({ key }) => key), comparison.map(({ key }) => key),
+  ).filter((row) => row.changed).map((row) => row.left)) : undefined;
+  return lines.flatMap((line, index) => wrapLine(line, width).map(({ spans, heading }) => {
+    if (!color) return spans.map(({ text }) => text).join("");
+    const tint = changed ? (changed.has(index) ? 33 : 2) : heading ? 36 : undefined;
+    return spans.map(({ text, style }) => {
+      const attributes = [tint ?? (style === "code" ? 36 : undefined), heading || style === "bold" ? 1 : undefined]
+        .filter((attribute) => attribute !== undefined);
+      return attributes.length ? `\x1b[${attributes.join(";")}m${text}\x1b[0m` : text;
+    }).join("");
+  })).join("\n");
+}

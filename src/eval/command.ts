@@ -10,6 +10,7 @@ import { loadConfig, resolveRoleConfig } from "../workspace/config.js";
 import { withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import { builtinEvalRoles, DEFAULT_EVAL_VARIANTS } from "./adapters.js";
 import type { EvalRuntime } from "./adapters.js";
+import { parseReaderModeFlags } from "../tui/reader-mode.js";
 import { runBlindReview } from "./blind-review.js";
 import { consolidateCorpusAssets, loadCalibrationPairs, loadEvalFixtures } from "./fixtures.js";
 import { calibrateJudge } from "./judge.js";
@@ -59,13 +60,13 @@ export async function handleEval(
     : command === "mine" && arg === "extract" ? ["repos", "tier", "model", "max-sessions", "max-windows", "max-tokens"]
     : command === "calibrate" && !arg ? ["pairs", "judges", "generators", "max-tokens", "via-pi"]
     : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi", "allow-uncalibrated", "judge-rubric"]
-    : command === "blind" && arg ? ["export-shadow"]
+    : command === "blind" && arg ? ["export-shadow", "flow", "viewport"]
     : undefined;
   if (!allowed || extra.length) throw new Error("Expected eval mine index, mine extract, calibrate, run, or blind <run-dir>.");
   for (const key of Object.keys(flags)) {
     if (!["cwd", "json", ...allowed].includes(key)) throw new Error(`Unknown eval option --${key}.`);
     if ((key === "via-pi" || key === "allow-uncalibrated") && flags[key] !== true) throw new Error(`--${key} takes no value.`);
-    if (key !== "json" && key !== "via-pi" && key !== "allow-uncalibrated" && (typeof flags[key] !== "string" || !flags[key])) throw new Error(`--${key} requires a value.`);
+    if (!["json", "via-pi", "allow-uncalibrated", "flow", "viewport"].includes(key) && (typeof flags[key] !== "string" || !flags[key])) throw new Error(`--${key} requires a value.`);
   }
   const flag = (key: string) => {
     const value = flags[key];
@@ -119,11 +120,12 @@ export async function handleEval(
   }
 
   if (command === "blind") {
+    const mode = parseReaderModeFlags(flags);
     const exportPath = flag("export-shadow");
     const exportShadow = exportPath ? resolve(exportPath) : undefined;
     if (input.isTTY && output.isTTY && !pi) {
       const { runInteractiveEvalBlind } = await import("../tui/eval-blind.js");
-      print(await runInteractiveEvalBlind(resolve(arg), exportShadow));
+      print(await runInteractiveEvalBlind(resolve(arg), exportShadow, mode));
       return;
     }
     const rl = readline.createInterface({ input, output });

@@ -41,6 +41,7 @@ export const COMPARE_HEADER_COPY = {
 } as const;
 
 export const COMPARE_KEYBINDINGS: readonly KeybindingHint[] = [
+  { key: "f", label: "Flow view", shortLabel: "Flow" },
   { key: "Tab", label: "Toggle view", shortLabel: "View" },
   { key: "<-/->", label: "Cycle options", shortLabel: "Options" },
   { key: "j/k/PgUp/PgDn", label: "Scroll", shortLabel: "Scroll" },
@@ -49,6 +50,13 @@ export const COMPARE_KEYBINDINGS: readonly KeybindingHint[] = [
   { key: "Enter", label: "Decide", shortLabel: "Decide" },
   { key: "q", label: "Quit", shortLabel: "Quit" },
 ];
+
+export const COMPARE_FLOW_COPY = {
+  mode: "Flow",
+  allOptions: "All options",
+  controls: "1/2/3 Options · a Stack · d Diff · f View · Enter Decide · q Quit",
+  compactControls: "1-3 a Stack d Diff f View ↵ Decide q",
+} as const;
 
 export const COMPARE_DRAWER_KEYBINDINGS: readonly KeybindingHint[] = [
   { key: "Up/Down", label: "Choose outcome" },

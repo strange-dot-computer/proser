@@ -8,7 +8,8 @@ import { blindMapping, draftLabels, reviewWinner, shuffleBlindOptions } from "..
 import { resolveComparison } from "../src/tui/compare.js";
 import { buildDecisionChoices } from "../src/tui/copy.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
-import { initialDecision, readerPair, readerView, updateDecision, updateReader } from "../src/tui/state.js";
+import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
+import { initialDecision, mouseWheelLines, readerMode, readerPair, readerView, updateDecision, updateReader } from "../src/tui/state.js";
 
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {
   expect(wrapWords("alpha beta gamma", 8)).toEqual(["alpha", "beta", "gamma"]);
@@ -69,6 +70,33 @@ it("chooses a responsive default, preserves manual view selection, and cycles th
   expect(updateReader(paged, "d", {}, status).lens).toBe(true);
 });
 
+it("defaults to Flow on narrow terminals and honors explicit reader modes", () => {
+  expect(readerMode({}, 64)).toBe("flow");
+  expect(readerMode({}, 65)).toBe("viewport");
+  expect(readerMode({ modeOverride: parseReaderModeFlags({ flow: true }) }, 140)).toBe("flow");
+  expect(readerMode({ modeOverride: parseReaderModeFlags({ viewport: true }) }, 40)).toBe("viewport");
+
+  const status = { columns: 40, optionCount: 3, viewport: 10, maxOffset: 30, sections: [] };
+  const initial = { active: 0, offset: 0, lens: false };
+  const viewport = updateReader(initial, "f", {}, status);
+  expect(readerMode(viewport, 40)).toBe("viewport");
+  expect(updateReader(viewport, "a", {}, status)).toBe(viewport);
+  const flow = updateReader(viewport, "f", {}, status);
+  expect(readerMode(flow, 140)).toBe("flow");
+  const stacked = updateReader(flow, "a", {}, status);
+  expect(stacked.stacked).toBe(true);
+  expect(updateReader(stacked, "a", {}, status).stacked).toBe(false);
+});
+
+it("recognizes SGR wheel ticks and consumes other mouse reports without scrolling", () => {
+  expect(mouseWheelLines("\x1b[<64;3;11M")).toBe(-3);
+  expect(mouseWheelLines("[<65;3;11M")).toBe(3);
+  expect(mouseWheelLines("[<0;3;11M")).toBe(0);
+  expect(mouseWheelLines("[<32;3;11M")).toBe(0);
+  expect(mouseWheelLines("[<65;3;11m")).toBe(0);
+  expect(mouseWheelLines("f")).toBeUndefined();
+});
+
 it("keeps apply tied to concrete winners and isolates multiline feedback editing", () => {
   let state = initialDecision(1, true);
   expect(state.apply).toBe(true);
@@ -103,8 +131,8 @@ it("resolves the latest complete comparable run or the explicitly requested run"
       await writeFile(path.join(abs, "candidate-1.md"), "# Draft");
       if (runDir !== incomplete) await writeFile(path.join(abs, "candidate-2.md"), "# Other draft");
     }
-    expect((await resolveComparison(root)).runDir).toBe(newest);
-    expect((await resolveComparison(root, old)).runDir).toBe(old);
+    expect((await resolveComparison(root)).run.runDir).toBe(newest);
+    expect((await resolveComparison(root, old)).run.runDir).toBe(old);
     await expect(resolveComparison(root, incomplete)).rejects.toThrow("No multi-candidate draft run");
   } finally {
     await rm(root, { recursive: true, force: true });

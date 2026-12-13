@@ -16,6 +16,7 @@ import {
   verifyDocument,
 } from "./engine/revise.js";
 import { bootstrapWorkspace } from "./roles/bootstrap.js";
+import { parseReaderModeFlags } from "./tui/reader-mode.js";
 import { handleEval } from "./eval/command.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
 import { startMcpStdioServer } from "./mcp/server.js";
@@ -44,7 +45,7 @@ function parseArgs(argv: string[]): {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (key !== "json" && key !== "help" && key !== "via-pi" && next && !next.startsWith("--")) {
+        if (key !== "json" && key !== "help" && key !== "via-pi" && key !== "flow" && key !== "viewport" && next && !next.startsWith("--")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -84,7 +85,7 @@ Usage:
   proser init --discover [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser bootstrap [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser init [doc] [--surface <surface>] [--plan <path>] [--research-mode host|local|auto] [--provider <id>] [--model <id>]
-  proser compare [run-dir]
+  proser compare [path] [--flow|--viewport]
   proser status [doc]
   proser scan <doc>
   proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--research-mode host|local|auto] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
@@ -101,7 +102,7 @@ Usage:
   proser eval calibrate [--pairs <path>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--max-tokens N] [--via-pi]
   proser eval run [--fixtures <dir>] [--variants v0,v1,v2,v3,v4,v4_shadow_in_writer] [--track A|B|both] [--max-fixtures N] [--max-tokens N]
                   [--run-id <id>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--model <provider/model>] [--adapters <module>] [--via-pi]
-  proser eval blind <run-dir> [--export-shadow <path>]
+  proser eval blind <run-dir> [--export-shadow <path>] [--flow|--viewport]
 
 Eval defaults to V0–V2 on both tracks. Select V3, V4, or the Writer ablation with
 --variants. Override any variant with --adapters and a local executors map.
@@ -215,12 +216,12 @@ async function main(): Promise<void> {
   const repoRoot = path.resolve(getStringFlag(flags, "cwd") ?? process.cwd());
 
   if (command === "compare") {
-    if (positionals.length > 2) throw new Error("Usage: proser compare [run-dir]");
+    if (positionals.length > 2) throw new Error("Usage: proser compare [path] [--flow|--viewport]");
     if (!input.isTTY || !output.isTTY) {
       throw new Error("proser compare requires an interactive terminal.");
     }
     const { runCompare } = await import("./tui/compare.js");
-    await runCompare(repoRoot, positionals[1]);
+    await runCompare(repoRoot, positionals[1], parseReaderModeFlags(flags));
     return;
   }
 
