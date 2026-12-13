@@ -460,7 +460,7 @@ describe("Proser interactive Pi extension", () => {
     await writeFile(target, original);
     const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
 
-    const longBody = `${"Concrete CLI workflow detail. ".repeat(60)}\n`;
+    const longBody = `${"Concrete CLI workflow detail. ".repeat(850)}\n`;
     const optionStrong = `# Demo\n\nWorkflow-first opening.\n\n${longBody}`;
     const optionRunnerUp = "# Demo\n\nArchitecture-first opening.\n\nCompact body.\n";
     const optionWeak = "# Demo\n\nIn today's fast-paced world of modern software.\n";
@@ -1197,11 +1197,12 @@ describe("Proser interactive Pi extension", () => {
     );
 
     const llmCalls: LlmRequest[] = [];
+    let emptyResponse = false;
     const fakeLlm: LlmClient = {
       async complete(req: LlmRequest): Promise<LlmResponse> {
         llmCalls.push(req);
         return {
-          text: [
+          text: emptyResponse ? "" : [
             "## 1. Locked user invariants & settled product truths",
             "- Audience: platform engineers.",
             "- Keep `proser pi` command intact.",
@@ -1263,6 +1264,9 @@ describe("Proser interactive Pi extension", () => {
     expect(handoffPath).toContain(path.join(repo, ".proser", "handoffs", "readme-"));
     const saved = await readFile(handoffPath, "utf8");
     expect(saved.trim()).toBe(compactResult.compaction.summary.trim());
+    emptyResponse = true;
+    expect(await compactHandlers[0]({}, ctx)).toEqual({ cancel: true });
+    expect(h.notices.at(-1)).toMatch(/no usable handoff.*compaction cancelled/i);
   });
 
   it("supports /proser-recalibrate (ctx.compact-backed and direct) and emits gentle recalibration suggestions on >80K context or >=2 tonal revisions", async () => {
@@ -1361,6 +1365,32 @@ describe("Proser interactive Pi extension", () => {
     const tonalPrompt = await h.handlers.get("before_agent_start")![0]({}, tonalCtx);
     expect(tonalPrompt.systemPrompt).toContain("/proser-recalibrate");
     expect(h.notices.some((n) => n.includes("2 consecutive tonal revisions"))).toBe(true);
+  });
+
+  it("preserves distinct taste promotions and makes concurrent repeats idempotent", async () => {
+    const repo = await makeTempRepo();
+    await saveShadowRubric(repo, [
+      { id: "no-em-dashes", title: "No em dashes", rule: "Use commas or periods." },
+      { id: "hold-altitude-defer-mechanics", title: "Hold altitude", rule: "Defer mechanics until needed." },
+    ].map((rule) => ({
+      ...rule, status: "active", source: "chat_critique", evidenceCount: 2,
+      confidence: 0.9, updatedAt: "2026-12-13T00:00:00.000Z",
+    })));
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
+    const ctx = h.makeCtx(repo);
+    const manageTaste = h.tools.get("manage_taste");
+    const promote = (id: string) =>
+      manageTaste.execute(id, { action: "promote", id }, undefined, undefined, ctx);
+    const results = await Promise.all([
+      promote("no-em-dashes"), promote("hold-altitude-defer-mechanics"), promote("no-em-dashes"),
+    ]);
+    expect(results.map((result) => result.details.status).sort())
+      .toEqual(["already_promoted", "promoted", "promoted"]);
+    const taste = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
+    expect(taste.match(/\*\*No em dashes:\*\*/g)).toHaveLength(1);
+    expect(taste.match(/\*\*Hold altitude:\*\*/g)).toHaveLength(1);
+    expect((await loadShadowRubric(repo)).map((entry) => entry.status)).toEqual(["promoted", "promoted"]);
   });
 
   it("supports /proser-taste list, promote (TASTE.md and exemplars with hygiene guard), and dismiss", async () => {
@@ -2191,10 +2221,8 @@ describe("Proser interactive Pi extension", () => {
               stopReason: "stop" as const,
               answers: {
                 verbatim_ghostwriting: {
-                  type: "choice" as const,
-                  choice: "verbatim_ghostwriting",
-                  probabilities: { verbatim_ghostwriting: 0.92, acceptable: 0.08 },
-                  confidence: 0.92,
+                  type: "bool" as const,
+                  probability: 0.92,
                 },
               },
             };
@@ -2202,7 +2230,7 @@ describe("Proser interactive Pi extension", () => {
           return {
             stopReason: "stop" as const,
             answers: {
-              [qKey]: { type: "choice" as const, choice: "yes", probabilities: { yes: 0.9 }, confidence: 0.9 },
+              [qKey]: { type: "bool" as const, probability: 0.9 },
             },
           };
         },

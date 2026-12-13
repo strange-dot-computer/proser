@@ -36,7 +36,7 @@ import {
   createToolCallIntentGuard,
   detectDirectDrivenWriting,
   type PiClassifierModelLike,
-  type PiClassifierResultLike,
+  type PiGuardContextLike,
   type ToolCallEventLike,
 } from "./intent-guard.js";
 import {
@@ -68,6 +68,7 @@ import type {
   ReasoningEffort,
   ReviewerPillarScores,
   RoleName,
+  ShadowRubricEntry,
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
@@ -90,7 +91,7 @@ import {
   listShadowRubricEntries,
   loadShadowRubric,
   markShadowEntryPromoted,
-  saveShadowRubric,
+  withShadowRubricUpdate,
 } from "../workspace/shadow-rubric.js";
 import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
@@ -138,21 +139,7 @@ export interface PiModelRegistryLike {
     type: "classifier",
     provider?: string,
   ) => Promise<readonly PiClassifierModelLike[]>;
-  classify?: (
-    model: PiClassifierModelLike,
-    context: {
-      state: Record<string, unknown>;
-      questions: Record<
-        string,
-        {
-          type: "choice";
-          instructions: string;
-          criteria: Record<string, string>;
-        }
-      >;
-    },
-    options?: { signal?: AbortSignal },
-  ) => Promise<PiClassifierResultLike>;
+  classify?: NonNullable<PiGuardContextLike["modelRegistry"]>["classify"];
   streamSimple(
     model: PiModelLike,
     context: Context,
@@ -580,7 +567,7 @@ export function registerProserPiExtension(
                 .join("\n")
             : "";
       if (text) {
-        lines.push(`[${msg.role}]: ${text.slice(0, 500)}`);
+        lines.push(`[${msg.role}]: ${text.slice(0, 6_000)}`);
       }
     }
     return lines.length > 0 ? lines.slice(-limit).join("\n\n") : undefined;
@@ -1001,10 +988,10 @@ export function registerProserPiExtension(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       ctx.ui?.notify?.(
-        `Proser editorial recalibration failed (${message}); falling back to default compaction.`,
-        "warning",
+        `Proser editorial recalibration failed (${message}); compaction cancelled.`,
+        "error",
       );
-      return undefined;
+      return { cancel: true };
     }
   });
 
@@ -1129,7 +1116,7 @@ export function registerProserPiExtension(
           : undefined;
         const [priorDraftExcerpt, brief, latestRunContext] = await Promise.all([
           observedTarget
-            ? readTextIfExists(path.resolve(repoRoot, observedTarget)).then((t) => t?.slice(0, 2_400))
+            ? readTextIfExists(path.resolve(repoRoot, observedTarget)).then((t) => t ?? undefined)
             : Promise.resolve(undefined),
           observedPlanRel
             ? readTextIfExists(path.resolve(repoRoot, observedPlanRel)).then((t) => t ?? undefined)
@@ -2514,7 +2501,7 @@ export function registerProserPiExtension(
 
         // Format blind inline previews for the top N (up to 3) ranked candidates
         const MAX_INLINE_CANDIDATES = 3;
-        const MAX_PREVIEW_CHARS = 1200;
+        const MAX_PREVIEW_CHARS = 24_000;
         const formatPreview = (text: string, relFile: string) => {
           const trimmed = text.trim();
           if (trimmed.length <= MAX_PREVIEW_CHARS) return trimmed;
@@ -2778,7 +2765,7 @@ export function registerProserPiExtension(
             observeUserCritique({
               repoRoot,
               userMessage: `Preferred Candidate ${candidateNum} over the previously applied draft: ${reason}`,
-              priorDraftExcerpt: markdown.slice(0, 2_400),
+              priorDraftExcerpt: markdown,
               brief: planContent ?? undefined,
               latestRunContext,
               surface: entry.surface,
@@ -2819,7 +2806,7 @@ export function registerProserPiExtension(
     },
   });
 
-  pi.registerTool({
+  const manageTaste: PiToolDefinitionLike = {
     name: "manage_taste",
     label: "Manage Learned Taste",
     description:
@@ -2897,24 +2884,23 @@ export function registerProserPiExtension(
       }
 
       if (action === "dismiss") {
-        const entries = await loadShadowRubric(repoRoot);
-        const { entries: next, removed } = dismissShadowEntry(entries, id);
-        if (!removed) {
+        return withShadowRubricUpdate(repoRoot, async (entries, save) => {
+          const { entries: next, removed } = dismissShadowEntry(entries, id);
+          if (!removed) {
+            return {
+              content: [{ type: "text", text: `Preference not found: ${id}` }],
+              details: { error: "not_found", id },
+            };
+          }
+          await save(next);
           return {
-            content: [{ type: "text", text: `Preference not found: ${id}` }],
-            details: { error: "not_found", id },
+            content: [{ type: "text", text: `Dismissed preference "${removed.id}" (${removed.title}).` }],
+            details: { status: "dismissed", id: removed.id, title: removed.title },
           };
-        }
-        await saveShadowRubric(repoRoot, next);
-        return {
-          content: [{ type: "text", text: `Dismissed preference "${removed.id}" (${removed.title}).` }],
-          details: { status: "dismissed", id: removed.id, title: removed.title },
-        };
+        });
       }
 
-      if (action === "preview_promote" || action === "promote") {
-        const entries = await loadShadowRubric(repoRoot);
-        const targetEntry = entries.find((entry) => entry.id === id);
+      const checkPromotion = (targetEntry: ShadowRubricEntry | undefined): PiToolResult | ShadowRubricEntry => {
         if (!targetEntry) {
           return {
             content: [{ type: "text", text: `Preference not found: ${id}` }],
@@ -2938,6 +2924,13 @@ export function registerProserPiExtension(
             details: { error: "insufficient_evidence", id, evidenceCount: targetEntry.evidenceCount },
           };
         }
+        return targetEntry;
+      };
+
+      if (action === "preview_promote" || action === "promote") {
+        const entries = await loadShadowRubric(repoRoot);
+        const targetEntry = checkPromotion(entries.find((entry) => entry.id === id));
+        if ("content" in targetEntry) return targetEntry;
 
         const promoteTarget = typeof params.target === "string" ? params.target.toLowerCase() : "taste";
         const overrideTitle = typeof params.override_title === "string" && params.override_title.trim()
@@ -2979,98 +2972,112 @@ export function registerProserPiExtension(
           };
         }
 
-        const formatPrincipleBlock = (title: string, rule: string) => {
-          const ruleLines = rule.trim().split(/\r?\n/);
-          const first = ruleLines[0] ?? "";
-          const rest = ruleLines.slice(1).map((line) => (line.trim() ? `  ${line}` : ""));
-          return [`- **${title}:** ${first}`, ...rest].join("\n");
-        };
-
-        if (promoteTarget === "global_taste") {
-          const globalPath = path.join(os.homedir(), ".proser", "TASTE.md");
-          const existing = await readTextIfExists(globalPath);
-          const block = formatPrincipleBlock(finalTitle, finalRule);
-          const nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n${block}`
-            : `# Taste\n\n${block}`;
-          const lint = lintPlan(
-            nextContent.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
-            { forbidEmDash: resolveStaticScanOptions(config).forbidEmDash },
-          );
-          if (!lint.valid) {
-            const reason = lint.errors.map((issue) => issue.message).join("\n");
+        return withShadowRubricUpdate(repoRoot, async (entries, save) => {
+          const current = checkPromotion(entries.find((entry) => entry.id === id));
+          if ("content" in current) return current;
+          if (current.title !== targetEntry.title || current.rule !== targetEntry.rule) {
             return {
-              content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${reason}` }],
-              details: { error: "hygiene_blocked", reason },
+              content: [{ type: "text", text: `Preference "${id}" changed during promotion. Retry with the current wording.` }],
+              details: { error: "preference_changed", id },
             };
           }
-          await writeFileAtomic(globalPath, `${nextContent.trimEnd()}\n`);
+
+          const formatPrincipleBlock = (title: string, rule: string) => {
+            const ruleLines = rule.trim().split(/\r?\n/);
+            const first = ruleLines[0] ?? "";
+            const rest = ruleLines.slice(1).map((line) => (line.trim() ? `  ${line}` : ""));
+            return [`- **${title}:** ${first}`, ...rest].join("\n");
+          };
+
+          const appendRule = (existing: string | null, header: string, block: string, separator = "\n") => {
+            const current = existing?.trimEnd();
+            if (!current) return `${header}\n\n${block}`;
+            if (`\n${current.replace(/\r\n/g, "\n")}\n`.includes(`\n${block}\n`)) return current;
+            return `${current}${separator}${block}`;
+          };
+
+          if (promoteTarget === "global_taste") {
+            return withDocLock(os.homedir(), "TASTE.md", async () => {
+              const globalPath = path.join(os.homedir(), ".proser", "TASTE.md");
+              const existing = await readTextIfExists(globalPath);
+              const block = formatPrincipleBlock(finalTitle, finalRule);
+              const nextContent = appendRule(existing, "# Taste", block);
+              const lint = lintPlan(
+                nextContent.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
+                { forbidEmDash: resolveStaticScanOptions(config).forbidEmDash },
+              );
+              if (!lint.valid) {
+                const reason = lint.errors.map((issue) => issue.message).join("\n");
+                return {
+                  content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${reason}` }],
+                  details: { error: "hygiene_blocked", reason },
+                };
+              }
+              await writeFileAtomic(globalPath, `${nextContent.trimEnd()}\n`);
+              const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
+              await save(nextEntries);
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Committed generalized "${targetEntry.id}" (${finalTitle}) to ${globalPath}.`,
+                  },
+                ],
+                details: { status: "promoted", id: targetEntry.id, path: globalPath, title: finalTitle, rule: finalRule },
+              };
+            }, 5_000);
+          }
+
+          const promoteAsExemplar = promoteTarget === "exemplar";
+          const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
+          const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
+          const surface = (explicitSurface || current.surfaces?.[0] || focusedSurface || "guide").trim();
+
+          let relativeFile: string;
+          let nextContent: string;
+          if (promoteAsExemplar) {
+            if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
+              return {
+                content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
+                details: { error: "invalid_surface", surface },
+              };
+            }
+            relativeFile = `exemplars/${surface}.md`;
+            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+            const snippet = `## ${finalTitle}\n\n${finalRule}`;
+            nextContent = appendRule(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
+          } else {
+            relativeFile = "TASTE.md";
+            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+            const block = formatPrincipleBlock(finalTitle, finalRule);
+            nextContent = appendRule(existing, "# Taste", block);
+          }
+
+          const writeResult = await validateAndWriteProserGuide({
+            repoRoot,
+            config,
+            relativeFile,
+            content: nextContent,
+          });
+          if (!writeResult.ok) {
+            return {
+              content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${writeResult.error}` }],
+              details: { error: "hygiene_blocked", reason: writeResult.error },
+            };
+          }
+
           const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
-          await saveShadowRubric(repoRoot, nextEntries);
+          await save(nextEntries);
           return {
             content: [
               {
                 type: "text",
-                text: `Committed generalized "${targetEntry.id}" (${finalTitle}) to ${globalPath}.`,
+                text: `Committed "${targetEntry.id}" (${finalTitle}) to ${writeResult.absolutePath}.`,
               },
             ],
-            details: { status: "promoted", id: targetEntry.id, path: globalPath, title: finalTitle, rule: finalRule },
+            details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
           };
-        }
-
-        const promoteAsExemplar = promoteTarget === "exemplar";
-        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
-        const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
-        const surface = (explicitSurface || targetEntry.surfaces?.[0] || focusedSurface || "guide").trim();
-
-        let relativeFile: string;
-        let nextContent: string;
-        if (promoteAsExemplar) {
-          if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
-            return {
-              content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
-              details: { error: "invalid_surface", surface },
-            };
-          }
-          relativeFile = `exemplars/${surface}.md`;
-          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const snippet = `## ${finalTitle}\n\n${finalRule}`;
-          nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n\n${snippet}`
-            : `# ${surface} voice exemplars\n\n${snippet}`;
-        } else {
-          relativeFile = "TASTE.md";
-          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const block = formatPrincipleBlock(finalTitle, finalRule);
-          nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n${block}`
-            : `# Taste\n\n${block}`;
-        }
-
-        const writeResult = await validateAndWriteProserGuide({
-          repoRoot,
-          config,
-          relativeFile,
-          content: nextContent,
         });
-        if (!writeResult.ok) {
-          return {
-            content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${writeResult.error}` }],
-            details: { error: "hygiene_blocked", reason: writeResult.error },
-          };
-        }
-
-        const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
-        await saveShadowRubric(repoRoot, nextEntries);
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Committed "${targetEntry.id}" (${finalTitle}) to ${writeResult.absolutePath}.`,
-            },
-          ],
-          details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
-        };
       }
 
       return {
@@ -3078,7 +3085,8 @@ export function registerProserPiExtension(
         details: { error: "invalid_action", action },
       };
     },
-  });
+  };
+  pi.registerTool(manageTaste);
 
   pi.registerTool({
     name: "critique_doc",
@@ -3144,7 +3152,7 @@ export function registerProserPiExtension(
           const filtered = await filterShadowRubricForReviewer({
             entries: rubricEntries,
             surface: entry.surface,
-            opening: docText?.slice(0, 1_200),
+            opening: docText ?? undefined,
             config,
             ctx,
           });
@@ -3374,7 +3382,7 @@ export function registerProserPiExtension(
     description:
       "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>])",
     async handler(args, ctx) {
-      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const { repoRoot } = await resolveWorkspace(ctx);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const action = (tokens[0] ?? "list").toLowerCase();
 
@@ -3395,97 +3403,18 @@ export function registerProserPiExtension(
         return;
       }
 
-      if (action === "dismiss") {
-        const id = tokens[1]?.trim();
-        if (!id) {
-          ctx.ui?.notify?.("Usage: /proser-taste dismiss <id>", "warning");
-          return;
-        }
-        const entries = await loadShadowRubric(repoRoot);
-        const { entries: next, removed } = dismissShadowEntry(entries, id);
-        if (!removed) {
-          ctx.ui?.notify?.(`Preference not found: ${id}`, "warning");
-          return;
-        }
-        await saveShadowRubric(repoRoot, next);
-        ctx.ui?.notify?.(`Dismissed preference "${removed.id}" (${removed.title}).`, "info");
-        return;
-      }
-
-      if (action === "promote") {
-        const rest = tokens.slice(1);
-        const force = rest.includes("--force");
-        const positional = rest.filter((token) => token !== "--force");
-        const id = positional[0]?.trim();
-        if (!id) {
-          ctx.ui?.notify?.("Usage: /proser-taste promote <id> [exemplar|taste] [surface]", "warning");
-          return;
-        }
-
-        const entries = await loadShadowRubric(repoRoot);
-        const target = entries.find((entry) => entry.id === id);
-        if (!target) {
-          ctx.ui?.notify?.(`Preference not found: ${id}`, "warning");
-          return;
-        }
-        if (target.status === "promoted") {
-          ctx.ui?.notify?.(`Preference "${id}" is already promoted.`, "info");
-          return;
-        }
-        if (target.evidenceCount < 2 && !force) {
-          ctx.ui?.notify?.(
-            `Preference "${id}" only has ${target.evidenceCount} evidence (needs >= 2 to be corroborated). Pass --force to promote anyway.`,
-            "warning",
-          );
-          return;
-        }
-
-        const rawMode = positional[1]?.toLowerCase();
-        const promoteAsExemplar = rawMode === "exemplar" || rawMode === "--exemplar";
-        const explicitSurface = positional[2]?.trim().toLowerCase();
-        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
-        const surface = (explicitSurface || target.surfaces?.[0] || focusedSurface || "guide").trim();
-
-        let relativeFile: string;
-        let nextContent: string;
-
-        if (promoteAsExemplar) {
-          if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
-            ctx.ui?.notify?.(`Invalid exemplar surface name: "${surface}".`, "error");
-            return;
-          }
-          relativeFile = `exemplars/${surface}.md`;
-          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const snippet = `## ${target.title}\n\n${target.rule}`;
-          nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n\n${snippet}`
-            : `# ${surface} voice exemplars\n\n${snippet}`;
-        } else {
-          relativeFile = "TASTE.md";
-          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-          const principleLine = `- **${target.title}:** ${target.rule}`;
-          nextContent = existing?.trim()
-            ? `${existing.trimEnd()}\n${principleLine}`
-            : `# Taste\n\n${principleLine}`;
-        }
-
-        const writeResult = await validateAndWriteProserGuide({
-          repoRoot,
-          config,
-          relativeFile,
-          content: nextContent,
-        });
-        if (!writeResult.ok) {
-          ctx.ui?.notify?.(`Promotion blocked by guide hygiene guard: ${writeResult.error}`, "error");
-          return;
-        }
-
-        const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
-        await saveShadowRubric(repoRoot, nextEntries);
-        ctx.ui?.notify?.(
-          `Promoted "${target.id}" (${target.title}) to ${writeResult.absolutePath}.`,
-          "info",
-        );
+      if (action === "promote" || action === "dismiss") {
+        const args = tokens.slice(1);
+        const [id, mode, surface] = args.filter((token) => token !== "--force");
+        const result = await manageTaste.execute("proser-taste", {
+          action,
+          id,
+          target: mode === "exemplar" || mode === "--exemplar" ? "exemplar" : "taste",
+          surface,
+          force: args.includes("--force"),
+        }, ctx.signal, undefined, ctx);
+        const message = result.content[0]?.text;
+        if (message) ctx.ui?.notify?.(message, result.details?.error ? "warning" : "info");
         return;
       }
 

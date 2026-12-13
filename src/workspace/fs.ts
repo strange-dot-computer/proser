@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
@@ -53,30 +54,31 @@ export async function withDocLock<T>(
   repoRoot: string,
   docSlug: string,
   fn: () => Promise<T>,
+  waitMs = 0,
 ): Promise<T> {
   const lockDir = path.join(repoRoot, ".proser", "locks");
   await mkdir(lockDir, { recursive: true });
   const lockPath = path.join(lockDir, `${docSlug}.lock`);
 
+  const deadline = Date.now() + waitMs;
   let handle;
-  try {
-    handle = await open(lockPath, "wx");
-    await handle.writeFile(
-      JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), docSlug }),
-      "utf8",
-    );
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-      throw new DocLockError(docSlug, lockPath);
-    }
-    throw err;
-  } finally {
-    if (handle) {
-      await handle.close();
+  while (true) {
+    try {
+      handle = await open(lockPath, "wx");
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      if (Date.now() >= deadline) throw new DocLockError(docSlug, lockPath);
+      await delay(20);
     }
   }
 
   try {
+    try {
+      await handle.writeFile(JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), docSlug }), "utf8");
+    } finally {
+      await handle.close();
+    }
     return await fn();
   } finally {
     await rm(lockPath, { force: true });

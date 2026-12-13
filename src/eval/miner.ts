@@ -549,7 +549,7 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
         provider,
         model: options.model ?? "gpt-6.1-terra",
         reasoning: "none",
-        maxTokens: 1600,
+        maxTokens: 16_384,
         systemPrompt: SYSTEM_PROMPT,
         messages: [{ role: "user", content }],
       });

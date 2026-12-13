@@ -24,7 +24,7 @@ describe("drafting classifier fallbacks", () => {
 
   it("accepts a classifier routing decision for an ambiguous local revision", async () => {
     expect(await routeDraftStrategy(revision, async () => ({
-      strategy: { choice: "fork_and_fresh", probabilities: { fork_and_fresh: 0.9 } },
+      strategy: { type: "choice", choice: "fork_and_fresh", probabilities: { fork_and_fresh: 0.9 } },
     }))).toBe("fork_and_fresh");
   });
 
@@ -35,18 +35,18 @@ describe("drafting classifier fallbacks", () => {
     expect(await draftsCollapsed(original, alternative, async ({ diff }) => {
       expect(diff).toContain(`-${original}`);
       expect(diff).toContain(`+${alternative}`);
-      return { substantively_different: { choice: "no", probabilities: { no: 0.95 } } };
+      return { substantively_different: { type: "bool", probability: 0.05 } };
     })).toBe(true);
     expect(await draftsCollapsed(original, alternative, async () => ({
-      substantively_different: { choice: "no", probabilities: { no: 0.55 } },
+      substantively_different: { type: "bool", probability: 0.45 },
     }))).toBe(false);
   });
 
   it("retains the highest defect score and flags the responsible paragraph", async () => {
     const report = await classifyDraftSlop("First paragraph.\n\nSecond paragraph.", async (_, questions) =>
       Object.fromEntries(Object.keys(questions).map((key) => [key, {
-        choice: "absent",
-        probabilities: { present: key === "1:false_binary" ? 0.49 : 0.1 },
+        type: "bool",
+        probability: key === "1:false_binary" ? 0.49 : 0.1,
       }])),
     );
     expect(report?.scores.false_binary).toBe(0.49);

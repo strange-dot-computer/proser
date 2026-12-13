@@ -50,8 +50,7 @@ export function createDraftClassifier(
       if (!selected) return undefined;
       const result = await classify(selected, { state, questions }, { signal });
       if (result.stopReason !== "stop") return undefined;
-      return Object.fromEntries(Object.entries(result.answers).flatMap(([key, answer]) =>
-        answer.type === "choice" ? [[key, answer]] : []));
+      return result.answers;
     } catch {
       signal?.throwIfAborted();
       return undefined;

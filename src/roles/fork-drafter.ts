@@ -1,5 +1,6 @@
 import path from "node:path";
-import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-works/pi-ai";
+import type { PiClassifierResultLike } from "../pi/intent-guard.js";
 import { isLeadSection, spliceSection } from "../markdown/sections.js";
 import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, WriterLifecycleMode } from "../types.js";
 import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
@@ -9,15 +10,8 @@ export const DRAFT_STRATEGIES = ["fork_only", "fork_and_fresh", "fresh_only"] as
 
 export type DraftClassifier = (
   state: Record<string, unknown>,
-  questions: Record<string, {
-    type: "choice";
-    instructions: string;
-    criteria: Record<string, string>;
-  }>,
-) => Promise<Record<string, {
-  choice: string;
-  probabilities: Record<string, number>;
-}> | undefined>;
+  questions: Record<string, ClassifierQuestion>,
+) => Promise<PiClassifierResultLike["answers"] | undefined>;
 
 export function isFlagshipSurface(surface: string): boolean {
   return ["landing", "readme", "start-here"].includes(surface);
@@ -48,7 +42,7 @@ export async function routeDraftStrategy(input: {
       },
     },
   });
-  const choice = result?.strategy?.choice;
+  const choice = result?.strategy?.type === "choice" ? result.strategy.choice : undefined;
   return DRAFT_STRATEGIES.find((strategy) => strategy === choice) ??
     (input.lifecycle === "continue" && input.writerTurnCount > 0 ? "fork_only" : "fresh_only");
 }
@@ -63,16 +57,16 @@ export async function draftsCollapsed(
   if (normalize(draftA) === normalize(draftB)) return true;
   const result = await classify?.({ diff: createSimpleDiff(draftA, draftB, "draft.md") }, {
     substantively_different: {
-      type: "choice",
+      type: "bool",
       instructions: "Determine whether the drafts differ in editorial substance.",
       criteria: {
-        yes: "Material differences in structure, reader payoff, grounding, meaning, or voice.",
-        no: "The changes are equivalent paraphrases with the same editorial effect.",
+        true: "Material differences in structure, reader payoff, grounding, meaning, or voice.",
+        false: "The changes are equivalent paraphrases with the same editorial effect.",
       },
     },
   });
-  return result?.substantively_different?.choice === "no" &&
-    result.substantively_different.probabilities.no >= 0.75;
+  const answer = result?.substantively_different;
+  return answer?.type === "bool" && answer.probability >= 0 && answer.probability <= 0.25;
 }
 
 type ForkTransport = {

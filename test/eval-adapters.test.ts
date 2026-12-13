@@ -66,12 +66,12 @@ it("replays an append-only Fork prefix and judges real Fork and Fresh outputs by
   } }, {
     cacheKey: "test-classifier",
     async classify(state, questions) {
-      if ("strategy" in questions) return { strategy: { choice: "fork_only", probabilities: { fork_only: 1 } } };
+      if ("strategy" in questions) return { strategy: { type: "choice", choice: "fork_only", probabilities: { fork_only: 1 } } };
       const paragraphs = state.paragraphs as string[] | undefined;
       if (!paragraphs) return undefined;
       return Object.fromEntries(Object.keys(questions).map((key) => [key, {
-        choice: "absent",
-        probabilities: { present: key.endsWith(":essay_preamble") && paragraphs[0] !== "# The Fresh" ? 1 : 0 },
+        type: "bool",
+        probability: key.endsWith(":essay_preamble") && paragraphs[0] !== "# The Fresh" ? 1 : 0,
       }]));
     },
   });
@@ -141,7 +141,10 @@ it("runs calibration in the Pi extension using only the injected registry and br
   });
   const classify = vi.fn(async (_model, _context) => ({
     stopReason: "stop" as const,
-    answers: { strategy: { type: "choice" as const, choice: "fork_only", probabilities: { fork_only: 1 } } },
+    answers: {
+      strategy: { type: "choice" as const, choice: "fork_only", probabilities: { fork_only: 1 } },
+      distinct: { type: "bool" as const, probability: 0.75 },
+    },
   }));
   const ctx = {
     cwd: root,
@@ -152,8 +155,14 @@ it("runs calibration in the Pi extension using only the injected registry and br
     },
   };
   const runtime = createPiEvalRuntime(ctx);
-  const questions = { strategy: { type: "choice" as const, instructions: "Route", criteria: { fork_only: "Polish" } } };
-  expect(await runtime.forConfig(createDefaultConfig()).classify?.({ turn: 2 }, questions)).toMatchObject({ strategy: { choice: "fork_only" } });
+  const questions = {
+    strategy: { type: "choice" as const, instructions: "Route", criteria: { fork_only: "Polish" } },
+    distinct: { type: "bool" as const, instructions: "Compare drafts", criteria: { true: "Distinct", false: "Equivalent" } },
+  };
+  expect(await runtime.forConfig(createDefaultConfig()).classify?.({ turn: 2 }, questions)).toMatchObject({
+    strategy: { type: "choice", choice: "fork_only" },
+    distinct: { type: "bool", probability: 0.75 },
+  });
   expect(classify).toHaveBeenCalledWith(classifier, { state: { turn: 2 }, questions }, expect.anything());
 
   const on = vi.fn();

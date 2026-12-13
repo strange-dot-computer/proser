@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { PiClassifierResultLike } from "../src/pi/intent-guard.js";
 import { runEditorialCritic, runPairwiseReviewer } from "../src/roles/critic.js";
 import {
   buildTasteObserverPrompt,
@@ -25,10 +26,7 @@ function makeConfig(): ProserConfig {
 }
 
 function makeClassifierCtx(
-  responder: (context: { state: Record<string, unknown>; questions: Record<string, unknown> }) => Record<
-    string,
-    { type: "choice"; choice: string; probabilities?: Record<string, number>; confidence?: number }
-  >,
+  responder: (context: { state: Record<string, unknown>; questions: Record<string, unknown> }) => PiClassifierResultLike["answers"],
 ) {
   const classifyCalls: Array<{ model: { id: string; provider: string }; context: unknown }> = [];
   const ctx = {
@@ -56,6 +54,14 @@ function makeClassifierCtx(
     },
   };
   return { ctx, classifyCalls };
+}
+
+function tasteAnswers(taste: number, risk: number, tension: number): PiClassifierResultLike["answers"] {
+  return {
+    editorial_taste_or_framing: { type: "bool", probability: taste },
+    assumption_or_altitude_risk: { type: "bool", probability: risk },
+    overcorrection_tension: { type: "bool", probability: tension },
+  };
 }
 
 let repoRoot: string;
@@ -97,9 +103,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
 
     // Classifier-backed gate: skip one_off_fact and logistics
     for (const label of ["one_off_fact", "logistics"] as const) {
-      const { ctx } = makeClassifierCtx(() => ({
-        taste_signal: { type: "choice", choice: label, probabilities: { [label]: 0.92 }, confidence: 0.92 },
-      }));
+      const { ctx } = makeClassifierCtx(() => tasteAnswers(0.03, 0.04, 0.02));
       const res = await observeUserCritique({
         repoRoot,
         userMessage: label === "one_off_fact" ? "Change port 8080 to 9090." : "Commit and push this.",
@@ -109,7 +113,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
         ctx,
       });
       expect(res.skipped).toBe(true);
-      expect(res.classification.choice).toBe(label);
+      expect(res.classification.choice).not.toBe("engage_coach");
     }
     expect(llmCalls).toHaveLength(0);
 
@@ -128,14 +132,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(heuristicLogistics.choice).toBe("logistics");
 
     // Engaging taste critique fires cleanly and preserves full classifier probabilities
-    const { ctx: durableCtx, classifyCalls } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "engage_coach",
-        probabilities: { engage_coach: 0.91, one_off_fact: 0.04, logistics: 0.05 },
-        confidence: 0.91,
-      },
-    }));
+    const { ctx: durableCtx, classifyCalls } = makeClassifierCtx(() => tasteAnswers(0.91, 0.64, 0.05));
     const critiqueRes = await observeUserCritique({
       repoRoot,
       userMessage: "Drop the bolted-on security disclaimer in the quickstart; link to deployment instead.",
@@ -148,14 +145,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
     expect(critiqueRes.skipped).toBe(false);
     expect(critiqueRes.classification.probabilities).toEqual({
-      engage_coach: 0.91,
-      one_off_fact: 0.04,
-      logistics: 0.05,
+      editorial_taste_or_framing: 0.91,
+      assumption_or_altitude_risk: 0.64,
+      overcorrection_tension: 0.05,
     });
     expect(classifyCalls).toHaveLength(1);
-    const sentCriteria = (classifyCalls[0].context as { questions: { taste_signal: { criteria: Record<string, string> } } })
-      .questions.taste_signal.criteria;
-    expect(Object.keys(sentCriteria).sort()).toEqual(["engage_coach", "logistics", "one_off_fact"]);
+    const questions = (classifyCalls[0].context as { questions: Record<string, { type: string }> }).questions;
+    expect(Object.keys(questions)).toEqual(Object.keys(tasteAnswers(0, 0, 0)));
+    expect(Object.values(questions).map((question) => question.type)).toEqual(["bool", "bool", "bool"]);
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
@@ -229,9 +226,8 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
         mutations.map((item) => [
           item.key,
           {
-            type: "choice" as const,
-            choice: /hono|sqlite/i.test(item.text) ? "project_contaminated" : "transferable_craft",
-            probabilities: { project_contaminated: /hono|sqlite/i.test(item.text) ? 0.95 : 0.05, transferable_craft: /hono|sqlite/i.test(item.text) ? 0.05 : 0.95 },
+            type: "bool" as const,
+            probability: /hono|sqlite/i.test(item.text) ? 0.05 : 0.95,
             confidence: 0.95,
           },
         ]),
@@ -555,14 +551,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(filtered.rendered).toContain("[too-blunt-rule] (tentative)");
 
     const coachRequests: LlmRequest[] = [];
-    const { ctx: intentCtx } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "engage_coach",
-        probabilities: { engage_coach: 0.9, one_off_fact: 0.05, logistics: 0.05 },
-        confidence: 0.9,
-      },
-    }));
+    const { ctx: intentCtx } = makeClassifierCtx(() => tasteAnswers(0.9, 0.05, 0.8));
 
     const res = await observeUserCritique({
       repoRoot,
@@ -602,7 +591,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(await loadShadowRubric(repoRoot)).toHaveLength(0);
   });
 
-  it("enforces the 0.70 confidence floor on engage_coach, skips workflow housekeeping, and keeps Coach prompt strictly observational", async () => {
+  it("enforces the 0.55 threshold independently across probes, skips workflow housekeeping, and keeps Coach prompt strictly observational", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];
     const llm: LlmClient = {
@@ -622,15 +611,8 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       },
     };
 
-    // Borderline engage_coach (0.64 < 0.70) is skipped while preserving probabilities
-    const { ctx: borderlineCtx } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "engage_coach",
-        probabilities: { engage_coach: 0.64, one_off_fact: 0.06, logistics: 0.3 },
-        confidence: 0.64,
-      },
-    }));
+    // All probes below 0.55 is skipped while preserving probabilities
+    const { ctx: borderlineCtx } = makeClassifierCtx(() => tasteAnswers(0.54, 0.06, 0.3));
     const skippedBorderline = await observeUserCritique({
       repoRoot,
       userMessage: "Update the internal guide plan now with the sections we agreed on.",
@@ -641,9 +623,9 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
     expect(skippedBorderline.skipped).toBe(true);
     expect(skippedBorderline.classification.probabilities).toEqual({
-      engage_coach: 0.64,
-      one_off_fact: 0.06,
-      logistics: 0.3,
+      editorial_taste_or_framing: 0.54,
+      assumption_or_altitude_risk: 0.06,
+      overcorrection_tension: 0.3,
     });
     expect(llmCalls).toHaveLength(0);
 
@@ -660,18 +642,11 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     );
     expect(heuristicRemove.choice).toBe("logistics");
 
-    // Clear engage_coach (>= 0.70) engages
-    const { ctx: strongEngageCtx } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "engage_coach",
-        probabilities: { engage_coach: 0.93, one_off_fact: 0.03, logistics: 0.04 },
-        confidence: 0.93,
-      },
-    }));
+    // An altitude-risk probe at the threshold engages
+    const { ctx: strongEngageCtx } = makeClassifierCtx(() => tasteAnswers(0.03, 0.55, 0.04));
     const engaged = await observeUserCritique({
       repoRoot,
-      userMessage: "You're stuck in an essayistic writing style in your examples here.",
+      userMessage: "Update the guide plan and figure out what the sections should cover.",
       surface: "guide",
       config,
       llm,

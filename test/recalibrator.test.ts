@@ -1,4 +1,4 @@
-import { readFile, rm, mkdtemp } from "node:fs/promises";
+import { readFile, readdir, rm, mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -49,6 +49,20 @@ afterEach(async () => {
 });
 
 describe("Recalibrator editorial handoff", () => {
+  it.each(["  ", "## 1. Invariants\n## 2. Traps\n## 3. Next move"])(
+    "rejects a recalibration without usable content (%j)",
+    async (text) => {
+      const repoRoot = await makeTempDir();
+      await expect(buildRecalibrationHandoff({
+        repoRoot,
+        transcript: [],
+        llm: { complete: async () => ({ text, toolCalls: [], stopReason: "stop" }) },
+      })).rejects.toThrow(/no usable handoff/i);
+      await expect(readdir(path.join(repoRoot, ".proser", "handoffs")))
+        .rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
   it("distills a 15-turn tonal-reversal transcript in a fresh read-only call and persists <= 1,500-token handoff", async () => {
     const repoRoot = await makeTempDir();
     const requests: LlmRequest[] = [];
@@ -100,7 +114,7 @@ describe("Recalibrator editorial handoff", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].tools).toEqual([]);
     expect(requests[0].messages).toHaveLength(1);
-    expect(requests[0].maxTokens).toBe(MAX_HANDOFF_TOKENS);
+    expect(requests[0].maxTokens).toBeGreaterThanOrEqual(16_384);
     expect(requests[0].messages[0].content).toContain("verdict run --ci");
     expect(requests[0].messages[0].content).toContain("docs/getting-started.md");
     expect(requests[0].messages[0].content).toContain("too staccato <-> too essayistic");
@@ -189,7 +203,7 @@ describe("Recalibrator editorial handoff", () => {
   });
 
   it("serializes Pi session entries cleanly, omits thinking blocks, truncates huge tool results, and preserves head+tail on long transcripts", () => {
-    const hugeToolText = "X".repeat(5000);
+    const hugeToolText = "X".repeat(20_000);
     const entries = [
       {
         type: "message",
@@ -238,7 +252,8 @@ describe("Recalibrator editorial handoff", () => {
     expect(serialized).toContain("LATE_PIVOT: Reset tone and start fresh.");
     expect(serialized).not.toContain("SECRET_INTERNAL_THINKING");
     expect(serialized).toContain("proser_read_doc");
-    expect(serialized).toContain("truncated");
+    expect(serialized).toContain("middle transcript chars omitted");
+    expect(serializeTranscriptForRecalibration(entries.slice(0, 3))).toContain("truncated");
     expect(serialized.length).toBeLessThanOrEqual(6200);
   });
 

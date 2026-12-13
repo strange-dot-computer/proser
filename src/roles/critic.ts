@@ -790,9 +790,9 @@ export async function classifyDraftSlop(
   const defects = Object.keys(SLOP_CRITERIA) as SlopTriageDefectKind[];
   const questions = Object.fromEntries(paragraphs.flatMap((_, index) =>
     defects.map((defect) => [`${index}:${defect}`, {
-      type: "choice" as const,
+      type: "bool" as const,
       instructions: `Check paragraph ${index + 1} for this defect.`,
-      criteria: { present: SLOP_CRITERIA[defect], absent: "The defect is absent." },
+      criteria: { true: SLOP_CRITERIA[defect], false: "The defect is absent." },
     }]),
   ));
   const answers = await classify({ paragraphs }, questions);
@@ -803,7 +803,8 @@ export async function classifyDraftSlop(
   for (const [index, paragraph] of paragraphs.entries()) {
     const labels: SlopTriageScores["scores"] = {};
     for (const defect of defects) {
-      const score = answers[`${index}:${defect}`]?.probabilities.present;
+      const answer = answers[`${index}:${defect}`];
+      const score = answer?.type === "bool" ? answer.probability : undefined;
       if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
         return undefined;
       }

@@ -25,7 +25,9 @@ function makeClassifierCtx(choice: string, confidence = 0.9) {
         return {
           stopReason: "stop" as const,
           answers: {
-            [Object.keys(context.questions)[0]]: {
+            [Object.keys(context.questions)[0]]: context.questions[choice]?.type === "bool"
+              ? { type: "bool" as const, probability: confidence }
+              : {
               type: "choice" as const,
               choice,
               probabilities: { [choice]: confidence },

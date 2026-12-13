@@ -296,15 +296,28 @@ export async function loadShadowRubric(repoRoot: string): Promise<ShadowRubricEn
   return raw === null ? [] : JSON.parse(raw) as ShadowRubricEntry[];
 }
 
+export async function withShadowRubricUpdate<T>(
+  repoRoot: string,
+  update: (
+    current: ShadowRubricEntry[],
+    save: (entries: readonly ShadowRubricEntry[]) => Promise<void>,
+  ) => Promise<T>,
+): Promise<T> {
+  const dir = getProserDir(repoRoot);
+  return withDocLock(repoRoot, "shadow-rubric.json", async () => {
+    const current = await loadShadowRubric(repoRoot);
+    return update(current, async (entries) => {
+      await writeFileAtomic(path.join(dir, "shadow-rubric.json"), `${JSON.stringify(entries, null, 2)}\n`);
+      await writeFileAtomic(path.join(dir, "shadow-rubric.md"), renderShadowRubric(entries));
+    });
+  }, 5_000);
+}
+
 export async function saveShadowRubric(
   repoRoot: string,
   entries: readonly ShadowRubricEntry[],
 ): Promise<void> {
-  const dir = getProserDir(repoRoot);
-  await withDocLock(repoRoot, "shadow-rubric.json", async () => {
-    await writeFileAtomic(path.join(dir, "shadow-rubric.json"), `${JSON.stringify(entries, null, 2)}\n`);
-    await writeFileAtomic(path.join(dir, "shadow-rubric.md"), renderShadowRubric(entries));
-  });
+  await withShadowRubricUpdate(repoRoot, async (_current, save) => save(entries));
 }
 
 export async function mutateShadowRubric(
@@ -312,13 +325,9 @@ export async function mutateShadowRubric(
   mutations: readonly ShadowRubricMutation[],
   updatedAt = new Date().toISOString(),
 ): Promise<ShadowRubricEntry[]> {
-  const dir = getProserDir(repoRoot);
-  return withDocLock(repoRoot, "shadow-rubric.json", async () => {
-    const raw = await readTextIfExists(path.join(dir, "shadow-rubric.json"));
-    const current = raw === null ? [] : (JSON.parse(raw) as ShadowRubricEntry[]);
+  return withShadowRubricUpdate(repoRoot, async (current, save) => {
     const next = applyShadowMutations(current, mutations, updatedAt);
-    await writeFileAtomic(path.join(dir, "shadow-rubric.json"), `${JSON.stringify(next, null, 2)}\n`);
-    await writeFileAtomic(path.join(dir, "shadow-rubric.md"), renderShadowRubric(next));
+    await save(next);
     return next;
   });
 }

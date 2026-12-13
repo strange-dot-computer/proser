@@ -9,11 +9,11 @@ export const MAX_HANDOFF_TOKENS = 1500;
 export const RECALIBRATION_CONTEXT_TOKEN_THRESHOLD = 80_000;
 export const RECALIBRATION_TONAL_REVISION_THRESHOLD = 2;
 
-const MAX_TOOL_RESULT_CHARS = 1500;
-const DEFAULT_MAX_TRANSCRIPT_CHARS = 48_000;
-const MAX_DOC_EXCERPT_CHARS = 8_000;
-const MAX_PLAN_CHARS = 6_000;
-const MAX_RUBRIC_CHARS = 4_000;
+const MAX_TOOL_RESULT_CHARS = 16_000;
+const DEFAULT_MAX_TRANSCRIPT_CHARS = 160_000;
+const MAX_DOC_EXCERPT_CHARS = 40_000;
+const MAX_PLAN_CHARS = 32_000;
+const MAX_RUBRIC_CHARS = 16_000;
 
 export const SECTION_1_HEADING = "## 1. Locked user invariants & settled product truths";
 export const SECTION_2_HEADING = "## 2. Traps & dead ends from prior thread";
@@ -424,13 +424,17 @@ export function enforceHandoffStructureAndBudget(
   const maxChars = options.maxTokens * 4;
   const trimmed = raw.trim();
   const parsed = splitSections(trimmed);
+  const body = parsed ? [parsed.sec1, parsed.sec2, parsed.sec3].join("\n") : trimmed;
+  if (!/[\p{L}\p{N}]/u.test(body.replace(/^ {0,3}#{1,6}[ \t]+.*$/gm, ""))) {
+    throw new Error("Editorial recalibration returned no usable handoff content.");
+  }
 
   let sec1 = parsed?.sec1 ?? "";
   let sec2 = parsed?.sec2 ?? "";
   let sec3 = parsed?.sec3 ?? "";
 
   if (!parsed) {
-    sec1 = trimmed || "- Preserve existing settled editorial decisions in the brief and target doc.";
+    sec1 = trimmed;
     sec2 = "- Prior thread distilled into a clean slate.";
     sec3 = options.userNote?.trim()
       ? `- Next move: ${options.userNote.trim()}`
@@ -548,7 +552,7 @@ export async function buildRecalibrationHandoff(
     systemPrompt,
     messages: [{ role: "user", content: userPayload }],
     tools: [],
-    maxTokens,
+    maxTokens: Math.max(16_384, maxTokens),
   });
 
   const handoff = enforceHandoffStructureAndBudget(response.text, {
