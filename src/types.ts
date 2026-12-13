@@ -28,6 +28,7 @@ export type LifecycleOverride = "continue" | "fresh" | "clean_slate" | "section"
 export type GuidePathConfig = string | string[];
 
 export interface ProserGuidesConfig {
+  product?: GuidePathConfig;
   taste?: GuidePathConfig;
   curator?: GuidePathConfig;
   planner?: GuidePathConfig;
@@ -510,9 +511,36 @@ export type TasteSignalClass = "engage_coach" | "one_off_fact" | "logistics";
 export type ShadowRubricMutation =
   | {
       kind: "add";
+      explicit?: boolean;
       entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "notes">;
     }
-  | { kind: "refine"; id: string; rule: string; title?: string }
+  | { kind: "refine"; id: string; rule: string; title?: string; explicit?: boolean }
   | { kind: "reinforce"; id: string }
   | { kind: "note"; id: string; note: string }
   | { kind: "drop"; id: string; reason?: string };
+
+export type HumanReviewOption = "A" | "B" | "C";
+
+export interface HumanReviewCandidate {
+  rank: number;
+  file: string;
+  model: string | null;
+  source: string | null;
+  average: number | null;
+  angle: string | null;
+}
+
+export interface HumanReviewRecord {
+  runDir: string;
+  target: string;
+  section: string | null;
+  reviewedAt: string;
+  winner: HumanReviewOption | "tie" | "blend" | "none";
+  winningCandidateRank: number | null;
+  appliedToDoc: boolean;
+  blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;
+  judgeWinnerRank: number | null;
+  agreedWithJudge: boolean | null;
+  feedback: string;
+  ingestedAt?: string;
+}

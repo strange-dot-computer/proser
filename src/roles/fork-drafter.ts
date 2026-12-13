@@ -1,10 +1,10 @@
-import path from "node:path";
 import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-works/pi-ai";
 import type { PiClassifierResultLike } from "../pi/intent-guard.js";
 import { isLeadSection, spliceSection } from "../markdown/sections.js";
-import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, WriterLifecycleMode } from "../types.js";
-import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
-import { isShadowRubricPath, parseWriterOutput } from "./writer.js";
+import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
+import { createDefaultConfig, resolveProductGuide } from "../workspace/config.js";
+import { createSimpleDiff } from "../workspace/fs.js";
+import { parseWriterOutput } from "./writer.js";
 
 export const DRAFT_STRATEGIES = ["fork_only", "fork_and_fresh", "fresh_only"] as const;
 
@@ -81,18 +81,13 @@ export type ForkDraftMode = "default" | "faithful" | "challenge";
 
 export async function runForkDrafter(params: ForkTransport & {
   repoRoot: string;
+  config?: ProserConfig;
   docConfig: DocConfig;
   targetSection?: string;
   direction: string;
   mode?: ForkDraftMode;
 }): Promise<ReturnType<typeof parseWriterOutput>> {
-  const exemplarPath = params.docConfig.exemplar
-    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
-    : undefined;
-  if (exemplarPath && await isShadowRubricPath(params.repoRoot, exemplarPath)) {
-    throw new Error("The shadow rubric cannot serve as a drafting exemplar.");
-  }
-  const exemplar = exemplarPath ? (await readTextIfExists(exemplarPath))?.trim() : undefined;
+  const product = await resolveProductGuide(params.repoRoot, params.config ?? createDefaultConfig());
   const target = params.targetSection
     ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
     : "the full document";
@@ -106,7 +101,7 @@ export async function runForkDrafter(params: ForkTransport & {
     `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Tools are disabled for this drafting pass: ignore any earlier instruction to delegate drafting and output only the finished Markdown document.`,
     modeGuidance,
     params.direction.trim(),
-    ...(exemplar ? ["Voice exemplar (match tone and rhythm without copying phrasing)", exemplar] : []),
+    ...(product ? ["## Product context", product] : []),
   ].filter(Boolean).join("\n\n");
   let text: string;
   if ("prefix" in params) {

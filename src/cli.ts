@@ -15,6 +15,7 @@ import {
   scanDocument,
   verifyDocument,
 } from "./engine/revise.js";
+import { bootstrapWorkspace } from "./roles/bootstrap.js";
 import { handleEval } from "./eval/command.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
 import { startMcpStdioServer } from "./mcp/server.js";
@@ -80,6 +81,8 @@ function printHelp(): void {
   console.log(`proser v0.2.0 - Clean-room writing harness for technical product documentation
 
 Usage:
+  proser init --discover [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
+  proser bootstrap [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser init [doc] [--surface <surface>] [--plan <path>] [--research-mode host|local|auto] [--provider <id>] [--model <id>]
   proser status [doc]
   proser scan <doc>
@@ -264,6 +267,24 @@ async function main(): Promise<void> {
 
   if (command === "auth") {
     await handleAuth(positionals[1], positionals[2], flags);
+    return;
+  }
+
+  if (command === "bootstrap" || (command === "init" && flags.discover === true)) {
+    const config = await loadConfig(repoRoot);
+    const provider = getStringFlag(flags, "provider");
+    const model = getStringFlag(flags, "model");
+    if (provider) config.defaults.provider = provider;
+    if (model) config.defaults.model = model;
+    const result = await bootstrapWorkspace({
+      repoRoot, config, llm: new PiAiClient(),
+      overwrite: flags.overwrite === true, dryRun: flags["dry-run"] === true,
+    });
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`${result.dryRun ? "Preview" : "Workspace setup complete"}. ${Object.keys(result.docs).length} configured documents.`);
+      if (result.files.length) console.log(result.files.join("\n"));
+    }
     return;
   }
 

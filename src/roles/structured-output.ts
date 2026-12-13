@@ -294,6 +294,7 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
               type: "string",
               enum: ["add", "refine", "reinforce", "note", "drop"],
             },
+            explicit: { type: "boolean", description: "True for a direct, reusable author directive on add or refine." },
             id: { type: "string", description: "Existing preference id for refine, reinforce, note, or drop." },
             title: { type: "string", description: "Optional updated short title for refine." },
             rule: { type: "string", description: "Refined plain-text craft rule for refine." },

@@ -2,6 +2,9 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { runZeroContextMultiDraft, runZeroContextWriter } from "../src/roles/writer.js";
+import { runForkDrafter } from "../src/roles/fork-drafter.js";
+import type { LlmRequest } from "../src/types.js";
 import { createDefaultConfig, resolveLayeredGuides } from "../src/workspace/config.js";
 
 const tempDirs: string[] = [];
@@ -53,6 +56,42 @@ describe("resolveLayeredGuides", () => {
     expect(guides.plan).toBe("Plans: terse bullets only.");
     expect(guides.surface).toContain("# README Surface");
     expect(guides.surface).not.toContain("name: readme-skill");
+  });
+
+  it("loads PRODUCT.md for each drafting path without reading a legacy exemplar into the prompt", async () => {
+    const repoRoot = await makeTempDir("proser-product-");
+    await mkdir(path.join(repoRoot, ".proser"));
+    await writeFile(path.join(repoRoot, ".proser/PRODUCT.md"), "Product context token.");
+    await writeFile(path.join(repoRoot, "example.md"), "Raw exemplar token.");
+    const config = createDefaultConfig();
+    config.defaults = { provider: "mock", model: "mock" };
+    const docConfig = { target: "README.md", surface: "readme", exemplar: "example.md" } as const;
+    expect((await resolveLayeredGuides(repoRoot, config, "readme")).product).toContain("Product context token.");
+    const llm = {
+      async complete(request: LlmRequest) {
+        const input = JSON.stringify([request.systemPrompt, request.messages]);
+        expect(input).toContain("Product context token.");
+        expect(input).not.toContain("Raw exemplar token.");
+        if (request.tools?.some(({ name }) => name === "submit_draft_options")) {
+          return {
+            text: "", stopReason: "toolUse", toolCalls: [{
+              id: "drafts", name: "submit_draft_options", arguments: {
+                options: [{ angle: "One", markdown: "# First" }, { angle: "Two", markdown: "# Second" }],
+              },
+            }],
+          };
+        }
+        return { text: "# Draft", stopReason: "stop", toolCalls: [] };
+      },
+    };
+    await runZeroContextWriter({ repoRoot, config, docConfig, docSlug: "readme", llm, dryRun: true });
+    await runZeroContextMultiDraft({ repoRoot, config, docConfig, llm, count: 2 });
+    await runForkDrafter({
+      repoRoot, config, docConfig, direction: "Start with the reader's job.", messages: [],
+      async complete(messages) {
+        return llm.complete({ role: "planner", provider: "mock", model: "mock", reasoning: "none", messages });
+      },
+    });
   });
 
   it("supports array paths in config.guides without dropping earlier layers", async () => {

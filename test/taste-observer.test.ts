@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { runEditorialCritic, runPairwiseReviewer } from "../src/roles/critic.js"
 import {
   buildTasteObserverPrompt,
   classifyTasteSignal,
+  consultCoach,
   filterShadowRubricForReviewer,
   filterTransferableMutations,
   generalizeRuleForPromotion,
@@ -75,6 +76,57 @@ afterEach(async () => {
 });
 
 describe("TasteObserver trigger gate, stateless extraction, and relevance filter", () => {
+  it("consults with product, taste, brief, and author turns through a fresh tool-free call", async () => {
+    await mkdir(path.join(repoRoot, ".proser"));
+    await writeFile(path.join(repoRoot, ".proser/PRODUCT.md"), "Product cue.");
+    await writeFile(path.join(repoRoot, ".proser/TASTE.md"), "Voice cue.");
+    await writeFile(path.join(repoRoot, "brief.md"), "Brief cue.\n\n```ts\nrawCodeDump()\n```");
+    const config = makeConfig();
+    config.docs.readme = { target: "README.md", surface: "readme", plan: "brief.md" };
+    const out = await consultCoach({
+      repoRoot, config, question: "Which opening works?", docPath: "README.md",
+      proposedPlan: "Proposed arc.", candidateSummaries: ["CLI angle", "Architecture angle"],
+      recentAuthorTurns: "Author cue.",
+      llm: { async complete(request) {
+        expect(request.tools).toEqual([]);
+        expect(request.messages).toHaveLength(1);
+        expect(request.systemPrompt).toContain("Product cue.");
+        expect(request.systemPrompt).toContain("Voice cue.");
+        const inputs = JSON.parse(request.messages[0].content);
+        expect(inputs).toMatchObject({
+          question: "Which opening works?", brief: "Brief cue.", recentAuthorTurns: "Author cue.",
+          proposedPlan: "Proposed arc.", candidateSummaries: ["CLI angle", "Architecture angle"],
+        });
+        expect(request.messages[0].content).not.toContain("rawCodeDump");
+        return { text: "Lead with the runnable command.", stopReason: "stop", toolCalls: [] };
+      } },
+    });
+    expect(out).toContain("runnable command");
+  });
+
+  it("promotes explicit additions and refinements while leaving implicit rules tentative", async () => {
+    const config = makeConfig();
+    async function observe(mutations: unknown[]) {
+      return observeUserCritique({
+        repoRoot, config, userMessage: "Never use em dashes. Keep the tone conversational.",
+        llm: { async complete() {
+          return { text: "", stopReason: "toolUse", toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations } }] };
+        } },
+      });
+    }
+    const direct = { kind: "add", explicit: true, entry: { id: "em-dashes", title: "Em dashes", rule: "Use periods." } };
+    const implicit = { kind: "add", entry: { id: "tone", title: "Tone", rule: "Prefer a conversational register." } };
+    const initial = await observe([direct, implicit]);
+    expect(initial.promoted).toMatchObject([{ id: "em-dashes", status: "promoted", evidenceCount: 1 }]);
+    expect(initial.entries).toMatchObject([{ status: "promoted" }, { status: "hypothesis" }]);
+    expect((await observe([direct])).promoted).toBeUndefined();
+    const refined = await observe([{ kind: "refine", explicit: true, id: "em-dashes", rule: "Use periods or commas." }]);
+    expect(refined.promoted).toMatchObject([{ id: "em-dashes", rule: "Use periods or commas." }]);
+    const guide = await readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8");
+    expect(guide).toBe("# Taste\n\n- **Em dashes:** Use periods or commas.\n");
+    expect((await loadShadowRubric(repoRoot)).map(({ status }) => status)).toEqual(["promoted", "hypothesis"]);
+  });
+
   it("skips TasteObserver LLM calls on factual and logistics turns and fires on engage_coach and style IDE diffs", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];

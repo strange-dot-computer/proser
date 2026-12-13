@@ -332,7 +332,7 @@ function makeCallKey(event: ToolCallEventLike): string {
 
 const ALLOWED_PROSER_EDIT_PATTERNS = [
   /^\.proser\/plans\/(?:[^/]+\/)*[^/]+\.md$/,
-  /^\.proser\/(?:TASTE|PLAN|CURATOR)\.md$/,
+  /^\.proser\/(?:PRODUCT|TASTE|PLAN|CURATOR)\.md$/,
   /^\.proser\/(?:surfaces|exemplars)\/[^/]+\.md$/,
 ];
 
@@ -452,7 +452,8 @@ async function evaluateDirectEditPath(
   const plans = await realPaths(Object.values(config.docs).flatMap((entry) => entry.plan ? [entry.plan] : []));
   const guides = config.guides;
   const guideValues = guides ? [guides.taste, guides.curator, guides.planner, guides.plan, guides.writer, guides.review, guides.coldReader, ...Object.values(guides.surfaces ?? {})].flatMap((v) => v ? (Array.isArray(v) ? v : [v]) : []) : [];
-  const guidePaths = await realPaths(guideValues);
+  const productPaths = [guides?.product].flatMap((value) => value ?? []).filter((value) => /\.mdx?$/i.test(value));
+  const guidePaths = await realPaths([...guideValues, ...productPaths]);
   const forbidden = isForbiddenDocPath(relPosix) || isForbiddenDocPath(realRel);
   const isTarget = targets.includes(realTarget);
   if (insideRepo && !forbidden && !isTarget && (plans.includes(realTarget) || guidePaths.includes(realTarget))) return { allowed: true };
@@ -463,7 +464,7 @@ async function evaluateDirectEditPath(
       return {
         allowed: false,
         reason:
-          "Direct edit/write is blocked on internal .proser/ state files. Only .proser/plans/*.md and editorial guides (.proser/TASTE.md, PLAN.md, CURATOR.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
+          "Direct edit/write is blocked on internal .proser/ state files. Only .proser/plans/*.md and editorial guides (.proser/PRODUCT.md, TASTE.md, PLAN.md, CURATOR.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
       };
     }
     const isTargetMarkdownDoc =

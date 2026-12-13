@@ -622,6 +622,8 @@ describe("Proser interactive Pi extension", () => {
     expect(reply).toContain("#### Candidate 1 [applied] - 4.5/5");
     expect(reply).toContain("Workflow-first opening.");
     expect(reply).toContain("truncated - read");
+    expect(result.details.compareCommand).toBe(`proser compare ${result.details.runDir}`);
+    expect(reply).toContain(result.details.compareCommand);
     expect(reply).toContain("#### Candidate 2 - 4.0/5");
     expect(reply).toContain("Architecture-first opening.");
     expect(reply).not.toContain("fast-paced world");
@@ -648,6 +650,40 @@ describe("Proser interactive Pi extension", () => {
       reason: "Prefer architecture hook",
     });
     expect(reviewJson.eliminated).toHaveLength(1);
+  });
+
+  it("feeds a saved blind decision and candidate excerpts to the Coach once and returns verbatim feedback", async () => {
+    const repo = await makeTempRepo();
+    const runDir = ".proser/runs/readme/2026-12-14-review";
+    await mkdir(path.join(repo, runDir), { recursive: true });
+    const ranked = [1, 2].map((rank) => ({ rank, file: `candidate-${rank}.md`, model: "mock", source: "writer", average: 4, angle: null }));
+    await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked, appliedCandidate: 1 }));
+    await writeFile(path.join(repo, runDir, ranked[0].file), "# The winning opening");
+    await writeFile(path.join(repo, runDir, ranked[1].file), "# The losing opening");
+    const { applyHumanReviewDecision } = await import("../src/workspace/human-review.js");
+    const feedback = "The first lands.\n  Keep that pacing.";
+    await applyHumanReviewDecision({
+      repoRoot: repo, config: await loadConfig(repo), runDir, winner: "B",
+      blindMapping: { A: ranked[1], B: ranked[0] }, feedback,
+    });
+    const h = createHarness();
+    const complete = vi.fn(async (request: LlmRequest) => {
+      const input = request.messages[0].content;
+      expect(input).toContain(feedback);
+      expect(input).toContain("Option B (author's pick)\n# The winning opening");
+      expect(input).toContain("Option A\n# The losing opening");
+      return { text: '{"mutations":[]}', toolCalls: [], stopReason: "stop" };
+    });
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: { complete } });
+    const ctx = h.makeCtx(repo);
+    const hook = h.handlers.get("before_agent_start")![0];
+    const next = await hook({ prompt: "" }, ctx);
+    expect(next.message.content).toContain(feedback);
+    expect(next.message.content).toContain("Option B (current draft kept on disk)");
+    expect((await hook({ prompt: "" }, ctx)).message).toBeUndefined();
+    expect(complete).toHaveBeenCalledTimes(1);
+    const log = JSON.parse((await readFile(path.join(repo, ".proser/coach-log.jsonl"), "utf8")).trim());
+    expect(log).toMatchObject({ trigger: "human_review", feedback });
   });
 
   it("starts workspace-wide with no upfront doc, discovers all docs via list_docs, and coordinates multi-doc Writer sessions independently", async () => {

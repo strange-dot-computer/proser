@@ -14,7 +14,7 @@ import type {
   ResolvedRoleModelConfig,
   RoleName,
 } from "../types.js";
-import { readTextIfExists, writeFileAtomic } from "./fs.js";
+import { readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
 
 export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   researcher: "medium",
@@ -236,6 +236,7 @@ export async function loadGuideFile(
 }
 
 export interface ResolvedLayeredGuides {
+  product: string | null;
   taste: string | null;
   curator: string | null;
   plan: string | null;
@@ -248,6 +249,7 @@ async function loadLayeredSlot(params: {
   repoRoot: string;
   autoCandidates: string[];
   explicitPaths: string[];
+  validatePath?: (file: string) => Promise<void>;
 }): Promise<string | null> {
   const seen = new Set<string>();
   const chunks: string[] = [];
@@ -258,6 +260,7 @@ async function loadLayeredSlot(params: {
     seen.add(resolved);
     const raw = await readTextIfExists(resolved);
     if (raw !== null) {
+      await params.validatePath?.(resolved);
       const cleaned = stripMarkdownFrontmatter(raw);
       if (cleaned) chunks.push(cleaned);
     }
@@ -271,11 +274,42 @@ async function loadLayeredSlot(params: {
     if (raw === null) {
       throw new Error(`Configured guide file not found: "${rawPath}" (resolved to ${resolved}).`);
     }
+    await params.validatePath?.(resolved);
     const cleaned = stripMarkdownFrontmatter(raw);
     if (cleaned) chunks.push(cleaned);
   }
 
   return chunks.length > 0 ? chunks.join("\n\n") : null;
+}
+
+export async function resolveProductGuide(
+  repoRoot: string,
+  config: ProserConfig,
+  globalDir = path.join(os.homedir(), ".config", "proser"),
+): Promise<string | null> {
+  return loadLayeredSlot({
+    repoRoot,
+    autoCandidates: [globalDir, getProserDir(repoRoot), repoRoot].map((dir) => path.join(dir, "PRODUCT.md")),
+    explicitPaths: normalizeGuidePaths(config.guides?.product),
+    async validatePath(file) {
+      const name = path.basename(await realpath(file));
+      if (!/\.mdx?$/i.test(name) || /^(?:shadow-rubric|AGENTS|CLAUDE|SKILL)\.mdx?$/i.test(name)) {
+        throw new Error("Product context must come from an editorial Markdown guide.");
+      }
+    },
+  });
+}
+
+export async function resolveTasteGuide(
+  repoRoot: string,
+  config: ProserConfig,
+  globalDir = path.join(os.homedir(), ".config", "proser"),
+): Promise<string | null> {
+  return loadLayeredSlot({
+    repoRoot,
+    autoCandidates: [globalDir, getProserDir(repoRoot), repoRoot].map((dir) => path.join(dir, "TASTE.md")),
+    explicitPaths: normalizeGuidePaths(config.guides?.taste),
+  });
 }
 
 export async function resolveLayeredGuides(
@@ -301,12 +335,9 @@ export async function resolveLayeredGuides(
       ]
     : [];
 
-  const [taste, curator, plan, writer, review, surfaceGuide] = await Promise.all([
-    loadLayeredSlot({
-      repoRoot,
-      autoCandidates: autoNamed("TASTE.md"),
-      explicitPaths: normalizeGuidePaths(config.guides?.taste),
-    }),
+  const [product, taste, curator, plan, writer, review, surfaceGuide] = await Promise.all([
+    resolveProductGuide(repoRoot, config, globalDir),
+    resolveTasteGuide(repoRoot, config, globalDir),
     loadLayeredSlot({
       repoRoot,
       autoCandidates: autoNamed("CURATOR.md"),
@@ -341,6 +372,7 @@ export async function resolveLayeredGuides(
   ]);
 
   return {
+    product,
     taste,
     curator,
     plan,
@@ -431,23 +463,25 @@ export async function resolveRepoPath(repoRoot: string, value: string): Promise<
 }
 
 export async function updateRepoDocConfig(repoRoot: string, docKeyOrPath: string, patch: Partial<DocConfig>): Promise<{ slug: string; entry: DocConfig }> {
-  const raw = await readTextIfExists(getRepoConfigPath(repoRoot));
-  const repo = raw ? JSON.parse(raw) as Partial<ProserConfig> : {};
-  const config = { ...createDefaultConfig(), docs: repo.docs ?? {} };
-  const { slug, entry } = resolveDocEntry(config, docKeyOrPath);
-  const safePatch: Partial<DocConfig> = {};
-  for (const key of ["target", "surface", "plan", "exemplar", "peerDocs"] as const) {
-    if (patch[key] !== undefined) Object.assign(safePatch, { [key]: patch[key] });
-  }
-  const updated = { ...entry, ...safePatch };
-  const target = await resolveRepoPath(repoRoot, updated.target);
-  const plan = updated.plan !== undefined ? await resolveRepoPath(repoRoot, updated.plan) : undefined;
-  if (plan === target) throw new Error("The plan must not equal the target document.");
-  if (updated.exemplar !== undefined) await resolveRepoPath(repoRoot, updated.exemplar);
-  for (const peer of updated.peerDocs ?? []) await resolveRepoPath(repoRoot, peer);
-  repo.docs = { ...(repo.docs ?? {}), [slug]: updated };
-  await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(repo, null, 2)}\n`);
-  return { slug, entry: updated };
+  return withDocLock(repoRoot, "config.json", async () => {
+    const raw = await readTextIfExists(getRepoConfigPath(repoRoot));
+    const repo = raw ? JSON.parse(raw) as Partial<ProserConfig> : {};
+    const config = { ...createDefaultConfig(), docs: repo.docs ?? {} };
+    const { slug, entry } = resolveDocEntry(config, docKeyOrPath);
+    const safePatch: Partial<DocConfig> = {};
+    for (const key of ["target", "surface", "plan", "exemplar", "peerDocs"] as const) {
+      if (patch[key] !== undefined) Object.assign(safePatch, { [key]: patch[key] });
+    }
+    const updated = { ...entry, ...safePatch };
+    const target = await resolveRepoPath(repoRoot, updated.target);
+    const plan = updated.plan !== undefined ? await resolveRepoPath(repoRoot, updated.plan) : undefined;
+    if (plan === target) throw new Error("The plan must not equal the target document.");
+    if (updated.exemplar !== undefined) await resolveRepoPath(repoRoot, updated.exemplar);
+    for (const peer of updated.peerDocs ?? []) await resolveRepoPath(repoRoot, peer);
+    repo.docs = { ...(repo.docs ?? {}), [slug]: updated };
+    await writeFileAtomic(getRepoConfigPath(repoRoot), `${JSON.stringify(repo, null, 2)}\n`);
+    return { slug, entry: updated };
+  }, 5_000);
 }
 
 export async function saveConfig(repoRoot: string, config: ProserConfig): Promise<void> {

@@ -1,3 +1,5 @@
+import path from "node:path";
+import { markdownBodyLines } from "../markdown/sections.js";
 import type { ClassifierBoolQuestion } from "@earendil-works/pi-ai";
 import type {
   PiClassifierModelLike,
@@ -12,16 +14,20 @@ import type {
   ShadowRubricMutation,
   TasteSignalClass,
 } from "../types.js";
-import { resolveRoleConfig } from "../workspace/config.js";
+import { resolveDocEntry, resolveProductGuide, resolveRepoPath, resolveRoleConfig, resolveTasteGuide } from "../workspace/config.js";
 import {
   applyShadowMutations,
   DEFAULT_REVIEWER_RUBRIC_LIMIT,
   loadShadowRubric,
   MIN_REVIEWER_RUBRIC_LIMIT,
+  withShadowRubricUpdate,
   mutateShadowRubric,
+  markShadowEntryPromoted,
   renderShadowRubricForReviewer,
   selectRelevantShadowChecks,
 } from "../workspace/shadow-rubric.js";
+import { writeRepoTasteRule } from "../workspace/editorial-guides.js";
+import { readTextIfExists } from "../workspace/fs.js";
 import { extractJsonBlock } from "./prompts.js";
 import { completeWithTerminalTool, SUBMIT_ALIGNMENT_TOOL } from "./structured-output.js";
 
@@ -98,7 +104,7 @@ export interface TasteSignalClassification {
   choice: TasteSignalClass;
   confidence: number;
   probabilities: Record<string, number>;
-  source: "classifier" | "chat_fallback" | "heuristic_fallback";
+  source: "classifier" | "chat_fallback" | "heuristic_fallback" | "human_review";
 }
 
 export interface ObserveTasteResult {
@@ -106,12 +112,14 @@ export interface ObserveTasteResult {
   classification: TasteSignalClassification;
   whisper?: string;
   mutations: ShadowRubricMutation[];
+  promoted?: ShadowRubricEntry[];
   entries: ShadowRubricEntry[];
 }
 
 export interface ObserveUserCritiqueParams {
   repoRoot: string;
   userMessage: string;
+  humanReviewContext?: string;
   priorDraftExcerpt?: string;
   brief?: string;
   recentTurns?: string;
@@ -275,7 +283,7 @@ function heuristicTasteProbabilities(event: TasteSignalEvent): Record<string, nu
   const altitudeRisk = /\b(?:how should we (?:organize|structure|frame)|what should (?:we cover|.+ takeaway be)|figure out what .+ should cover|(?:rethink|rework|restructure) the (?:structure|outline|opening|intro|sections?)|what (?:is|are) the (?:point|takeaways?))\b/i;
   const courseCorrection = /\b(?:overcorrect\w*|too far|other extreme|swing(?:ing)? back|went too far|now it(?:'s| is) too|brought back|going in circles)\b/i;
   return {
-    editorial_taste_or_framing: tasteKeywords.test(msg) ? 0.8 : 0.1,
+    editorial_taste_or_framing: tasteKeywords.test(msg) || /\b(?:em[- ]dashes?|Oxford comma|sentence case|title case|active voice)\b/i.test(msg) ? 0.8 : 0.1,
     assumption_or_altitude_risk: altitudeRisk.test(msg) ? 0.7 : 0.1,
     overcorrection_tension: courseCorrection.test(msg) ? 0.8 : 0.1,
   };
@@ -435,6 +443,68 @@ How to respond:
 - Do not rewrite the full document or prescribe tool sequences; give sharp editorial judgment the Curator can act on.${productSection}${tasteSection}`;
 }
 
+export async function consultCoach(params: {
+  repoRoot: string;
+  config: ProserConfig;
+  llm: LlmClient;
+  question: string;
+  proposedPlan?: string;
+  candidateSummaries?: string[];
+  docPath?: string;
+  surface?: DocSurface;
+  recentAuthorTurns?: string;
+}): Promise<string> {
+  const question = params.question.trim();
+  if (!question) throw new Error("An editorial question is required.");
+  const doc = params.docPath ? resolveDocEntry(params.config, params.docPath) : undefined;
+  const surface = params.surface ?? doc?.entry.surface ?? "guide";
+  const planPath = doc && (doc.entry.plan ?? `.proser/plans/${doc.slug}.plan.md`);
+  const [productGuide, tasteGuide, brief] = await Promise.all([
+    resolveProductGuide(params.repoRoot, params.config),
+    resolveTasteGuide(params.repoRoot, params.config),
+    planPath
+      ? resolveRepoPath(params.repoRoot, planPath).then((file) => {
+          if (!/\.mdx?$/i.test(file) || /^(?:AGENTS|CLAUDE|SKILL|shadow-rubric)\.mdx?$/i.test(path.basename(file))) {
+            throw new Error("The Coach brief must be an editorial Markdown file.");
+          }
+          return readTextIfExists(path.join(params.repoRoot, file));
+        })
+      : null,
+  ]);
+  const editorialText = (value?: string | null) => truncateText(
+    [...markdownBodyLines(value ?? "")]
+      .filter(({ text, fenced }) => !fenced && !/^(?: {4}|\t)\S/.test(text))
+      .map(({ text }) => text).join("\n"),
+    24_000,
+  );
+  const role = resolveRoleConfig(params.config, "tasteObserver");
+  const response = await params.llm.complete({
+    role: "tasteObserver",
+    ...role,
+    systemPrompt: buildConsultCoachPrompt({
+      productGuide: editorialText(productGuide),
+      tasteGuide: editorialText(tasteGuide),
+    }),
+    messages: [{
+      role: "user",
+      content: JSON.stringify({
+        question: editorialText(question),
+        docPath: params.docPath,
+        surface,
+        proposedPlan: editorialText(params.proposedPlan),
+        candidateSummaries: params.candidateSummaries?.slice(0, 3).map(editorialText),
+        brief: editorialText(brief),
+        recentAuthorTurns: editorialText(params.recentAuthorTurns),
+      }),
+    }],
+    tools: [],
+  });
+  if (!response.text.trim() || response.stopReason === "error" || response.stopReason === "aborted") {
+    throw new Error("The Coach returned no consultation.");
+  }
+  return response.text.trim();
+}
+
 function formatLedgerForObserver(entries: readonly ShadowRubricEntry[]): string {
   const relevant = entries.filter((entry) => entry.status !== "promoted");
   if (relevant.length === 0) {
@@ -470,7 +540,7 @@ function normalizeWhisper(raw: unknown): string | undefined {
 
 function normalizeMutations(
   raw: unknown,
-  source: "chat_critique" | "manual_ide_diff",
+  source: ShadowRubricEntry["source"],
 ): ShadowRubricMutation[] {
   const list = Array.isArray(raw)
     ? raw
@@ -495,6 +565,7 @@ function normalizeMutations(
       if (!id || !title || !rule) continue;
       normalized.push({
         kind: "add",
+        ...(typeof record.explicit === "boolean" ? { explicit: record.explicit } : {}),
         entry: {
           id,
           title,
@@ -521,6 +592,7 @@ function normalizeMutations(
       const title = typeof record.title === "string" && record.title.trim() ? record.title.trim() : undefined;
       normalized.push({
         kind: "refine",
+        ...(typeof record.explicit === "boolean" ? { explicit: record.explicit } : {}),
         id: record.id.trim(),
         rule: record.rule.trim(),
         ...(title ? { title } : {}),
@@ -684,7 +756,7 @@ export async function filterTransferableMutations(
 async function runStatelessObserver(params: {
   repoRoot: string;
   event: TasteSignalEvent;
-  source: "chat_critique" | "manual_ide_diff";
+  source: ShadowRubricEntry["source"];
   brief?: string;
   recentTurns?: string;
   latestRunContext?: string;
@@ -694,7 +766,9 @@ async function runStatelessObserver(params: {
   dryRun?: boolean;
   updatedAt?: string;
 }): Promise<ObserveTasteResult> {
-  const classification = await classifyTasteSignal(params.event, params.config, params.ctx);
+  const classification: TasteSignalClassification = params.source === "blind_ab"
+    ? { choice: "engage_coach", confidence: 1, probabilities: {}, source: "human_review" }
+    : await classifyTasteSignal(params.event, params.config, params.ctx);
   const existing = await loadShadowRubric(params.repoRoot);
 
   if (classification.choice !== "engage_coach") {
@@ -707,6 +781,10 @@ async function runStatelessObserver(params: {
   }
 
   const roleCfg = resolveRoleConfig(params.config, "tasteObserver");
+  const [product, taste] = await Promise.all([
+    resolveProductGuide(params.repoRoot, params.config),
+    resolveTasteGuide(params.repoRoot, params.config),
+  ]);
 
   const eventLines: string[] = [
     `Event kind: ${params.event.kind}`,
@@ -726,6 +804,8 @@ async function runStatelessObserver(params: {
 
   const sections: string[] = [
     `## Candidate taste hypotheses\n${formatLedgerForObserver(existing)}`,
+    ...(product ? [`## Product context\n${product}`] : []),
+    ...(taste ? [`## Established taste\n${taste}`] : []),
   ];
   if (params.latestRunContext?.trim()) {
     sections.push(`## Latest draft run & preference attribution\n${truncateText(params.latestRunContext, 16_000)}`);
@@ -753,12 +833,40 @@ async function runStatelessObserver(params: {
 
   const whisper = normalizeWhisper(parsed);
   const mutations = normalizeMutations(parsed, params.source);
-  let updated: ShadowRubricEntry[];
-  if (mutations.length === 0) {
-    updated = existing;
-  } else if (params.dryRun) {
+  const promoted: ShadowRubricEntry[] = [];
+  const explicit = params.event.kind === "user_critique" && params.event.userMessage.trim()
+    ? mutations.filter((mutation): mutation is Extract<ShadowRubricMutation, { kind: "add" | "refine" }> =>
+      (mutation.kind === "add" || mutation.kind === "refine") && mutation.explicit === true)
+    : [];
+  let updated = existing;
+  if (mutations.length > 0 && params.dryRun) {
     updated = applyShadowMutations(existing, mutations, params.updatedAt);
-  } else {
+  } else if (explicit.length > 0) {
+    updated = await withShadowRubricUpdate(params.repoRoot, async (current, save) => {
+      let next = applyShadowMutations(current, mutations, params.updatedAt);
+      for (const mutation of explicit) {
+        const id = mutation.kind === "add" ? mutation.entry.id : mutation.id;
+        const entry = next.find((item) => item.id === id);
+        if (!entry || promoted.some((item) => item.id === id)) continue;
+        const previous = entry.status === "promoted" ? entry : undefined;
+        if (previous && mutation.kind === "add") continue;
+
+        const revised = mutation.kind === "refine"
+          ? { ...entry, title: mutation.title ?? entry.title, rule: mutation.rule }
+          : { ...entry, title: mutation.entry.title, rule: mutation.entry.rule };
+        if (previous && previous.title === revised.title && previous.rule === revised.rule) continue;
+        const result = await writeRepoTasteRule(params.repoRoot, params.config, revised, previous);
+        if (!result.ok) throw new Error(result.error);
+
+        next = next.map((item) => item.id === id ? revised : item);
+        const promotion = markShadowEntryPromoted(next, id, params.updatedAt);
+        next = promotion.entries;
+        if (promotion.promoted) promoted.push(promotion.promoted);
+      }
+      await save(next);
+      return next;
+    });
+  } else if (mutations.length > 0) {
     updated = await mutateShadowRubric(params.repoRoot, mutations, params.updatedAt);
   }
 
@@ -767,6 +875,7 @@ async function runStatelessObserver(params: {
     classification,
     ...(whisper ? { whisper } : {}),
     mutations,
+    ...(promoted.length ? { promoted } : {}),
     entries: updated,
   };
 }
@@ -783,10 +892,10 @@ export async function observeUserCritique(
       surface: params.surface,
       docPath: params.docPath,
     },
-    source: "chat_critique",
+    source: params.humanReviewContext ? "blind_ab" : "chat_critique",
     brief: params.brief,
     recentTurns: params.recentTurns,
-    latestRunContext: params.latestRunContext,
+    latestRunContext: params.humanReviewContext ?? params.latestRunContext,
     config: params.config,
     llm: params.llm,
     ctx: params.ctx,

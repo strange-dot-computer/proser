@@ -162,9 +162,9 @@ describe("Proser Pi tool_call intent guard", () => {
       const guard = createToolCallIntentGuard();
       const configured = createDefaultConfig();
       configured.docs = { readme: { target: "README.md", surface: "readme", plan: "docs/brief.md" }, bad: { target: "target.md", surface: "guide", plan: "target.md" } };
-      configured.guides = { taste: "docs/taste.md", surfaces: { guide: ["docs/guide.md"] } };
+      configured.guides = { product: "docs/product.md", taste: "docs/taste.md", surfaces: { guide: ["docs/guide.md"] } };
       const check = (file: string, toolName = "edit") => guard.evaluate({ toolName, input: { path: file } }, configured, { cwd: repoRoot }, { repoRoot });
-      for (const file of ["docs/brief.md", "docs/taste.md", "docs/guide.md"]) {
+      for (const file of [".proser/PRODUCT.md", "docs/product.md", "docs/brief.md", "docs/taste.md", "docs/guide.md"]) {
         expect(await check(file)).toBeUndefined();
         expect(await check(file, "write")).toBeUndefined();
       }

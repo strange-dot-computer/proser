@@ -278,19 +278,17 @@ export async function runZeroContextWriter(params: {
   const planRelPath = params.docConfig.plan;
   const planPath = planRelPath ? path.resolve(params.repoRoot, planRelPath) : null;
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
-  const exemplarPath = params.docConfig.exemplar
-    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
-    : null;
 
   const guideConfig = params.config.guides;
   const explicitGuides = [
     guideConfig?.taste,
+    guideConfig?.product,
     guideConfig?.writer,
     guideConfig?.surfaces?.[params.docConfig.surface],
   ].flatMap((value) => value ?? []).map((file) => file.startsWith("~/")
     ? path.join(os.homedir(), file.slice(2))
     : path.resolve(params.repoRoot, file));
-  const inputPaths = [targetPath, planPath, exemplarPath, ...explicitGuides];
+  const inputPaths = [targetPath, planPath, ...explicitGuides];
   const restrictedInputs = await Promise.all(inputPaths.map((file) =>
     file ? isShadowRubricPath(params.repoRoot, file) : false,
   ));
@@ -298,10 +296,9 @@ export async function runZeroContextWriter(params: {
     throw new Error("The shadow rubric cannot be configured as a Writer input file.");
   }
 
-  const [planContent, existingDocRaw, exemplarContent, guides] = await Promise.all([
+  const [planContent, existingDocRaw, guides] = await Promise.all([
     planPath ? readTextIfExists(planPath) : Promise.resolve(null),
     readTextIfExists(targetPath),
-    exemplarPath ? readTextIfExists(exemplarPath) : Promise.resolve(null),
     resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
   ]);
 
@@ -369,12 +366,6 @@ export async function runZeroContextWriter(params: {
     if (params.background?.trim()) {
       userParts.push("## Verified facts", params.background.trim());
     }
-    if (exemplarContent?.trim()) {
-      userParts.push(
-        "## Style reference (match tone and rhythm without copying phrasing or structure)",
-        exemplarContent.trim(),
-      );
-    }
     const peerDocPaths = [...(params.docConfig.peerDocs ?? []), ...(params.peerDocs ?? [])];
     if (params.config.writer?.includeFullPeerDocs) {
       const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
@@ -432,6 +423,8 @@ export async function runZeroContextWriter(params: {
     allowResearchTools,
     targetSection: params.targetSection,
   });
+
+  if (guides.product) systemPrompt += `\n\n## Product context\n${guides.product}`;
 
   if (params.shadowRubricInWriter) {
     const entries = selectActiveShadowChecks(await loadShadowRubric(params.repoRoot));
@@ -648,14 +641,10 @@ export async function runZeroContextMultiDraft(params: {
   const planPath = params.docConfig.plan
     ? path.resolve(params.repoRoot, params.docConfig.plan)
     : null;
-  const exemplarPath = params.docConfig.exemplar
-    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
-    : null;
 
-  const [planContent, existingDocRaw, exemplarContent, guides] = await Promise.all([
+  const [planContent, existingDocRaw, guides] = await Promise.all([
     planPath ? readTextIfExists(planPath) : Promise.resolve(null),
     readTextIfExists(targetPath),
-    exemplarPath ? readTextIfExists(exemplarPath) : Promise.resolve(null),
     resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
   ]);
 
@@ -679,12 +668,6 @@ export async function runZeroContextMultiDraft(params: {
   }
   if (params.background?.trim()) {
     userParts.push("## Verified facts", params.background.trim());
-  }
-  if (exemplarContent?.trim()) {
-    userParts.push(
-      "## Style reference (match tone and rhythm without copying phrasing or structure)",
-      exemplarContent.trim(),
-    );
   }
 
   const peerDocPaths = [...(params.docConfig.peerDocs ?? []), ...(params.peerDocs ?? [])];
@@ -751,7 +734,7 @@ export async function runZeroContextMultiDraft(params: {
     surfaceGuide: guides.surface,
     allowResearchTools,
     targetSection: params.targetSection,
-  })}
+  })}${guides.product ? `\n\n## Product context\n${guides.product}` : ""}
 
 Multi-option drafting rules:
 - Produce ${optionCount} deliberately contrasting options in one \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\` call.

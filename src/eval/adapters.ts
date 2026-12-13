@@ -197,7 +197,7 @@ async function runPairwiseVariant(variant: EvalVariantId, context: EvalExecution
   let forkSession = prefix;
   let cacheUsage: { cacheRead?: number; cacheWrite?: number } = {};
   const fork = await runForkDrafter({
-    repoRoot: scratchDir, docConfig, messages: prefix,
+    repoRoot: scratchDir, config, docConfig, messages: prefix,
     direction: JSON.stringify({ steerPrompt, currentDraft: previousDraft }),
     async complete(messages: LlmMessage[]) {
       const response = await llm.complete({

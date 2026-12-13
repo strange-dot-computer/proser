@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,9 +10,12 @@ import {
   type Message,
   type ThinkingLevel,
 } from "@earendil-works/pi-ai";
+import { bootstrapWorkspace } from "../roles/bootstrap.js";
+import { COMPARE_HEADER_COPY } from "../tui/copy.js";
+import { listPendingHumanReviews, markHumanReviewIngested, readHumanReviewCandidate } from "../workspace/human-review.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
-import { isLeadSection, extractSectionContext } from "../markdown/sections.js";
+import { isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import {
@@ -46,6 +49,7 @@ import {
   type RecalibrationMode,
 } from "../roles/recalibrator.js";
 import {
+  consultCoach,
   filterShadowRubricForReviewer,
   generalizeRuleForPromotion,
   observeManualIdeDiff,
@@ -74,15 +78,24 @@ import type {
 } from "../types.js";
 import {
   inferSurface,
+  getRepoConfigPath,
   loadConfig,
   resolveDocEntry,
   resolveCrossFamilyRoleConfig,
   resolveLayeredGuides,
   resolvePlanLintOptions,
+  resolveRepoPath,
   resolveStaticScanOptions,
+  resolveTasteGuide,
   slugifyDoc,
   updateRepoDocConfig,
 } from "../workspace/config.js";
+import {
+  appendGuideBlock,
+  formatTasteRule,
+  validateAndWriteProserGuide,
+  writeRepoTasteRule,
+} from "../workspace/editorial-guides.js";
 import { fileExists, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import {
   captureManualIdeDiff,
@@ -277,9 +290,12 @@ const CORE_PROSER_TOOLS = [
   "select_draft",
   "critique_doc",
   "manage_taste",
+  "consult_coach",
+  "bootstrap_workspace",
 ];
 
 const PROSER_GUIDANCE_ROOT_FILES = new Set([
+  "product.md",
   "taste.md",
   "curator.md",
   "writer.md",
@@ -287,7 +303,7 @@ const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "plans.md",
 ]);
 
-const EDITORIAL_GUIDE_PATH = /^(?:(?:TASTE|WRITER|REVIEW|CURATOR|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
+const EDITORIAL_GUIDE_PATH = /^(?:(?:PRODUCT|TASTE|WRITER|REVIEW|CURATOR|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
 const SAFE_EXEMPLAR_SURFACE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export interface WorkspaceDocSummary {
@@ -548,13 +564,13 @@ export function registerProserPiExtension(
   let pendingRecalibration: { mode: RecalibrationMode; userNote?: string } | null = null;
   let lastRecalibrationSuggestion: string | null = null;
 
-  const extractRecentTurns = (ctx: PiExtensionContextLike, limit = 4): string | undefined => {
+  const extractRecentTurns = (ctx: PiExtensionContextLike, limit = 4, authorOnly = false): string | undefined => {
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     const lines: string[] = [];
     for (const entry of branch) {
       if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
       const msg = entry.message as { role?: unknown; content?: unknown };
-      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      if (msg.role !== "user" && (authorOnly || msg.role !== "assistant")) continue;
       const text =
         typeof msg.content === "string"
           ? msg.content.trim()
@@ -818,59 +834,6 @@ export function registerProserPiExtension(
     pendingObservations.add(wrapped);
   };
 
-  const validateAndWriteProserGuide = async (params: {
-    repoRoot: string;
-    config: ProserConfig;
-    relativeFile: string;
-    content: string;
-  }): Promise<{ ok: true; absolutePath: string; warnings: string[] } | { ok: false; error: string }> => {
-    const guideRoot = path.join(params.repoRoot, ".proser");
-    const absolutePath = path.join(guideRoot, params.relativeFile);
-    if (
-      Object.values(params.config.docs).some(
-        (doc) => path.resolve(params.repoRoot, doc.target) === absolutePath,
-      )
-    ) {
-      return { ok: false, error: "The requested guide path is registered as a target document." };
-    }
-
-    const lint = lintPlan(
-      params.content.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
-      {
-        forbidEmDash: resolveStaticScanOptions(params.config).forbidEmDash,
-      },
-    );
-    if (!lint.valid) {
-      return { ok: false, error: lint.errors.map((issue) => issue.message).join("\n") };
-    }
-
-    const parent = path.dirname(absolutePath);
-    const directories = parent === guideRoot ? [guideRoot] : [guideRoot, parent];
-    for (const directory of directories) {
-      const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      });
-      if (info && !info.isDirectory()) {
-        return { ok: false, error: `Guide directory must be a real directory: ${directory}` };
-      }
-    }
-
-    const warnings: string[] = [];
-    if (params.relativeFile.startsWith("surfaces/")) {
-      if (params.content.trimEnd().split("\n").length > 40) {
-        warnings.push("This surface guide exceeds 40 lines. Keep guidance short enough to reuse across documents.");
-      }
-      const stepHeadings = params.content.match(/^ {0,3}#{1,6}\s+(?:step\s+)?\d+[.):]?\s+/gim);
-      if ((stepHeadings?.length ?? 0) >= 3) {
-        warnings.push("This surface guide prescribes a sequence of sections. Prefer guidance that fits more than one document.");
-      }
-    }
-
-    await writeFileAtomic(absolutePath, `${params.content.trimEnd()}\n`);
-    return { ok: true, absolutePath, warnings };
-  };
-
   const syncActiveTools = (paseoEnabled: boolean) => {
     for (const name of pi.getActiveTools()) {
       if (NATIVE_DISCOVERY_TOOLS.has(name)) {
@@ -1071,13 +1034,83 @@ export function registerProserPiExtension(
 
     const userPrompt =
       typeof event?.prompt === "string" && event.prompt.trim()
-        ? event.prompt.trim()
+        ? event.prompt
         : undefined;
     const coachEnabled =
       alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
     const displayWhispers =
       displayWhispersOverride ?? (config.alignmentCoach?.displayWhispers !== false);
     const whispers: string[] = [];
+
+    const appendCoachLog = async (record: Record<string, unknown>): Promise<void> => {
+      try {
+        const proserDir = path.join(repoRoot, ".proser");
+        await mkdir(proserDir, { recursive: true });
+        await appendFile(
+          path.join(proserDir, "coach-log.jsonl"),
+          `${JSON.stringify({ timestamp: new Date().toISOString(), ...record })}\n`,
+          "utf8",
+        );
+      } catch {
+        // Best-effort observability log; never block a turn.
+      }
+    };
+
+    const reviewNotes: string[] = [];
+    const promotedTitles = new Set<string>();
+    const reportPromotions = (promoted?: readonly ShadowRubricEntry[]) => {
+      for (const entry of promoted ?? []) promotedTitles.add(entry.title);
+    };
+    const pendingReviews = await listPendingHumanReviews(repoRoot).catch((error: unknown) => {
+      ctx.ui?.notify?.(`Could not load draft comparisons: ${error instanceof Error ? error.message : String(error)}`, "warning");
+      return [];
+    });
+    for (const review of pendingReviews) {
+      const winner = /^[ABC]$/.test(review.winner) ? `Option ${review.winner}` : review.winner;
+      const note = [
+        `${review.target}${review.section ? ` / ${review.section}` : ""}: ${winner} (${review.appliedToDoc ? "applied to disk" : "current draft kept on disk"}).`,
+        ...(review.feedback ? ["Author feedback (verbatim)", review.feedback] : []),
+      ].join("\n");
+      try {
+        const ingested = await markHumanReviewIngested(repoRoot, review.runDir, async (current) => {
+          const { entry, slug } = resolveDocEntry(config, current.target);
+          const plan = await resolveRepoPath(repoRoot, entry.plan ?? `.proser/plans/${slug}.plan.md`);
+          const brief = /\.mdx?$/i.test(plan) ? await readTextIfExists(path.join(repoRoot, plan)) : null;
+          const excerpts = await Promise.all((["A", "B", "C"] as const).flatMap((letter) => {
+            const candidate = current.blindMapping[letter];
+            if (!candidate) return [];
+            return [readHumanReviewCandidate(repoRoot, current.runDir, candidate).then((text) => {
+              const sectionName = current.section;
+              const parsed = text && sectionName ? parseMarkdownSections(text) : null;
+              const passage = parsed && sectionName
+                ? isLeadSection(sectionName)
+                  ? parsed.preamble
+                  : parsed.sections.find((section) => section.normalizedHeading === normalizeHeading(sectionName))?.content ?? text
+                : text;
+              return `Option ${letter}${letter === current.winner ? " (author's pick)" : ""}\n${passage?.slice(0, 4_000) ?? ""}`;
+            })];
+          }));
+          const result = await observeUserCritique({
+            repoRoot, config, llm: getLlm(ctx), ctx, brief: brief ?? undefined,
+            docPath: current.target, surface: entry.surface,
+            userMessage: current.feedback,
+            humanReviewContext: [`Blind decision: ${current.winner}`, ...excerpts].join("\n\n"),
+          });
+          if (result.whisper) whispers.push(result.whisper);
+          reportPromotions(result.promoted);
+          await appendCoachLog({
+            trigger: "human_review", runDir: current.runDir, winner: current.winner,
+            doc: current.target, appliedToDoc: current.appliedToDoc, feedback: current.feedback,
+            classification: result.classification, whisper: result.whisper ?? null,
+            mutations: result.mutations, promoted: result.promoted ?? [],
+          });
+        });
+        if (ingested) reviewNotes.push(note);
+      } catch (error) {
+        reviewNotes.push(note);
+        ctx.ui?.notify?.(`Could not ingest the comparison for ${review.target}: ${error instanceof Error ? error.message : String(error)}`, "warning");
+      }
+    }
 
     if (coachEnabled) {
       const recentTurns = extractRecentTurns(ctx);
@@ -1090,20 +1123,6 @@ export function registerProserPiExtension(
             console.error(`[proser] ${label} failed: ${message}`);
           }
           return undefined;
-        }
-      };
-
-      const appendCoachLog = async (record: Record<string, unknown>): Promise<void> => {
-        try {
-          const proserDir = path.join(repoRoot, ".proser");
-          await mkdir(proserDir, { recursive: true });
-          await appendFile(
-            path.join(proserDir, "coach-log.jsonl"),
-            `${JSON.stringify({ timestamp: new Date().toISOString(), ...record })}\n`,
-            "utf8",
-          );
-        } catch {
-          // Best-effort observability log; never block a turn.
         }
       };
 
@@ -1150,9 +1169,11 @@ export function registerProserPiExtension(
             classification: res.classification,
             whisper: res.whisper ?? null,
             mutations: res.mutations,
+            promoted: res.promoted ?? [],
           });
         }
         if (res?.whisper) whispers.push(res.whisper);
+        reportPromotions(res?.promoted);
       }
 
       const editedDoc =
@@ -1166,7 +1187,7 @@ export function registerProserPiExtension(
           const diffHash = sha256(diff);
           if (observedDiffHashes.get(diffKey) !== diffHash) {
             observedDiffHashes.set(diffKey, diffHash);
-            const editedPlanPath = path.resolve(repoRoot, `.proser/plans/${editedDoc.slug}.plan.md`);
+            const editedPlanPath = path.resolve(repoRoot, editedDoc.planPath);
             const [brief, latestRunContext] = await Promise.all([
               readTextIfExists(editedPlanPath).then((t) => t ?? undefined),
               loadLatestRunContext(repoRoot, editedDoc.path, ctx),
@@ -1197,14 +1218,20 @@ export function registerProserPiExtension(
                 classification: res.classification,
                 whisper: res.whisper ?? null,
                 mutations: res.mutations,
+                promoted: res.promoted ?? [],
               });
             }
             if (res?.whisper) whispers.push(res.whisper);
+            reportPromotions(res?.promoted);
           }
         }
       }
     }
 
+    const [hasConfig, hasProduct] = await Promise.all([
+      fileExists(getRepoConfigPath(repoRoot)),
+      fileExists(path.join(repoRoot, ".proser", "PRODUCT.md")),
+    ]);
     const availableModels = getAvailablePiModelIds(ctx);
     const summaryLines: string[] = [
       `workspaceRoot: ${repoRoot}`,
@@ -1221,6 +1248,10 @@ export function registerProserPiExtension(
       `repoTaskDelegationAvailable: ${paseoEnabled}`,
     ];
 
+    if (!hasConfig || !hasProduct) {
+      const missing = [!hasConfig && ".proser/config.json", !hasProduct && ".proser/PRODUCT.md"].filter(Boolean);
+      summaryLines.push(`Workspace setup is incomplete (${missing.join(", ")} missing). Offer to discover docs and generate guides with bootstrap_workspace or /proser-init.`);
+    }
     if (docs.length === 0) {
       summaryLines.push("workspaceDocs: none discovered yet");
     } else {
@@ -1255,11 +1286,15 @@ export function registerProserPiExtension(
       ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
       : undefined;
 
+    if (promotedTitles.size) whispers.push(`Saved to .proser/TASTE.md: ${[...promotedTitles].join(", ")}.`);
+    const tasteGuide = promotedTitles.size ? await resolveTasteGuide(repoRoot, config) : guides.taste;
+
     const systemPrompt = buildInteractiveCuratorPrompt({
       focusedDoc: focusedResolved?.entry.target,
       focusedSurface: focusedResolved?.entry.surface,
       focusedPlanPath,
-      tasteGuide: guides.taste,
+      productGuide: guides.product,
+      tasteGuide,
       planGuide: guides.plan,
       curatorGuide: guides.curator,
       repoTaskDelegationEnabled: paseoEnabled,
@@ -1268,12 +1303,15 @@ export function registerProserPiExtension(
 
     return {
       systemPrompt,
-      ...(whispers.length > 0
+      ...(whispers.length > 0 || reviewNotes.length > 0
         ? {
             message: {
               customType: "editorial_alignment",
-              content: `## Alignment note\n${whispers.join("\n\n")}`,
-              display: displayWhispers,
+              content: [
+                ...(reviewNotes.length ? [`## Human draft review\n${reviewNotes.join("\n\n")}`] : []),
+                ...(whispers.length ? [`## Alignment note\n${whispers.join("\n\n")}`] : []),
+              ].join("\n\n"),
+              display: reviewNotes.length > 0 || displayWhispers,
               details: { source: "alignment_coach" },
             },
           }
@@ -1959,6 +1997,7 @@ export function registerProserPiExtension(
             run: async () => {
               if (fork) {
                 const parsed = await runForkDrafter({
+                  config,
                   ...fork,
                   repoRoot,
                   docConfig: entry,
@@ -2020,6 +2059,7 @@ export function registerProserPiExtension(
             label: directDriven ? "history_challenger" : "history_iterative",
             run: async () => {
               const parsed = await runForkDrafter({
+                config,
                 ...fork,
                 repoRoot,
                 docConfig: entry,
@@ -2512,6 +2552,17 @@ export function registerProserPiExtension(
             ? `altitude ${p.altitude} | voice ${p.voice_anti_slop} | grounding ${p.grounding} | concision ${p.concision}`
             : "unscored";
 
+        const compared = ranked.slice(0, MAX_INLINE_CANDIDATES);
+        const distinctAngles = new Set(compared.map((candidate) => candidate.angle?.trim().toLowerCase()).filter(Boolean));
+        const [firstAverage, secondAverage] = compared.map(({ average }) => average);
+        const closeScores = firstAverage !== undefined && secondAverage !== undefined &&
+          Math.abs(firstAverage - secondAverage) <= 0.35;
+        const substantive = compared.length >= 2 && (closeCall || closeScores || distinctAngles.size >= 2 ||
+          compared.some(({ passage }) => passage.length > 1_500 || passage.trimEnd().split(/\r?\n/).length > 30));
+        const compareCommand = substantive
+          ? `${COMPARE_HEADER_COPY.title}${runDirRel ? ` ${runDirRel}` : ""}`
+          : undefined;
+
         const headerLines: string[] = [
           appliedCand.isProposedFaithful && appliedRank > 1
             ? `${workspace} Updated ${absolutePath} (applied Candidate ${appliedRank} of ${ranked.length} matching requested wording; blind Candidate 1 scored higher: ${(ranked[0]!.average ?? 0).toFixed(1)}/5 vs ${(appliedCand.average ?? 0).toFixed(1)}/5 - inspect alternatives below and consider switching with select_draft or offering Candidate 1 to the author).`
@@ -2519,6 +2570,7 @@ export function registerProserPiExtension(
               ? `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length} matching requested wording; ranked #1${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`
               : `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length}${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`,
         ];
+        if (compareCommand) headerLines.push(`Offer the author a blind comparison alongside the angle tradeoffs. Run \`${compareCommand}\`.`);
         if (ranked.length >= 2 && pairwiseRationale) {
           headerLines.push(
             `Comparison: Candidate 1 (${(ranked[0]!.average ?? 0).toFixed(1)}/5) vs Candidate 2 (${(ranked[1]!.average ?? 0).toFixed(1)}/5)${closeCall ? " [close call]" : ""}.`,
@@ -2605,6 +2657,7 @@ export function registerProserPiExtension(
               };
             }),
             closeCall,
+            ...(compareCommand ? { compareCommand } : {}),
             ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
             turnCount: nextTurnCount,
             lintIssues: postScan.lintIssues,
@@ -2806,6 +2859,73 @@ export function registerProserPiExtension(
     },
   });
 
+  pi.registerTool({
+    name: "consult_coach",
+    label: "Consult Coach",
+    description: "Get a second editorial opinion on framing, reader expectations, or candidate tradeoffs.",
+    parameters: {
+      type: "object",
+      properties: {
+        question: { type: "string" },
+        proposedPlan: { type: "string" },
+        candidateSummaries: { type: "array", items: { type: "string" } },
+        docPath: { type: "string" },
+        surface: { type: "string" },
+      },
+      required: ["question"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const advice = await consultCoach({
+        repoRoot, config, llm: getLlm(ctx),
+        question: typeof params.question === "string" ? params.question : "",
+        proposedPlan: typeof params.proposedPlan === "string" ? params.proposedPlan : undefined,
+        candidateSummaries: Array.isArray(params.candidateSummaries)
+          ? params.candidateSummaries.filter((value): value is string => typeof value === "string")
+          : undefined,
+        docPath: typeof params.docPath === "string" ? params.docPath : focusedDoc,
+        surface: typeof params.surface === "string" ? params.surface as DocSurface : undefined,
+        recentAuthorTurns: extractRecentTurns(ctx, 4, true),
+      });
+      return { content: [{ type: "text", text: advice }] };
+    },
+  });
+
+  const runBootstrap = async (ctx: PiExtensionContextLike, overwrite: boolean, dryRun: boolean) => {
+    const { repoRoot, config } = await resolveWorkspace(ctx);
+    return bootstrapWorkspace({ repoRoot, config, llm: getLlm(ctx), overwrite, dryRun });
+  };
+  const describeBootstrap = (result: Awaited<ReturnType<typeof bootstrapWorkspace>>) => {
+    const files = result.files.length ? result.files.join(", ") : "no guide changes";
+    return `${result.dryRun ? "Preview" : "Workspace setup complete"}. ${Object.keys(result.docs).length} configured documents. Guides: ${files}.`;
+  };
+
+  pi.registerTool({
+    name: "bootstrap_workspace",
+    label: "Bootstrap Workspace",
+    description: "Discover documents and briefs, update workspace configuration, and synthesize missing editorial guides.",
+    parameters: {
+      type: "object",
+      properties: {
+        dryRun: { type: "boolean" },
+        overwrite: { type: "boolean" },
+      },
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const result = await runBootstrap(ctx, params.overwrite === true, params.dryRun === true);
+      return { content: [{ type: "text", text: describeBootstrap(result) }], details: result };
+    },
+  });
+
+  pi.registerCommand("proser-init", {
+    description: "Discover documents and generate editorial guides. Use --dry-run to preview or --overwrite to regenerate guides.",
+    async handler(args, ctx) {
+      const flags = args.trim().split(/\s+/);
+      const result = await runBootstrap(ctx, flags.includes("--overwrite"), flags.includes("--dry-run"));
+      ctx.ui?.notify?.(describeBootstrap(result), "info");
+    },
+  });
+
   const manageTaste: PiToolDefinitionLike = {
     name: "manage_taste",
     label: "Manage Learned Taste",
@@ -2982,26 +3102,12 @@ export function registerProserPiExtension(
             };
           }
 
-          const formatPrincipleBlock = (title: string, rule: string) => {
-            const ruleLines = rule.trim().split(/\r?\n/);
-            const first = ruleLines[0] ?? "";
-            const rest = ruleLines.slice(1).map((line) => (line.trim() ? `  ${line}` : ""));
-            return [`- **${title}:** ${first}`, ...rest].join("\n");
-          };
-
-          const appendRule = (existing: string | null, header: string, block: string, separator = "\n") => {
-            const current = existing?.trimEnd();
-            if (!current) return `${header}\n\n${block}`;
-            if (`\n${current.replace(/\r\n/g, "\n")}\n`.includes(`\n${block}\n`)) return current;
-            return `${current}${separator}${block}`;
-          };
-
           if (promoteTarget === "global_taste") {
             return withDocLock(os.homedir(), "TASTE.md", async () => {
               const globalPath = path.join(os.homedir(), ".proser", "TASTE.md");
               const existing = await readTextIfExists(globalPath);
-              const block = formatPrincipleBlock(finalTitle, finalRule);
-              const nextContent = appendRule(existing, "# Taste", block);
+              const block = formatTasteRule(finalTitle, finalRule);
+              const nextContent = appendGuideBlock(existing, "# Taste", block);
               const lint = lintPlan(
                 nextContent.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
                 { forbidEmDash: resolveStaticScanOptions(config).forbidEmDash },
@@ -3033,32 +3139,23 @@ export function registerProserPiExtension(
           const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
           const surface = (explicitSurface || current.surfaces?.[0] || focusedSurface || "guide").trim();
 
-          let relativeFile: string;
-          let nextContent: string;
-          if (promoteAsExemplar) {
-            if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
-              return {
-                content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
-                details: { error: "invalid_surface", surface },
-              };
-            }
-            relativeFile = `exemplars/${surface}.md`;
-            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-            const snippet = `## ${finalTitle}\n\n${finalRule}`;
-            nextContent = appendRule(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
-          } else {
-            relativeFile = "TASTE.md";
-            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-            const block = formatPrincipleBlock(finalTitle, finalRule);
-            nextContent = appendRule(existing, "# Taste", block);
+          if (promoteAsExemplar && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
+            return {
+              content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
+              details: { error: "invalid_surface", surface },
+            };
           }
 
-          const writeResult = await validateAndWriteProserGuide({
-            repoRoot,
-            config,
-            relativeFile,
-            content: nextContent,
-          });
+          let writeResult;
+          if (promoteAsExemplar) {
+            const relativeFile = `exemplars/${surface}.md`;
+            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+            const snippet = `## ${finalTitle}\n\n${finalRule}`;
+            const content = appendGuideBlock(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
+            writeResult = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+          } else {
+            writeResult = await writeRepoTasteRule(repoRoot, config, { title: finalTitle, rule: finalRule });
+          }
           if (!writeResult.ok) {
             return {
               content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${writeResult.error}` }],

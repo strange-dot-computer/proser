@@ -538,7 +538,7 @@ export async function runEditorialCritic(
         tasteGuide: guides.taste,
         reviewGuide: guides.review,
         shadowRubric: params.shadowRubric ?? null,
-      }),
+      }) + (guides.product ? `\n\n## Product context\n${guides.product}` : ""),
       messages: [
         {
           role: "user",
@@ -615,7 +615,7 @@ export async function runPairwiseReviewer(
     tasteGuide: guides.taste,
     reviewGuide: guides.review,
     shadowRubric: params.shadowRubric ?? null,
-  });
+  }) + (guides.product ? `\n\n## Product context\n${guides.product}` : "");
 
   const forwardMessage = buildPairwiseUserMessage({
     plan,
