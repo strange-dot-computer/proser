@@ -505,13 +505,7 @@ export interface ShadowRubricEntry {
   updatedAt: string;
 }
 
-export type TasteSignalClass =
-  | "durable_taste"
-  | "editorial_intent"
-  | "course_correction"
-  | "one_off_fact"
-  | "brainstorm"
-  | "logistics";
+export type TasteSignalClass = "engage_coach" | "one_off_fact" | "logistics";
 
 export type ShadowRubricMutation =
   | {

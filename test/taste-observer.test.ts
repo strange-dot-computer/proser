@@ -69,7 +69,7 @@ afterEach(async () => {
 });
 
 describe("TasteObserver trigger gate, stateless extraction, and relevance filter", () => {
-  it("skips TasteObserver LLM calls on factual, logistics, and brainstorm turns and fires on durable taste and style IDE diffs", async () => {
+  it("skips TasteObserver LLM calls on factual and logistics turns and fires on engage_coach and style IDE diffs", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];
     const llm: LlmClient = {
@@ -95,14 +95,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       },
     };
 
-    // Classifier-backed gate: skip one_off_fact, logistics, brainstorm
-    for (const label of ["one_off_fact", "logistics", "brainstorm"] as const) {
+    // Classifier-backed gate: skip one_off_fact and logistics
+    for (const label of ["one_off_fact", "logistics"] as const) {
       const { ctx } = makeClassifierCtx(() => ({
         taste_signal: { type: "choice", choice: label, probabilities: { [label]: 0.92 }, confidence: 0.92 },
       }));
       const res = await observeUserCritique({
         repoRoot,
-        userMessage: label === "one_off_fact" ? "Change port 8080 to 9090." : label === "logistics" ? "Commit and push this." : "What do you think about splitting this?",
+        userMessage: label === "one_off_fact" ? "Change port 8080 to 9090." : "Commit and push this.",
         surface: "readme",
         config,
         llm,
@@ -127,9 +127,14 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     );
     expect(heuristicLogistics.choice).toBe("logistics");
 
-    // Durable taste critique fires cleanly
+    // Engaging taste critique fires cleanly and preserves full classifier probabilities
     const { ctx: durableCtx, classifyCalls } = makeClassifierCtx(() => ({
-      taste_signal: { type: "choice", choice: "durable_taste", probabilities: { durable_taste: 0.91 }, confidence: 0.91 },
+      taste_signal: {
+        type: "choice",
+        choice: "engage_coach",
+        probabilities: { engage_coach: 0.91, one_off_fact: 0.04, logistics: 0.05 },
+        confidence: 0.91,
+      },
     }));
     const critiqueRes = await observeUserCritique({
       repoRoot,
@@ -142,7 +147,15 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       ctx: durableCtx,
     });
     expect(critiqueRes.skipped).toBe(false);
+    expect(critiqueRes.classification.probabilities).toEqual({
+      engage_coach: 0.91,
+      one_off_fact: 0.04,
+      logistics: 0.05,
+    });
     expect(classifyCalls).toHaveLength(1);
+    const sentCriteria = (classifyCalls[0].context as { questions: { taste_signal: { criteria: Record<string, string> } } })
+      .questions.taste_signal.criteria;
+    expect(Object.keys(sentCriteria).sort()).toEqual(["engage_coach", "logistics", "one_off_fact"]);
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
@@ -517,7 +530,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(JSON.stringify(writerRequests[0])).not.toContain("SHADOW RUBRIC");
   });
 
-  it("engages proactively on editorial_intent and course_correction, feeds latestRunContext, supports drop, and passes tentative hypotheses to Reviewer", async () => {
+  it("engages on course-correction feedback, feeds latestRunContext, supports drop, and passes tentative hypotheses to Reviewer", async () => {
     const config = makeConfig();
     await saveShadowRubric(repoRoot, [
       {
@@ -545,8 +558,8 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     const { ctx: intentCtx } = makeClassifierCtx(() => ({
       taste_signal: {
         type: "choice",
-        choice: "course_correction",
-        probabilities: { course_correction: 0.9 },
+        choice: "engage_coach",
+        probabilities: { engage_coach: 0.9, one_off_fact: 0.05, logistics: 0.05 },
         confidence: 0.9,
       },
     }));
@@ -580,7 +593,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
 
     expect(res.skipped).toBe(false);
-    expect(res.classification.choice).toBe("course_correction");
+    expect(res.classification.choice).toBe("engage_coach");
     expect(coachRequests).toHaveLength(1);
     expect(coachRequests[0].messages[0].content).toContain("## Latest draft run & preference attribution");
     expect(coachRequests[0].messages[0].content).toContain("[too-blunt-rule] favored Candidate 1");
@@ -589,7 +602,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(await loadShadowRubric(repoRoot)).toHaveLength(0);
   });
 
-  it("enforces higher confidence floors on editorial_intent/course_correction, skips workflow housekeeping, and keeps Coach prompt strictly observational", async () => {
+  it("enforces the 0.70 confidence floor on engage_coach, skips workflow housekeeping, and keeps Coach prompt strictly observational", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];
     const llm: LlmClient = {
@@ -609,42 +622,29 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       },
     };
 
-    // Borderline editorial_intent (0.70) and course_correction (0.61) are skipped
-    const { ctx: borderlineIntentCtx } = makeClassifierCtx(() => ({
+    // Borderline engage_coach (0.64 < 0.70) is skipped while preserving probabilities
+    const { ctx: borderlineCtx } = makeClassifierCtx(() => ({
       taste_signal: {
         type: "choice",
-        choice: "editorial_intent",
-        probabilities: { editorial_intent: 0.7 },
-        confidence: 0.7,
+        choice: "engage_coach",
+        probabilities: { engage_coach: 0.64, one_off_fact: 0.06, logistics: 0.3 },
+        confidence: 0.64,
       },
     }));
-    const skippedIntent = await observeUserCritique({
+    const skippedBorderline = await observeUserCritique({
       repoRoot,
       userMessage: "Update the internal guide plan now with the sections we agreed on.",
       surface: "guide",
       config,
       llm,
-      ctx: borderlineIntentCtx,
+      ctx: borderlineCtx,
     });
-    expect(skippedIntent.skipped).toBe(true);
-
-    const { ctx: borderlineCorrectionCtx } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "course_correction",
-        probabilities: { course_correction: 0.61 },
-        confidence: 0.61,
-      },
-    }));
-    const skippedCorrection = await observeUserCritique({
-      repoRoot,
-      userMessage: "Can you have it removed so we can start fresh.",
-      surface: "guide",
-      config,
-      llm,
-      ctx: borderlineCorrectionCtx,
+    expect(skippedBorderline.skipped).toBe(true);
+    expect(skippedBorderline.classification.probabilities).toEqual({
+      engage_coach: 0.64,
+      one_off_fact: 0.06,
+      logistics: 0.3,
     });
-    expect(skippedCorrection.skipped).toBe(true);
     expect(llmCalls).toHaveLength(0);
 
     // Heuristic fallback treats workflow/plan housekeeping as logistics
@@ -660,43 +660,25 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     );
     expect(heuristicRemove.choice).toBe("logistics");
 
-    // Durable taste at 0.70 (>= 0.65 floor) and high-confidence editorial_intent (0.93 >= 0.75) still engage
-    const { ctx: durableCtx } = makeClassifierCtx(() => ({
+    // Clear engage_coach (>= 0.70) engages
+    const { ctx: strongEngageCtx } = makeClassifierCtx(() => ({
       taste_signal: {
         type: "choice",
-        choice: "durable_taste",
-        probabilities: { durable_taste: 0.7 },
-        confidence: 0.7,
-      },
-    }));
-    const engagedDurable = await observeUserCritique({
-      repoRoot,
-      userMessage: "Avoid dunking on bespoke alternatives; treat them respectfully.",
-      surface: "guide",
-      config,
-      llm,
-      ctx: durableCtx,
-    });
-    expect(engagedDurable.skipped).toBe(false);
-
-    const { ctx: strongIntentCtx } = makeClassifierCtx(() => ({
-      taste_signal: {
-        type: "choice",
-        choice: "editorial_intent",
-        probabilities: { editorial_intent: 0.93 },
+        choice: "engage_coach",
+        probabilities: { engage_coach: 0.93, one_off_fact: 0.03, logistics: 0.04 },
         confidence: 0.93,
       },
     }));
-    const engagedIntent = await observeUserCritique({
+    const engaged = await observeUserCritique({
       repoRoot,
-      userMessage: "Readers evaluating this already built a working custom flow; meet them as peers.",
+      userMessage: "You're stuck in an essayistic writing style in your examples here.",
       surface: "guide",
       config,
       llm,
-      ctx: strongIntentCtx,
+      ctx: strongEngageCtx,
     });
-    expect(engagedIntent.skipped).toBe(false);
-    expect(llmCalls).toHaveLength(2);
+    expect(engaged.skipped).toBe(false);
+    expect(llmCalls).toHaveLength(1);
 
     // Coach system prompt enforces strictly observational whispers and separates taste from brief facts
     const prompt = buildTasteObserverPrompt();
