@@ -113,6 +113,74 @@ it("deduplicates an axis while allowing distinct corroboration to graduate it", 
     .toMatchObject({ status: "active", evidenceCount: 2 });
 });
 
+it("rejects project- or draft-contaminated shadow mutations while allowing clean craft rules", () => {
+  const contaminated: ShadowRubricMutation[] = [
+    {
+      kind: "add_hypothesis",
+      entry: {
+        id: "backtick-leak",
+        axis: "Identifier framing",
+        highPoleRejected: "Mentioning `createRegistryHandler` too early",
+        targetSweetSpot: "Defer helper symbols to the code block.",
+        source: "chat_critique",
+      },
+    },
+    {
+      kind: "add_hypothesis",
+      entry: {
+        id: "ext-leak",
+        axis: "Opening jargon",
+        highPoleRejected: "Dropping .puddle in the cold open",
+        targetSweetSpot: "Introduce custom file extensions only after payoff.",
+        source: "chat_critique",
+      },
+    },
+    {
+      kind: "add_hypothesis",
+      entry: {
+        id: "quote-leak",
+        axis: "Quickstart caveats",
+        highPoleRejected: 'Fighting strawmen like "no external daemon" in install steps',
+        targetSweetSpot: "Keep install steps positive and instructional.",
+        source: "chat_critique",
+      },
+    },
+    {
+      kind: "add_hypothesis",
+      entry: {
+        id: "path-flag-leak",
+        axis: "Link regression",
+        highPoleRejected: "Linking back to /docs/quickstart or passing --verbose",
+        targetSweetSpot: "Intercept prerequisites early.",
+        source: "chat_critique",
+      },
+    },
+  ];
+  expect(applyShadowMutations([], contaminated)).toEqual([]);
+
+  const clean: ShadowRubricMutation = {
+    kind: "add_hypothesis",
+    entry: {
+      id: "natural-contractions",
+      axis: "Contraction cadence",
+      highPoleRejected: "Stiff uncontracted negatives before/after examples",
+      targetSweetSpot: "Use natural contractions unless deliberate rhythm requires emphasis.",
+      source: "chat_critique",
+    },
+  };
+  const saved = applyShadowMutations([], [clean]);
+  expect(saved).toHaveLength(1);
+  // Contaminated narrow_axis on an existing clean entry is also ignored.
+  const narrowed = applyShadowMutations(saved, [{
+    kind: "narrow_axis",
+    id: "natural-contractions",
+    pole: "low",
+    rejected: "Dropping aegis.policy.yaml without context",
+    targetSweetSpot: "Keep examples grounded.",
+  }]);
+  expect(narrowed).toEqual(saved);
+});
+
 it("renders watch items and the 15 strongest active checks while preserving evidence in JSON", async () => {
   expect(await loadShadowRubric(repoRoot)).toEqual([]);
   const [watch] = applyShadowMutations([], [openingHypothesis]);

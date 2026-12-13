@@ -354,7 +354,7 @@ Your job is to distill durable editorial taste from a single author critique or 
 Editorial discipline:
 - Separate reusable craft taste (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, structure) from one-off factual edits, typos, product details, or open brainstorming.
 - Silence beats noise. If the event does not express a clear, reusable editorial preference, return {"mutations": []}.
-- Never encode specific flags, ports, product names, or negative-constraint laundry lists ("don't use X, never say Y"). Describe the positive ridge a senior editor aims for.
+- Keep every field (\`axis\`, \`lowPoleRejected\`, \`highPoleRejected\`, \`targetSweetSpot\`) 100% project- and domain-agnostic: never include backticked identifiers, file extensions, CLI flags, URLs/paths, product names, verbatim multi-word quoted draft phrases, or negative-constraint laundry lists ("don't use X, never say Y"). Mutations containing code tokens, flags, paths, file extensions, or quoted draft phrases are rejected automatically. Describe the positive craft ridge a senior editor aims for.
 
 Tension Poles & Monotonic Convergence:
 Good technical writing lives on a narrow ridge between two failure modes:
