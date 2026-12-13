@@ -585,15 +585,29 @@ export function registerProserPiExtension(
   const loadLatestRunContext = async (
     repoRoot: string,
     targetDoc?: string,
+    ctx?: PiExtensionContextLike,
   ): Promise<string | undefined> => {
     if (!targetDoc) return undefined;
     try {
+      let runDir: string | undefined;
+      if (ctx?.sessionManager) {
+        for (const entry of [...(ctx.sessionManager.getBranch?.() ?? [])].reverse()) {
+          const message = (entry as { message?: { role?: string; toolName?: string; details?: { target?: unknown; runDir?: unknown } } }).message;
+          const details = message?.details;
+          if (message?.role !== "toolResult" || message.toolName !== "draft_doc" || typeof details?.target !== "string" || typeof details.runDir !== "string") continue;
+          if (path.resolve(repoRoot, details.target) !== path.resolve(repoRoot, targetDoc)) continue;
+          const runsRoot = await realpath(path.join(repoRoot, ".proser", "runs"));
+          const candidate = await realpath(resolveSafeRepoFile(repoRoot, details.runDir)).catch(() => undefined);
+          if (candidate?.startsWith(runsRoot + path.sep)) { runDir = candidate; break; }
+        }
+        if (!runDir) return undefined;
+      }
       const runsDir = path.join(repoRoot, ".proser", "runs", slugifyDoc(targetDoc));
-      const entries = await readdir(runsDir);
-      if (entries.length === 0) return undefined;
+      const entries = runDir ? [] : await readdir(runsDir);
       entries.sort();
-      const latest = entries[entries.length - 1]!;
-      const raw = await readTextIfExists(path.join(runsDir, latest, "review.json"));
+      const latest = runDir ? path.basename(runDir) : entries[entries.length - 1];
+      if (!latest) return undefined;
+      const raw = await readTextIfExists(path.join(runDir ?? path.join(runsDir, latest), "review.json"));
       if (!raw) return undefined;
       const parsed = JSON.parse(raw) as {
         timestamp?: string;
@@ -920,7 +934,11 @@ export function registerProserPiExtension(
     }
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  const restoreBranch = async (_event: unknown, ctx: PiExtensionContextLike) => {
+    curatorPrefix = undefined;
+    latestUserTurn = "";
+    currentUserTurn = "";
+    observedDiffHashes.clear();
     const saved = readWorkspaceSession(ctx.sessionManager?.getBranch() ?? []);
     repoRootOverride = saved.repoRoot ?? defaultRepoRoot;
     focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
@@ -931,7 +949,9 @@ export function registerProserPiExtension(
     syncActiveTools(paseoEnabled);
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
-  });
+  };
+  pi.on("session_start", restoreBranch);
+  pi.on("session_tree", restoreBranch);
 
   pi.on("session_before_compact", async (event: PiSessionBeforeCompactEventLike, ctx) => {
     const pending = pendingRecalibration;
@@ -1110,7 +1130,7 @@ export function registerProserPiExtension(
           observedPlanRel
             ? readTextIfExists(path.resolve(repoRoot, observedPlanRel)).then((t) => t ?? undefined)
             : Promise.resolve(undefined),
-          loadLatestRunContext(repoRoot, observedTarget),
+          loadLatestRunContext(repoRoot, observedTarget, ctx),
         ]);
         const res = await runCoachSafely(
           () =>
@@ -1158,7 +1178,7 @@ export function registerProserPiExtension(
             const editedPlanPath = path.resolve(repoRoot, `.proser/plans/${editedDoc.slug}.plan.md`);
             const [brief, latestRunContext] = await Promise.all([
               readTextIfExists(editedPlanPath).then((t) => t ?? undefined),
-              loadLatestRunContext(repoRoot, editedDoc.path),
+              loadLatestRunContext(repoRoot, editedDoc.path, ctx),
             ]);
             const res = await runCoachSafely(
               () =>
@@ -2716,7 +2736,7 @@ export function registerProserPiExtension(
         const coachEnabled =
           alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
         if (coachEnabled && reason) {
-          const latestRunContext = await loadLatestRunContext(repoRoot, entry.target);
+          const latestRunContext = await loadLatestRunContext(repoRoot, entry.target, ctx);
           trackBackgroundObservation(
             observeUserCritique({
               repoRoot,

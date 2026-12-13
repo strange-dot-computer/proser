@@ -89,6 +89,18 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("restores workspace state when the session tree changes", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
+    const ctx = h.makeCtx(repo);
+    await h.commands.get("proser-doc").handler("README.md", ctx);
+    expect(h.statuses.at(-1)).toContain("README.md");
+    h.entries.length = 0;
+    await h.handlers.get("session_tree")![0]({}, ctx);
+    expect(h.statuses.at(-1)).toContain("multi-doc");
+  });
+
   it("lists 100 docs in a compact table and exposes full records in JSON mode", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, "docs"));
@@ -1972,6 +1984,15 @@ describe("Proser interactive Pi extension", () => {
     expect(reviewJson.pairwise.preferenceAttribution).toEqual([
       { id: "grounded-headings", favored: "Candidate 1", note: "Plain headings beat slogans" },
     ]);
+
+    await h.handlers.get("session_tree")![0]({}, ctx);
+    await h.handlers.get("before_agent_start")![0](
+      { prompt: "Those headings feel grounded." }, ctx,
+    );
+    expect(coachPrompts.at(-1)).not.toContain("[grounded-headings] favored Candidate 1");
+    coachPrompts.length = 0;
+    h.entries.push({ type: "message", message: { role: "toolResult", toolName: "draft_doc", details: draftRes.details } });
+    await h.handlers.get("session_tree")![0]({}, ctx);
 
     // Next user turn feeds latestRunContext (including preferenceAttribution) to Coach
     const beforeOut = await h.handlers.get("before_agent_start")![0](
