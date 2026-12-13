@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runEditorialCritic, runPairwiseReviewer } from "../src/roles/critic.js";
 import {
+  buildTasteObserverPrompt,
   classifyTasteSignal,
   filterShadowRubricForReviewer,
   filterTransferableMutations,
@@ -586,5 +587,123 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(res.whisper).toContain("descriptive headings");
     expect(res.entries).toHaveLength(0);
     expect(await loadShadowRubric(repoRoot)).toHaveLength(0);
+  });
+
+  it("enforces higher confidence floors on editorial_intent/course_correction, skips workflow housekeeping, and keeps Coach prompt strictly observational", async () => {
+    const config = makeConfig();
+    const llmCalls: LlmRequest[] = [];
+    const llm: LlmClient = {
+      async complete(req): Promise<LlmResponse> {
+        llmCalls.push(req);
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "align-obs",
+              name: "submit_alignment",
+              arguments: { mutations: [] },
+            },
+          ],
+          stopReason: "toolUse",
+        };
+      },
+    };
+
+    // Borderline editorial_intent (0.70) and course_correction (0.61) are skipped
+    const { ctx: borderlineIntentCtx } = makeClassifierCtx(() => ({
+      taste_signal: {
+        type: "choice",
+        choice: "editorial_intent",
+        probabilities: { editorial_intent: 0.7 },
+        confidence: 0.7,
+      },
+    }));
+    const skippedIntent = await observeUserCritique({
+      repoRoot,
+      userMessage: "Update the internal guide plan now with the sections we agreed on.",
+      surface: "guide",
+      config,
+      llm,
+      ctx: borderlineIntentCtx,
+    });
+    expect(skippedIntent.skipped).toBe(true);
+
+    const { ctx: borderlineCorrectionCtx } = makeClassifierCtx(() => ({
+      taste_signal: {
+        type: "choice",
+        choice: "course_correction",
+        probabilities: { course_correction: 0.61 },
+        confidence: 0.61,
+      },
+    }));
+    const skippedCorrection = await observeUserCritique({
+      repoRoot,
+      userMessage: "Can you have it removed so we can start fresh.",
+      surface: "guide",
+      config,
+      llm,
+      ctx: borderlineCorrectionCtx,
+    });
+    expect(skippedCorrection.skipped).toBe(true);
+    expect(llmCalls).toHaveLength(0);
+
+    // Heuristic fallback treats workflow/plan housekeeping as logistics
+    const heuristicPlanUpdate = await classifyTasteSignal(
+      { kind: "user_critique", userMessage: "Update the internal guide plan now with these sections." },
+      config,
+    );
+    expect(heuristicPlanUpdate.choice).toBe("logistics");
+
+    const heuristicRemove = await classifyTasteSignal(
+      { kind: "user_critique", userMessage: "Can you have it removed so we can start fresh?" },
+      config,
+    );
+    expect(heuristicRemove.choice).toBe("logistics");
+
+    // Durable taste at 0.70 (>= 0.65 floor) and high-confidence editorial_intent (0.93 >= 0.75) still engage
+    const { ctx: durableCtx } = makeClassifierCtx(() => ({
+      taste_signal: {
+        type: "choice",
+        choice: "durable_taste",
+        probabilities: { durable_taste: 0.7 },
+        confidence: 0.7,
+      },
+    }));
+    const engagedDurable = await observeUserCritique({
+      repoRoot,
+      userMessage: "Avoid dunking on bespoke alternatives; treat them respectfully.",
+      surface: "guide",
+      config,
+      llm,
+      ctx: durableCtx,
+    });
+    expect(engagedDurable.skipped).toBe(false);
+
+    const { ctx: strongIntentCtx } = makeClassifierCtx(() => ({
+      taste_signal: {
+        type: "choice",
+        choice: "editorial_intent",
+        probabilities: { editorial_intent: 0.93 },
+        confidence: 0.93,
+      },
+    }));
+    const engagedIntent = await observeUserCritique({
+      repoRoot,
+      userMessage: "Readers evaluating this already built a working custom flow; meet them as peers.",
+      surface: "guide",
+      config,
+      llm,
+      ctx: strongIntentCtx,
+    });
+    expect(engagedIntent.skipped).toBe(false);
+    expect(llmCalls).toHaveLength(2);
+
+    // Coach system prompt enforces strictly observational whispers and separates taste from brief facts
+    const prompt = buildTasteObserverPrompt();
+    expect(prompt).toContain("Observations ONLY, never task directives");
+    expect(prompt).toContain("NEVER tell the editorial agent what action to take");
+    expect(prompt).toContain("Silence is better than restating the prompt");
+    expect(prompt).toContain("Distinguishing taste from document facts");
+    expect(prompt).not.toContain("\u2014");
   });
 });

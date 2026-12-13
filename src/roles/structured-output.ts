@@ -282,7 +282,7 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
       whisper: {
         type: "string",
         description:
-          "Optional 1-3 plain sentences of intent coaching, drift/overcorrection guidance, or a promotion suggestion for the editorial agent on this turn.",
+          "Optional 1-2 sentence observational taste or calibration note (never a task directive, tool instruction, or paraphrase of the user's request; omit when no non-obvious taste insight exists).",
       },
       mutations: {
         type: "array",

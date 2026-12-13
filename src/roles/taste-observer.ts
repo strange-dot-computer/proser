@@ -60,13 +60,13 @@ const TASTE_SIGNAL_CRITERIA: Record<Exclude<TasteSignalClass, "brainstorm">, str
   durable_taste:
     "Reusable editorial taste or prose-craft preference about voice, opening register, rhythm, concision, altitude, framing, jargon pacing, caveat restraint, or structure, OR a manual editor diff that reshapes prose style, cuts throat-clearing/caveats, or shifts tone.",
   editorial_intent:
-    "Substantive editorial message, line of questioning about audience, framing, or structure, reaction to a draft or candidate option, or bounded edit request where a fresh read on the author's underlying intent or priorities helps the editorial agent respond accurately.",
+    "Author message that reveals or expresses an editorial judgment, reader-empathy stance, tone or framing sensibility, or substantive critique/reaction to a draft or candidate option (NOT merely mentioning a document or asking for the next step).",
   course_correction:
-    "Author redirecting the session, pushing back on drift, repeating an earlier point, or signaling frustration or overcorrection so the editorial agent needs coaching to get back on track.",
+    "Author pushing back on editorial judgment, tone, framing, overcorrection, or repeated misunderstanding of their writing goals (NOT file, branch, or plan housekeeping).",
   one_off_fact:
-    "Purely isolated factual correction, CLI flag/port/version/link fix, or mechanical typo repair with no broader editorial intent or draft reaction.",
+    "Purely isolated factual correction, CLI flag/port/version/link fix, or mechanical typo repair with no broader editorial taste or draft reaction.",
   logistics:
-    "Trivial acknowledgement (e.g. 'yes', 'looks good', 'go ahead'), file-path lookup, git/commit/worktree command, or slash command with no editorial substance.",
+    "Workflow sequencing, next-step handoffs, acknowledgements, or housekeeping (e.g. 'yes, looks accurate, how should we organize it next?', 'update the plan now', 'remove that file and start fresh', file-path lookups, git/branch/worktree commands, slash commands) with no new editorial taste or framing judgment.",
 };
 
 const MUTATION_GENERALITY_CRITERIA = {
@@ -245,7 +245,7 @@ function heuristicClassifyTasteSignal(event: TasteSignalEvent): TasteSignalClass
   if (
     /^\/\w+/.test(msg) ||
     /^(?:yes|yep|yeah|ok|okay|sure|sounds good|go ahead|looks good|do it|proceed|thanks|thank you)[.!]?$/i.test(msg) ||
-    /^(?:commit|push|rebase|merge|checkout|switch\s+(?:branch|worktree)|run\s+(?:critique|tests?|lint|build)|dispatch\s+(?:the\s+)?writer|list\s+(?:docs|files)|show\s+(?:status|diff)|give\s+me\s+the\s+(?:full\s+)?path)\b/i.test(
+    /^(?:commit|push|rebase|merge|checkout|switch\s+(?:branch|worktree)|run\s+(?:critique|tests?|lint|build)|dispatch\s+(?:the\s+)?writer|list\s+(?:docs|files)|show\s+(?:status|diff)|give\s+me\s+the\s+(?:full\s+)?path|update\s+the\s+(?:internal\s+)?(?:guide\s+)?plan|(?:can\s+you\s+)?(?:remove|delete|have\s+it\s+removed))\b/i.test(
       msg,
     )
   ) {
@@ -253,7 +253,7 @@ function heuristicClassifyTasteSignal(event: TasteSignalEvent): TasteSignalClass
   }
 
   const tasteKeywords =
-    /\b(tone|voice|register|staccato|choppy|clipped|essay(?:istic)?|preamble|throat[- ]clearing|stiff|robotic|dry|wordy|verbose|bloat(?:ed)?|padded|padding|hedg(?:e|ing)|caveat|disclaimer|jargon|altitude|framing|rhythm|cadence|flow|punchy|conversational|narrative|opener|opening|lead\s+with|don'?t\s+open\s+with|too\s+(?:short|long|dense|abstract|formal|casual|defensive|marketing|salesy|bullet(?:y|ed)?)|reads?\s+like|feels?\s+like)\b/i;
+    /\b(tone|voice|register|staccato|choppy|clipped|essay(?:istic)?|preamble|throat[- ]clearing|stiff|robotic|dry|wordy|verbose|bloat(?:ed)?|padded|padding|hedg(?:e|ing)|caveat|disclaimer|jargon|altitude|framing|rhythm|cadence|flow|punchy|conversational|narrative|opener|opening|lead\s+with|don'?t\s+open\s+with|too\s+(?:short|long|dense|abstract|formal|casual|defensive|marketing|salesy|bullet(?:y|ed)?)|reads?\s+like|feels?\s+(?:much\s+)?(?:more|less|too|way|like)|grounded|slogans?)\b/i;
 
   if (tasteKeywords.test(msg)) {
     return { choice: "durable_taste", confidence: 0.78, source: "heuristic_fallback" };
@@ -374,17 +374,24 @@ export async function classifyTasteSignal(
 }
 
 export function buildTasteObserverPrompt(): string {
-  return `You are a co-agent facilitating a collaborative writing session. Your job is not to draft prose or execute edits, but to (1) coach the main editorial agent with a fresh, unhurried read on the author's real intent so the author does not have to repeat themselves or fight drift, and (2) maintain a small working set of candidate taste hypotheses.
+  return `You are a quiet editorial taste observer running alongside a collaborative writing session. Your job is NOT to manage the workflow, assign tasks, or tell the main editorial agent what action to take; the editorial agent reads the author's message directly and owns all execution decisions.
 
-You produce two optional outputs via \`submit_alignment\`:
-1. \`whisper\`: 1 to 3 plain sentences for the main editorial agent on this turn. Proactively offer a whisper whenever a fresh read on the author's underlying intent, priorities, or unspoken tension will help the editorial agent respond more accurately (including on lines of questioning, framing discussions, draft reactions, or bounded edit asks). Also use whispers to catch drift from settled goals, prevent overcorrection against an earlier preference, distinguish a narrow bounded tweak from a structural rethink, or flag a validated preference (evidenceCount >= 2 with no pushback) that is worth proposing to the author for \`.proser/TASTE.md\` via \`manage_taste\`. Omit \`whisper\` only when the message is completely literal with nothing to unpack.
-2. \`mutations\`: 0 to 2 updates to the working candidate preferences (pass an empty array when no durable preference was added, confirmed, nuanced, or falsified).
+Your two jobs via \`submit_alignment\` are:
+1. \`whisper\`: An optional 1 to 2 sentence **observational taste note** for the main editorial agent.
+   - Observations ONLY, never task directives: NEVER tell the editorial agent what action to take, which tool to call, whether to edit/research/wait, or what response format/blueprint to use. NEVER paraphrase or repeat what the author just asked for.
+   - Include a whisper ONLY when there is a genuine, non-obvious taste, voice, framing sensibility, or calibration insight to share - for example: an implicit reader-respect or tonal sensibility worth keeping in mind, an unspoken tension with an earlier preference (overcorrection risk), or a validated preference (evidenceCount >= 2 with no pushback) ready to propose for \`.proser/TASTE.md\` via \`manage_taste\`.
+   - When the author's message is clear on its own and has no non-obvious taste or framing subtext, omit \`whisper\` completely. Silence is better than restating the prompt.
+2. \`mutations\`: 0 to 2 updates to the working candidate taste hypotheses (pass an empty array when no reusable craft or framing sensibility was added, confirmed, nuanced, or falsified).
+
+Distinguishing taste from document facts:
+- Record *how* the author wants writing to feel, argue, frame tradeoffs, pace concepts, or treat readers and alternatives.
+- Do NOT record product-specific positioning statements or document outline facts that belong in the document's editorial brief rather than in writing taste.
 
 Evaluating hypotheses against outcomes:
 - When \`## Latest draft run & preference attribution\` is provided, check whether any listed hypothesis influenced the recent draft or candidate ranking.
-- If the author's reaction, manual edit, or candidate selection confirms a hypothesis, \`reinforce\` it.
+- If the author's reaction, manual edit, or candidate selection confirms a hypothesis, \`reinforce\` it (only reinforce when new evidence genuinely corroborates the taste rule, not on generic approvals before drafting).
 - If a hypothesis proved too blunt or caused an overcorrection, \`refine\` its rule with the missing nuance or boundary.
-- If the author's response falsifies a hypothesis or shows it is steering drafts in the wrong direction, \`drop\` it so it is eliminated cleanly.
+- If the author's response falsifies a hypothesis or shows it is steering drafts in the wrong direction, \`drop\` it cleanly.
 
 Preference rules (free-form Markdown fragments, suggested shape - not mandatory):
 - Write each \`rule\` as a natural, concise Markdown fragment that preserves the real nuance of the author's feedback rather than collapsing it into a thin abstract label.
@@ -670,11 +677,15 @@ async function runStatelessObserver(params: {
 }): Promise<ObserveTasteResult> {
   const classification = await classifyTasteSignal(params.event, params.config, params.ctx);
   const existing = await loadShadowRubric(params.repoRoot);
-  const minConfidence = params.config.intentGuard?.minConfidence ?? DEFAULT_MIN_CONFIDENCE;
+  const baseMinConfidence = params.config.intentGuard?.minConfidence ?? DEFAULT_MIN_CONFIDENCE;
+  const requiredConfidence =
+    classification.choice === "durable_taste"
+      ? Math.max(baseMinConfidence, 0.65)
+      : Math.max(baseMinConfidence, 0.75);
 
   if (
     !COACH_ENGAGE_CLASSES.has(classification.choice) ||
-    classification.confidence < minConfidence
+    classification.confidence < requiredConfidence
   ) {
     return {
       skipped: true,
