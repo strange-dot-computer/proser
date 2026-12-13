@@ -19,7 +19,7 @@ import type {
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
-import { getProserDir, resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
+import { getProserDir, resolveDocEntry, resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import {
   appendSessionMessages,
@@ -59,18 +59,16 @@ const WRITER_RESEARCH_TOOLS: LlmToolDefinition[] = [
     },
   },
   {
-    name: "investigate_code",
+    name: "exploration_agent",
     description:
-      "Ask a read-only codebase research subagent a targeted factual question when a concrete command, flag, default, behavior, or code snippet is missing from your brief (limited to 3 calls per pass).",
+      "Ask a read-only codebase research subagent to explore the repository or verify details missing from your brief (limited to 3 calls per pass).",
     parameters: {
       type: "object",
       properties: {
-        question: {
-          type: "string",
-          description: "Specific factual question to verify against the repository.",
-        },
+        prompt: { type: "string", description: "Exploration brief or question about the repository." },
+        doc: { type: "string", description: "Optional doc slug or repo-relative path to associate with the findings." },
       },
-      required: ["question"],
+      required: ["prompt"],
     },
   },
 ];
@@ -482,7 +480,7 @@ export async function runZeroContextWriter(params: {
             throw new Error(`Path "${rawPath}" is outside the repository root.`);
           }
           if (!/\.(md|mdx|txt|rst|adoc)$/i.test(requestedPath)) {
-            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use investigate_code for codebase questions.`);
+            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use exploration_agent for codebase questions.`);
           }
           if (await isShadowRubricPath(params.repoRoot, requestedPath)) {
             throw new Error("This path is outside Writer context.");
@@ -490,25 +488,26 @@ export async function runZeroContextWriter(params: {
           const docText = await readTextIfExists(requestedPath);
           if (docText === null) throw new Error(`Document not found: ${rawPath}`);
           content = docText;
-        } else if (tc.name === "investigate_code") {
+        } else if (tc.name === "exploration_agent") {
           if (investigationCount >= MAX_WRITER_INVESTIGATIONS) {
             throw new Error(
-              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} investigate_code calls for this pass. Draft with the facts gathered or report blocking gaps via proser-needs-info.`,
+              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} exploration_agent calls for this pass. Draft with the facts gathered or report blocking gaps via proser-needs-info.`,
             );
           }
-          const question = String(tc.arguments.question ?? "").trim();
-          if (!question) throw new Error("investigate_code requires a non-empty question.");
+          const question = String(tc.arguments.prompt ?? tc.arguments.question ?? "").trim();
+          if (!question) throw new Error("exploration_agent requires a non-empty prompt.");
+          const doc = typeof tc.arguments.doc === "string" ? tc.arguments.doc.trim() : "";
           investigationCount++;
           const card = await runInvestigator({
             repoRoot: params.repoRoot,
-            docSlug: params.docSlug,
+            docSlug: doc ? resolveDocEntry(params.config, doc).slug : params.docSlug,
             question,
             config: params.config,
             scan: null,
             llm: params.llm,
             exec: params.exec,
           });
-          content = JSON.stringify(card, null, 2);
+          content = card.answer;
         } else {
           throw new Error(`Unknown writer tool: ${tc.name}`);
         }
@@ -739,7 +738,7 @@ export async function runZeroContextMultiDraft(params: {
 Multi-option drafting rules:
 - Produce ${optionCount} deliberately contrasting options in one \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\` call.
 - Each option must differ meaningfully in opening hook, beat order, or framing angle; never submit shallow paraphrases.
-- You may call \`read_doc\` or \`investigate_code\` first if you need to verify a detail, then finish by calling \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`.`;
+- You may call \`read_doc\` or \`exploration_agent\` first if you need to verify a detail, then finish by calling \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`.`;
 
   const allMessages: LlmMessage[] = [
     {
@@ -793,7 +792,7 @@ Multi-option drafting rules:
     }
 
     const researchCalls = response.toolCalls.filter(
-      (tc) => tc.name === "read_doc" || tc.name === "investigate_code",
+      (tc) => tc.name === "read_doc" || tc.name === "exploration_agent",
     );
     if (!allowResearchTools || researchCalls.length === 0) {
       // Plain-text / JSON fallback (handles mocks or providers that reply directly without tool call)
@@ -860,7 +859,7 @@ Multi-option drafting rules:
             throw new Error("This pass drafts fresh without copying the current target document. Read neighboring docs or use the brief instead.");
           }
           if (!/\.(md|mdx|txt|rst|adoc)$/i.test(requestedPath)) {
-            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use investigate_code for codebase questions.`);
+            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use exploration_agent for codebase questions.`);
           }
           if (await isShadowRubricPath(params.repoRoot, requestedPath)) {
             throw new Error("This path is outside Writer context.");
@@ -868,25 +867,26 @@ Multi-option drafting rules:
           const docText = await readTextIfExists(requestedPath);
           if (docText === null) throw new Error(`Document not found: ${rawPath}`);
           content = docText;
-        } else if (tc.name === "investigate_code") {
+        } else if (tc.name === "exploration_agent") {
           if (investigationCount >= MAX_WRITER_INVESTIGATIONS) {
             throw new Error(
-              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} investigate_code calls for this pass. Submit your options via ${SUBMIT_DRAFT_OPTIONS_TOOL.name}.`,
+              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} exploration_agent calls for this pass. Submit your options via ${SUBMIT_DRAFT_OPTIONS_TOOL.name}.`,
             );
           }
-          const question = String(tc.arguments.question ?? "").trim();
-          if (!question) throw new Error("investigate_code requires a non-empty question.");
+          const question = String(tc.arguments.prompt ?? tc.arguments.question ?? "").trim();
+          if (!question) throw new Error("exploration_agent requires a non-empty prompt.");
+          const doc = typeof tc.arguments.doc === "string" ? tc.arguments.doc.trim() : "";
           investigationCount++;
           const card = await runInvestigator({
             repoRoot: params.repoRoot,
-            docSlug: params.docSlug,
+            docSlug: doc ? resolveDocEntry(params.config, doc).slug : params.docSlug,
             question,
             config: params.config,
             scan: null,
             llm: params.llm,
             exec: params.exec,
           });
-          content = JSON.stringify(card, null, 2);
+          content = card.answer;
         } else {
           throw new Error(`Unknown writer tool: ${tc.name}`);
         }

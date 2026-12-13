@@ -13,7 +13,7 @@ import {
   resolveStaticScanOptions,
 } from "../src/workspace/config.js";
 import { DocLockError, withDocLock } from "../src/workspace/fs.js";
-import { loadState } from "../src/workspace/state.js";
+import { loadFactCards, loadState } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
 
@@ -173,6 +173,43 @@ describe("Proser v0.2 writing harness engine", () => {
 
     const state = await loadState(repo);
     expect(state.docs.readme.writerTurnCount).toBe(1);
+  });
+
+  it("feeds built-in local exploration to the planner as Markdown and persists read provenance", async () => {
+    const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    config.investigator = { type: "pi-ai" };
+    await saveConfig(repo, config);
+    const current = "# Original\n";
+    await writeFile(path.join(repo, "README.md"), current);
+    await writeFile(path.join(repo, "server.ts"), "const port = 8080;\n");
+    const question = "What is the default port?";
+    const answer = "**Default port:** 8080.";
+    let plannerSawAnswer = false;
+    const result = await reviseDocument({
+      repoRoot: repo, doc: "README.md", rawUserFeedback: question, researchMode: "local",
+      llm: { async complete(req): Promise<LlmResponse> {
+        const priorResult = req.messages.find((message) => message.role === "toolResult");
+        if (req.role === "researcher") {
+          if (!priorResult) return { text: "", stopReason: "toolUse", toolCalls: [
+            { id: "source", name: "read_file", arguments: { path: "server.ts" } },
+          ] };
+          expect(priorResult.content).toContain("const port = 8080");
+          return { text: answer, toolCalls: [], stopReason: "stop" };
+        }
+        expect(req.role).toBe("planner");
+        if (!priorResult) return { text: "", stopReason: "toolUse", toolCalls: [
+          { id: "research", name: "research_code", arguments: { question } },
+        ] };
+        expect(priorResult.content).toBe(answer);
+        plannerSawAnswer = true;
+        return { text: '{"mode":"none","summary":"Verified."}', toolCalls: [], stopReason: "stop" };
+      } },
+    });
+    expect(plannerSawAnswer).toBe(true);
+    expect(result.directive.mode).toBe("none");
+    expect(await loadFactCards(repo, "readme")).toMatchObject([{ question, answer, provenance: ["server.ts"] }]);
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(current);
   });
 
   it("supports host-yield researchMode: withholds local research_code tool and returns researchQuestions without modifying <doc>.md", async () => {

@@ -69,26 +69,34 @@ export interface ProserReviewConfig {
   autoRepair?: boolean;
 }
 
-export interface ProserPaseoConfig {
-  enabled?: boolean;
+export interface PiDelegationModel {
   provider?: string;
   model?: string;
   thinking?: string;
+}
+
+export interface ProserPaseoConfig extends PiDelegationModel {
+  enabled?: boolean;
   mode?: string;
   workspace?: string;
   host?: string;
   waitTimeout?: string;
 }
 
-export interface ProserInvestigatorConfig {
-  type?: "pi-ai" | "paseo" | "command";
+export interface ProserCodingAgentConfig extends PiDelegationModel {
+  type?: "pi" | "paseo" | "command";
+  command?: string[];
+}
+
+export interface ProserInvestigatorConfig extends PiDelegationModel {
+  type?: "pi" | "pi-ai" | "paseo" | "command";
   command?: string[];
   paseo?: ProserPaseoConfig;
 }
 
 export interface ProserWriterConfig {
   allowCodeRead?: boolean;
-  /** Allow Fresh Writer to call read_doc (unrestricted) and investigate_code (capped at 3) during drafting. */
+  /** Allow Fresh Writer to call read_doc (unrestricted) and exploration_agent (capped at 3) during drafting. */
   allowResearchTools?: boolean;
   maxSessionTurns?: number;
   includeFullPeerDocs?: boolean;
@@ -142,6 +150,7 @@ export interface ProserConfig {
   docs: Record<string, DocConfig>;
   researchMode?: ResearchMode;
   investigator?: ProserInvestigatorConfig;
+  codingAgent?: ProserCodingAgentConfig;
   paseo?: ProserPaseoConfig;
   intentGuard?: ProserIntentGuardConfig;
   alignmentCoach?: ProserAlignmentCoachConfig;

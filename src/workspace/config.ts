@@ -195,6 +195,9 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
     },
     ...(researchMode ? { researchMode } : {}),
     ...(mergedInvestigator ? { investigator: mergedInvestigator } : {}),
+    ...(base.codingAgent || override.codingAgent
+      ? { codingAgent: { ...base.codingAgent, ...override.codingAgent } }
+      : {}),
     ...(mergedPaseo ? { paseo: mergedPaseo } : {}),
     ...(mergedIntentGuard ? { intentGuard: mergedIntentGuard } : {}),
     ...(mergedReview ? { review: mergedReview } : {}),

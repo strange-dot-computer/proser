@@ -30,8 +30,9 @@ import {
   runForkDrafter,
 } from "../roles/fork-drafter.js";
 import {
+  resolveCodingAgentBackend,
+  runCodingAgent,
   runInvestigator,
-  runPaseoDelegation,
   type CommandExecutor,
 } from "../roles/investigator.js";
 import { buildInteractiveEditorialPrompt } from "../roles/prompts.js";
@@ -285,7 +286,8 @@ const CORE_PROSER_TOOLS = [
   "write_plan",
   "configure_doc",
   "update_guide",
-  "investigate_code",
+  "exploration_agent",
+  "coding_agent",
   "draft_doc",
   "select_draft",
   "critique_doc",
@@ -782,10 +784,8 @@ export function registerProserPiExtension(
     const repoRoot = getRepoRoot(ctx);
     const rawConfig = await loadConfig(repoRoot);
     const config = applyActivePiModelDefaults(rawConfig, ctx);
-    const paseoEnabled =
-      paseoEnabledOverride ??
-      Boolean(config.paseo?.enabled || config.investigator?.type === "paseo");
-    return { repoRoot, config, paseoEnabled };
+    const codingAgentBackend = resolveCodingAgentBackend(config, paseoEnabledOverride);
+    return { repoRoot, config, codingAgentBackend, paseoEnabled: codingAgentBackend === "paseo" };
   };
 
   const resolveTargetDoc = async (
@@ -798,7 +798,6 @@ export function registerProserPiExtension(
         config: ProserConfig;
         slug: string;
         entry: DocConfig;
-        paseoEnabled: boolean;
       }
     | {
         ok: false;
@@ -806,7 +805,7 @@ export function registerProserPiExtension(
         availableDocs: string[];
       }
   > => {
-    const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
+    const { repoRoot, config } = await resolveWorkspace(ctx);
     const docArg = explicitDoc?.trim() || focusedDoc;
     if (!docArg) {
       const state = await loadState(repoRoot);
@@ -824,7 +823,7 @@ export function registerProserPiExtension(
     }
     const { slug, entry } = resolveDocEntry(config, docArg);
     resolveSafeRepoFile(repoRoot, entry.target);
-    return { ok: true, repoRoot, config, slug, entry, paseoEnabled };
+    return { ok: true, repoRoot, config, slug, entry };
   };
 
   const formatStatusBar = (paseoEnabled: boolean, resolvedFocus?: string) => {
@@ -852,18 +851,13 @@ export function registerProserPiExtension(
     pendingObservations.add(wrapped);
   };
 
-  const syncActiveTools = (paseoEnabled: boolean) => {
+  const syncActiveTools = () => {
     for (const name of pi.getActiveTools()) {
       if (NATIVE_DISCOVERY_TOOLS.has(name)) {
         discoveredNativeTools.add(name);
       }
     }
-    const tools = [
-      ...discoveredNativeTools,
-      ...CORE_PROSER_TOOLS,
-      ...(paseoEnabled ? ["delegate_repo_task"] : []),
-    ];
-    pi.setActiveTools(tools);
+    pi.setActiveTools([...discoveredNativeTools, ...CORE_PROSER_TOOLS]);
   };
 
   const getLlm = (ctx: PiExtensionContextLike): LlmClient =>
@@ -918,7 +912,7 @@ export function registerProserPiExtension(
     paseoEnabledOverride = saved.paseoEnabled === null ? undefined : saved.paseoEnabled ?? defaultPaseoEnabled;
     pendingRecalibration = null;
     const { config, paseoEnabled } = await resolveWorkspace(ctx);
-    syncActiveTools(paseoEnabled);
+    syncActiveTools();
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
   };
@@ -1043,8 +1037,8 @@ export function registerProserPiExtension(
       typeof event?.prompt === "string" && event.prompt.trim()
         ? event.prompt.trim()
         : "";
-    const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
-    syncActiveTools(paseoEnabled);
+    const { repoRoot, config, codingAgentBackend } = await resolveWorkspace(ctx);
+    syncActiveTools();
 
     const focusedResolved = focusedDoc ? resolveDocEntry(config, focusedDoc) : undefined;
     const guides = await resolveLayeredGuides(
@@ -1281,7 +1275,7 @@ export function registerProserPiExtension(
         : "",
       model: `activeSessionModel: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "configured via .proser/config.json"}`,
       availableModels: `availablePiModels: ${availableModels.slice(0, 20).join(", ") || "none reported"}${availableModels.length > 20 ? `, ... (+${availableModels.length - 20} more)` : ""}`,
-      delegation: `repoTaskDelegationAvailable: ${paseoEnabled}`,
+      delegation: `codingAgentBackend: ${codingAgentBackend}`,
       setup: missing.length
         ? `Workspace setup is incomplete (${missing.join(", ")} missing). Offer to discover docs and generate guides with bootstrap_workspace or /proser-init.`
         : "",
@@ -1470,7 +1464,7 @@ export function registerProserPiExtension(
             content: [
               {
                 type: "text",
-                text: `doc_diff only diffs markdown files (.md/.mdx), not "${relTarget}". Use investigate_code or native read/bash to inspect source code changes.`,
+                text: `doc_diff only diffs markdown files (.md/.mdx), not "${relTarget}". Use exploration_agent or native read/bash to inspect source code changes.`,
               },
             ],
             details: { error: "non_markdown_path", path: relTarget },
@@ -1564,7 +1558,7 @@ export function registerProserPiExtension(
       focusedDoc = undefined;
       persistWorkspace(ctx);
       const { config, paseoEnabled } = await resolveWorkspace(ctx);
-      syncActiveTools(paseoEnabled);
+      syncActiveTools();
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
 
       const exec = options?.execOverride ?? defaultGitExec;
@@ -1767,104 +1761,86 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "investigate_code",
-    label: "Investigate Codebase",
-    description:
-      "Ask a read-only codebase research subagent to explore source files, verify product behavior, and return a concise factual summary with exact commands, code snippets, and file paths.",
+    name: "exploration_agent",
+    label: "Explore Codebase",
+    description: "Ask a read-only codebase research subagent to explore source files and report verified findings.",
     parameters: {
       type: "object",
       properties: {
-        question: {
-          type: "string",
-          description: "Specific question about codebase behavior, APIs, CLI flags, defaults, constraints, or examples.",
-        },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path to associate the fact card with." },
+        prompt: { type: "string", description: "Exploration brief or question about the repository." },
+        doc: { type: "string", description: "Optional doc slug or repo-relative path to associate with the findings." },
       },
-      required: ["question"],
-    },
-    async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
-      const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : undefined;
-      const docArg = explicitDoc || focusedDoc;
-      const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
-      const slug = resolved?.slug ?? "workspace";
-      const targetPath = resolved?.entry.target ?? "";
-      const question = String(params.question ?? "").trim();
-      const effectiveConfig: ProserConfig =
-        paseoEnabled && config.investigator?.type !== "command"
-          ? { ...config, investigator: { ...config.investigator, type: "paseo" } }
-          : config;
-      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(effectiveConfig));
-      const card = await runInvestigator({
-        repoRoot,
-        docSlug: slug,
-        question,
-        config: effectiveConfig,
-        scan,
-        llm: getLlm(ctx),
-        exec: options?.execOverride,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
-        details: { factCard: card },
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "delegate_repo_task",
-    label: "Delegate Coding or Git Task",
-    description:
-      "Delegate an explicit user-requested coding, build, test, or git task to a coding subagent in this repository. Never use this for documentation prose edits.",
-    defaultActive: false,
-    parameters: {
-      type: "object",
-      properties: {
-        task: {
-          type: "string",
-          description: "Concrete coding, build, test, or git task requested by the user.",
-        },
-        doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
-      },
-      required: ["task"],
+      required: ["prompt"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
       const { repoRoot, config } = await resolveWorkspace(ctx);
       const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : undefined;
       const docArg = explicitDoc || focusedDoc;
       const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
-      const slug = resolved?.slug ?? "workspace";
-      const targetPath = resolved?.entry.target ?? "";
-      const task = String(params.task ?? "").trim();
-      const mergedPaseo = {
-        ...(config.paseo ?? {}),
-        ...(config.investigator?.paseo ?? {}),
-      };
-      if (mergedPaseo.provider?.toLowerCase() === "proser") {
-        return {
-          content: [
-            {
-              type: "text",
-              text: 'Configured coding subagent provider cannot be "proser". Configure a coding provider in .proser/config.json.',
-            },
-          ],
-          details: { error: "invalid_delegate_provider", provider: mergedPaseo.provider },
-        };
-      }
-      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
-      const { rawOutput } = await runPaseoDelegation({
+      const question = String(params.prompt ?? params.question ?? "").trim();
+      if (!question) throw new Error("exploration_agent requires a non-empty prompt.");
+      const scan = await runStaticScan(repoRoot, resolved?.entry.target ?? "", resolveStaticScanOptions(config));
+      const card = await runInvestigator({
         repoRoot,
-        question: task,
-        access: "write",
-        paseoConfig: mergedPaseo,
-        structuredFactCard: false,
-        commitSha: scan.gitHead,
+        docSlug: resolved?.slug ?? "workspace",
+        question,
+        config,
+        scan,
+        llm: getLlm(ctx),
         exec: options?.execOverride,
       });
       return {
-        content: [{ type: "text", text: rawOutput }],
-        details: { docSlug: slug, access: "write" },
+        content: [{ type: "text", text: card.answer }],
+        details: { factCard: card },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "coding_agent",
+    label: "Coding Agent",
+    description: "Delegate an explicit user-requested coding, build, test, or git task. Never use this for documentation prose edits.",
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Coding, build, test, or git task requested by the user." },
+        read_only: { type: "boolean", description: "Use read-only tools for this task." },
+        doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
+        provider: { type: "string", description: "Optional coding model provider." },
+        model: { type: "string", description: "Optional coding model." },
+        thinking: { type: "string", description: "Optional thinking level." },
+      },
+      required: ["task"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { repoRoot, config, codingAgentBackend } = await resolveWorkspace(ctx);
+      const task = String(params.task ?? "").trim();
+      if (!task) throw new Error("coding_agent requires a non-empty task.");
+      const docArg = (typeof params.doc === "string" ? params.doc.trim() : undefined) || focusedDoc;
+      const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
+      const access = params.read_only === true ? "read_only" : "write";
+      const override = (key: "provider" | "model" | "thinking") =>
+        typeof params[key] === "string" ? params[key].trim() : "";
+      const provider = override("provider");
+      const model = override("model");
+      const thinking = override("thinking");
+      try {
+        const { rawOutput } = await runCodingAgent({
+          repoRoot, config, access, backend: codingAgentBackend,
+          prompt: resolved ? `${task}\n\nRelated document: ${resolved.entry.target}` : task,
+          modelOverride: { ...(provider && { provider }), ...(model && { model }), ...(thinking && { thinking }) },
+          exec: options?.execOverride,
+        });
+        return {
+          content: [{ type: "text", text: rawOutput }],
+          details: { docSlug: resolved?.slug ?? "workspace", access, backend: codingAgentBackend },
+        };
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+          details: { error: "coding_agent_failed", backend: codingAgentBackend },
+        };
+      }
     },
   });
 
@@ -1989,11 +1965,7 @@ export function registerProserPiExtension(
         const state = (await loadState(repoRoot)).docs[slug];
         const classify = createDraftClassifier(ctx, signal);
         const fork = getFork(ctx, signal);
-        const writerConfig: ProserConfig =
-          target.paseoEnabled && config.investigator?.type !== "command"
-            ? { ...config, investigator: { ...config.investigator, type: "paseo" } }
-            : config;
-        const allowResearchTools = writerConfig.writer?.allowResearchTools !== false;
+        const allowResearchTools = config.writer?.allowResearchTools !== false;
         const writerModelLabel = config.roles.writer?.model
           ? `${config.roles.writer.provider ?? ""}/${config.roles.writer.model}`.replace(/^\//, "")
           : null;
@@ -2059,7 +2031,7 @@ export function registerProserPiExtension(
                 repoRoot,
                 docSlug: slug,
                 docConfig: entry,
-                config: writerConfig,
+                config,
                 llm,
                 peerDocs,
                 allowResearchTools,
@@ -2128,7 +2100,7 @@ export function registerProserPiExtension(
               repoRoot,
               docSlug: slug,
               docConfig: entry,
-              config: writerConfig,
+              config,
               llm,
               count: multiCount,
               blindToCurrentDoc: multiBlind,
@@ -2164,7 +2136,7 @@ export function registerProserPiExtension(
                 repoRoot,
                 docSlug: slug,
                 docConfig: entry,
-                config: writerConfig,
+                config,
                 llm,
                 peerDocs,
                 allowResearchTools,
@@ -2449,7 +2421,7 @@ export function registerProserPiExtension(
             repoRoot,
             docSlug: slug,
             docConfig: entry,
-            config: writerConfig,
+            config,
             llm,
             peerDocs,
             allowResearchTools,
@@ -3371,7 +3343,7 @@ export function registerProserPiExtension(
       focusedDoc = undefined;
       persistWorkspace(ctx);
       const { paseoEnabled } = await resolveWorkspace(ctx);
-      syncActiveTools(paseoEnabled);
+      syncActiveTools();
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
       ctx.ui?.notify?.(`Switched Proser workspace to ${resolved}`, "info");
     },
@@ -3409,7 +3381,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-paseo", {
-    description: "Toggle optional Paseo coding-agent delegation tool (/proser-paseo on|off)",
+    description: "Toggle the Paseo backend for coding_agent (/proser-paseo on|off)",
     async handler(args, ctx) {
       const clean = args.trim().toLowerCase();
       if (clean === "on" || clean === "true") {
@@ -3422,11 +3394,11 @@ export function registerProserPiExtension(
       }
       persistWorkspace(ctx);
       const { config, paseoEnabled } = await resolveWorkspace(ctx);
-      syncActiveTools(paseoEnabled);
+      syncActiveTools();
       const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
       ctx.ui?.notify?.(
-        `Paseo coding-agent delegation tool ${paseoEnabled ? "enabled" : "disabled"}.`,
+        `Paseo coding-agent backend ${paseoEnabled ? "enabled" : "disabled"}.`,
         "info",
       );
     },
@@ -3598,7 +3570,7 @@ export function registerProserPiExtension(
               .map((d) => `${d.path}(${d.surface}, turns:${d.writerTurnCount})`)
               .join(", ") + (docs.length > 6 ? `, +${docs.length - 6} more` : "");
       ctx.ui?.notify?.(
-        `Focus: ${focusLabel} | Docs: ${docSummary} | Paseo tool: ${paseoEnabled ? "on" : "off"}`,
+        `Focus: ${focusLabel} | Docs: ${docSummary} | Paseo backend: ${paseoEnabled ? "on" : "off"}`,
         "info",
       );
     },

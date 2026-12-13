@@ -74,6 +74,11 @@ export async function saveFactCards(
   );
 }
 
+export function createFactCard(question: string, answer: string, provenance: string[], commitSha: string | null): FactCard {
+  const id = question.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "fact";
+  return { id, question, answer, provenance, commitSha, updatedAt: new Date().toISOString() };
+}
+
 export async function upsertFactCard(
   repoRoot: string,
   docSlug: string,

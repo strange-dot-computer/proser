@@ -266,7 +266,7 @@ describe("Proser Pi tool_call intent guard", () => {
       gitMut.ctx,
     );
     expect(firstGit?.block).toBe(true);
-    expect(firstGit?.reason).toContain("delegate_repo_task");
+    expect(firstGit?.reason).toContain("coding_agent");
 
     const retryGit = await guard.evaluate(
       { toolName: "bash", input: { command: "git commit -m 'update docs'" } },

@@ -257,7 +257,7 @@ export async function runEditorialPlanner(params: {
             scan: params.scan,
             llm: params.llm,
           });
-          output = JSON.stringify(card, null, 2);
+          output = card.answer;
         } else {
           throw new Error(`Unknown or disabled planner tool: ${tc.name}`);
         }

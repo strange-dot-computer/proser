@@ -6,14 +6,9 @@ import type {
   ScanSnapshot,
 } from "../types.js";
 import { resolveRoleConfig } from "../workspace/config.js";
-import { upsertFactCard } from "../workspace/state.js";
+import { createFactCard, upsertFactCard } from "../workspace/state.js";
 import { buildResearcherPrompt } from "./prompts.js";
 import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
-import {
-  findTerminalToolCall,
-  SUBMIT_FACT_CARD_TOOL,
-  tryExtractJsonBlock,
-} from "./structured-output.js";
 
 const MAX_RESEARCH_STEPS = 8;
 
@@ -30,7 +25,7 @@ export async function runCodeResearcher(params: {
     {
       role: "user",
       content: [
-        `Question: ${params.question}`,
+        params.question,
         params.scan
           ? `Static scan context:\n${JSON.stringify(
               {
@@ -48,74 +43,28 @@ export async function runCodeResearcher(params: {
     },
   ];
 
-  const toFactCard = (parsed: {
-    id?: string;
-    question?: string;
-    answer?: string;
-    userFacingSnippet?: string;
-    provenance?: string[];
-  }): FactCard => ({
-    id:
-      parsed.id ||
-      params.question
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 40) ||
-      "fact",
-    question: parsed.question ?? params.question,
-    answer: parsed.answer ?? "",
-    ...(parsed.userFacingSnippet ? { userFacingSnippet: parsed.userFacingSnippet } : {}),
-    provenance: Array.isArray(parsed.provenance) ? parsed.provenance : [],
-    commitSha: params.scan?.gitHead ?? null,
-    updatedAt: new Date().toISOString(),
+  const inspected = new Set<string>();
+  const finish = async (text: string) => {
+    const answer = text.trim();
+    if (!answer) throw new Error("Built-in exploration completed without an assistant reply.");
+    const card = createFactCard(params.question, answer, [...inspected], params.scan?.gitHead ?? null);
+    await upsertFactCard(params.repoRoot, params.docSlug, card);
+    return card;
+  };
+
+  const complete = (tools?: typeof READ_ONLY_REPO_TOOLS) => params.llm.complete({
+    role: "researcher",
+    provider: roleCfg.provider,
+    model: roleCfg.model,
+    reasoning: roleCfg.reasoning,
+    systemPrompt: buildResearcherPrompt(),
+    messages,
+    tools,
   });
 
-  const researchTools = [...READ_ONLY_REPO_TOOLS, SUBMIT_FACT_CARD_TOOL];
-
   for (let step = 0; step < MAX_RESEARCH_STEPS; step++) {
-    const response = await params.llm.complete({
-      role: "researcher",
-      provider: roleCfg.provider,
-      model: roleCfg.model,
-      reasoning: roleCfg.reasoning,
-      systemPrompt: buildResearcherPrompt(),
-      messages,
-      tools: researchTools,
-    });
-
-    const submitted = findTerminalToolCall(response.toolCalls, SUBMIT_FACT_CARD_TOOL.name);
-    if (submitted) {
-      const card = toFactCard(submitted.arguments as {
-        id?: string;
-        question?: string;
-        answer?: string;
-        userFacingSnippet?: string;
-        provenance?: string[];
-      });
-      await upsertFactCard(params.repoRoot, params.docSlug, card);
-      return card;
-    }
-
-    if (response.toolCalls.length === 0) {
-      const parsed = tryExtractJsonBlock<{
-        id?: string;
-        question?: string;
-        answer: string;
-        userFacingSnippet?: string;
-        provenance?: string[];
-      }>(response.text);
-      if (parsed.ok) {
-        const card = toFactCard(parsed.value);
-        await upsertFactCard(params.repoRoot, params.docSlug, card);
-        return card;
-      }
-      messages.push(
-        { role: "assistant", content: response.text },
-        { role: "user", content: `Call \`${SUBMIT_FACT_CARD_TOOL.name}\` with your verified findings.` },
-      );
-      continue;
-    }
+    const response = await complete(READ_ONLY_REPO_TOOLS);
+    if (response.toolCalls.length === 0) return finish(response.text);
 
     messages.push({
       role: "assistant",
@@ -127,7 +76,7 @@ export async function runCodeResearcher(params: {
       let output: string;
       let isError = false;
       try {
-        output = await executeReadOnlyRepoTool(params.repoRoot, tc.name, tc.arguments);
+        output = await executeReadOnlyRepoTool(params.repoRoot, tc.name, tc.arguments, inspected);
       } catch (err: unknown) {
         output = `Error: ${err instanceof Error ? err.message : String(err)}`;
         isError = true;
@@ -142,42 +91,9 @@ export async function runCodeResearcher(params: {
     }
   }
 
-  // Step budget exhausted: force a final synthesis turn using only the terminal submit tool.
   messages.push({
     role: "user",
-    content: `Tool-call budget reached. Call \`${SUBMIT_FACT_CARD_TOOL.name}\` now based on the evidence you already inspected.`,
+    content: "Tool-call budget reached. Reply in Markdown based on the evidence you already inspected.",
   });
-  const finalResponse = await params.llm.complete({
-    role: "researcher",
-    provider: roleCfg.provider,
-    model: roleCfg.model,
-    reasoning: roleCfg.reasoning,
-    systemPrompt: buildResearcherPrompt(),
-    messages,
-    tools: [SUBMIT_FACT_CARD_TOOL],
-  });
-  const finalSubmitted = findTerminalToolCall(finalResponse.toolCalls, SUBMIT_FACT_CARD_TOOL.name);
-  const parsed = finalSubmitted
-    ? (finalSubmitted.arguments as {
-        id?: string;
-        question?: string;
-        answer?: string;
-        userFacingSnippet?: string;
-        provenance?: string[];
-      })
-    : (() => {
-        const res = tryExtractJsonBlock<{
-          id?: string;
-          question?: string;
-          answer: string;
-          userFacingSnippet?: string;
-          provenance?: string[];
-        }>(finalResponse.text);
-        if (!res.ok) throw res.error;
-        return res.value;
-      })();
-
-  const card = toFactCard(parsed);
-  await upsertFactCard(params.repoRoot, params.docSlug, card);
-  return card;
+  return finish((await complete()).text);
 }

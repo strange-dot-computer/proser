@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { critiqueDocument } from "../src/engine/revise.js";
 import { runEditorialCritic, runPairwiseReviewer } from "../src/roles/critic.js";
-import { runInvestigator, runPaseoDelegation, type CommandExecutor } from "../src/roles/investigator.js";
+import { runInvestigator, runPaseoDelegation, runPiDelegation, type CommandExecutor } from "../src/roles/investigator.js";
 import type {
   LlmClient,
   LlmRequest,
@@ -36,8 +36,8 @@ afterEach(async () => {
   }
 });
 
-describe("pluggable coding-agent investigator (Paseo & command)", () => {
-  it("delegates read-only codebase investigation to paseo run with structured output schema and persists fact card", async () => {
+describe("pluggable coding-agent investigator", () => {
+  it("delegates read-only exploration to Paseo and persists its Markdown", async () => {
     const repo = await makeTempRepo();
     const cfg = await loadConfig(repo);
     cfg.investigator = {
@@ -62,13 +62,7 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
       capturedCmd = cmd;
       capturedArgs = args;
       return {
-        stdout: JSON.stringify({
-          id: "auth-mode-none",
-          question: "Does AUTH_MODE=none disable tokens?",
-          answer: "Yes, AUTH_MODE=none starts without TOKENS.",
-          userFacingSnippet: "docker run -e AUTH_MODE=none ...",
-          provenance: ["src/server.ts"],
-        }),
+        stdout: JSON.stringify({ agentId: "agent", status: "completed", output: "**Yes.** AUTH_MODE=none starts without TOKENS." }),
         stderr: "",
       };
     };
@@ -98,19 +92,19 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
     expect(capturedArgs).toContain("wks_demo");
     expect(capturedArgs).toContain("--wait-timeout");
     expect(capturedArgs).toContain("2m");
-    expect(capturedArgs).toContain("--output-schema");
+    expect(capturedArgs).not.toContain("--output-schema");
     expect(capturedArgs).toContain("--json");
 
-    expect(card.id).toBe("auth-mode-none");
+    expect(card.id).toBe("does-auth-mode-none-disable-tokens");
     expect(card.answer).toContain("AUTH_MODE=none");
     const saved = await loadFactCards(repo, "readme");
     expect(saved).toHaveLength(1);
-    expect(saved[0].provenance).toEqual(["src/server.ts"]);
+    expect(saved[0].answer).toBe("**Yes.** AUTH_MODE=none starts without TOKENS.");
   });
 
   it("discovers and caches a coding provider and recovers the final reply from Paseo logs", async () => {
     const repo = await makeTempRepo();
-    const reply = JSON.stringify({ id: "port", answer: "Listens on 8080.", provenance: ["src/server.ts"] });
+    const reply = "Listens on 8080. See `src/server.ts`.";
     const calls: string[][] = [];
     const exec: CommandExecutor = async (command, args, { cwd }) => {
       expect(cwd).toBe(repo);
@@ -146,7 +140,7 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
     const delegation = await runPaseoDelegation({
       repoRoot: repo, question: "Default port?", paseoConfig: config.investigator.paseo, exec,
     });
-    expect(card.answer).toBe("Listens on 8080.");
+    expect(card.answer).toBe(reply);
     expect(delegation.rawOutput).toBe(reply);
     expect(calls.filter(([cmd]) => cmd === "provider")).toHaveLength(1);
     expect(calls[1]).toContain("--cwd");
@@ -154,6 +148,83 @@ describe("pluggable coding-agent investigator (Paseo & command)", () => {
     expect(calls[1]).toContain("claude");
     expect(calls[1].at(-1)).toContain(`[workspace: ${repo} @ feat/docs]`);
     expect(calls[2]).toEqual(["logs", "agent-1", "--json", "--filter", "assistant_message", "--host", "example.test:7777"]);
+  });
+
+  it("runs regular Pi and extracts only the final assistant text from exploration events", async () => {
+    const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    config.investigator = { provider: "anthropic", model: "sonnet", thinking: "low" };
+    const prompt = "How does startup work?\nWhich environment variables change it?";
+    const stdout = [
+      { type: "session", id: "standalone" },
+      { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Looking." }] } },
+      { type: "tool_execution_start", toolName: "read", toolCallId: "1", args: { path: "./server.ts" } },
+      { type: "tool_execution_end", toolName: "read", toolCallId: "1", isError: false },
+      { type: "message_end", message: { role: "toolResult", content: "Raw source" } },
+      { type: "agent_end", messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "Private" },
+        { type: "text", text: "## Startup\n\nUses `PORT`." }] }] },
+    ].map((event) => JSON.stringify(event)).join("\n");
+    const card = await runInvestigator({
+      repoRoot: repo, docSlug: "readme", question: prompt, config, scan: null,
+      async exec(command, args, { cwd }) {
+        expect(command).toBe("pi");
+        expect(cwd).toBe(repo);
+        expect(args.slice(0, 4)).toEqual(["--print", "--no-session", "--mode", "json"]);
+        expect(args.slice(args.indexOf("--tools"), args.indexOf("--tools") + 2)).toEqual(["--tools", "read,grep,find,ls"]);
+        expect(args[args.indexOf("--exclude-tools") + 1]).toContain("mcp__*");
+        expect(args).toEqual(expect.arrayContaining(["--provider", "anthropic", "--model", "sonnet", "--thinking", "low"]));
+        for (const flag of ["--no-extensions", "--no-skills", "--no-context-files", "--no-mcp", "-e"]) expect(args).not.toContain(flag);
+        expect(args.at(-1)).toContain(prompt);
+        return { stdout, stderr: "" };
+      },
+    });
+    expect(card).toMatchObject({ question: prompt, answer: "## Startup\n\nUses `PORT`.", provenance: ["server.ts"] });
+    expect(await loadFactCards(repo, "readme")).toEqual([card]);
+  });
+
+  it.each([
+    ['{"type":"result","output":{"role":"assistant","content":[{"type":"text","text":"**Done.**"}]}}', "**Done.**"],
+    ["**Done.**", "**Done.**"],
+    ['{"answer":"This is part of the reply"}', '{"answer":"This is part of the reply"}'],
+  ])("keeps plain write replies and unwraps Pi envelopes", async (stdout, expected) => {
+    const result = await runPiDelegation({
+      repoRoot: await makeTempRepo(), prompt: "Run tests.", access: "write",
+      async exec(command, args) {
+        expect(command).toBe("pi");
+        expect(args).toEqual(["--print", "--no-session", "--mode", "json", "--", expect.stringContaining("Run tests.")]);
+        return { stdout, stderr: "" };
+      },
+    });
+    expect(result.rawOutput).toBe(expected);
+  });
+
+  it("falls back to a built-in Markdown explorer only when Pi is missing and tracks successful reads", async () => {
+    const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    await writeFile(path.join(repo, "server.ts"), "export const port = 8080;\n");
+    let calls = 0;
+    const params = {
+      repoRoot: repo, docSlug: "readme", question: "Default port?", config, scan: null,
+      llm: { async complete(request: LlmRequest): Promise<LlmResponse> {
+        expect(request.tools?.map(({ name }) => name)).toEqual(["read_file", "glob_files", "grep_files"]);
+        if (calls++ === 0) return {
+          text: "", stopReason: "toolUse", toolCalls: [
+            { name: "read_file", id: "read", arguments: { path: "./server.ts" } },
+            { name: "read_file", id: "missing", arguments: { path: "missing.ts" } },
+          ],
+        };
+        expect(request.messages.find((message) => message.role === "toolResult")?.content).toContain("port = 8080");
+        return { text: "**Default:** 8080.", toolCalls: [], stopReason: "stop" };
+      } },
+    };
+    const card = await runInvestigator({ ...params, async exec() {
+      throw Object.assign(new Error("spawn pi ENOENT"), { code: "ENOENT" });
+    } });
+    expect(card).toMatchObject({ id: "default-port", answer: "**Default:** 8080.", provenance: ["server.ts"] });
+    expect(await loadFactCards(repo, "readme")).toEqual([card]);
+    await expect(runInvestigator({ ...params, async exec() { throw new Error("Pi authentication failed"); } }))
+      .rejects.toThrow("Pi authentication failed");
+    expect(calls).toBe(2);
   });
 
   it("supports custom command investigator templates", async () => {

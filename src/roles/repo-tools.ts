@@ -89,11 +89,13 @@ export async function executeReadOnlyRepoTool(
   repoRoot: string,
   toolName: string,
   args: Record<string, unknown>,
+  inspected?: Set<string>,
 ): Promise<string> {
   if (toolName === "read_file") {
     const relPath = String(args.path ?? "");
     const absPath = resolveSafePath(repoRoot, relPath);
     const content = await readFile(absPath, "utf8");
+    inspected?.add(path.relative(path.resolve(repoRoot), absPath).split(path.sep).join("/"));
     const lines = content.split("\n");
     const start = Math.max(1, Number(args.startLine ?? 1));
     const end = Math.min(lines.length, Number(args.endLine ?? start + 199));
@@ -147,6 +149,7 @@ export async function executeReadOnlyRepoTool(
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i++) {
         if (regex.test(lines[i])) {
+          inspected?.add(rel);
           matches.push(`${rel}:${i + 1}: ${lines[i].slice(0, 180)}`);
           if (matches.length >= 40) break;
         }

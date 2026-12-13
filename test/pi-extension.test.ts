@@ -183,7 +183,7 @@ describe("Proser interactive Pi extension", () => {
     expect(await readFile(path.join(root, "README.md"), "utf8")).toContain("Initial text.");
   });
 
-  it("replaces coding-agent system prompt with conversational Editorial prompt, gates optional Paseo tool, and dispatches Writer on demand", async () => {
+  it("replaces coding-agent system prompt with conversational Editorial prompt, keeps coding_agent active, and dispatches Writer on demand", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();
 
@@ -223,7 +223,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("set_workspace");
     expect(h.getActiveTools()).toContain("draft_doc");
     expect(h.getActiveTools()).toContain("critique_doc");
-    expect(h.getActiveTools()).not.toContain("delegate_repo_task");
+    expect(h.getActiveTools()).toContain("coding_agent");
     expect(h.tools.has("proser_delegate_paseo")).toBe(false);
 
     // tool_call hook allows edit on .proser/ plans/guides, blocks target prose & protected .proser/ state
@@ -257,7 +257,7 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).not.toContain("CODING AGENT PROMPT");
 
     await h.commands.get("proser-paseo").handler("on", ctx);
-    expect(h.getActiveTools()).toContain("delegate_repo_task");
+    expect(h.getActiveTools()).toContain("coding_agent");
 
     const writerTool = h.tools.get("draft_doc");
     const writeRes = await writerTool.execute(
@@ -337,7 +337,7 @@ describe("Proser interactive Pi extension", () => {
     expect(requests.map((req) => req.role)).toEqual(["writer", "critic", "writer"]);
     expect((requests[0].tools ?? []).map((t) => t.name)).toEqual([
       "read_doc",
-      "investigate_code",
+      "exploration_agent",
       "submit_draft_options",
     ]);
     expect(requests[1].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
@@ -350,10 +350,13 @@ describe("Proser interactive Pi extension", () => {
     expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
   });
 
-  it("allows Writer unlimited read_doc calls and caps investigate_code at 3 calls, and skips redundant post-pairwise critic", async () => {
+  it("allows Writer unlimited read_doc calls and caps exploration_agent at 3 calls, and skips redundant post-pairwise critic", async () => {
     const repo = await makeTempRepo();
     await writeFile(path.join(repo, "peer1.md"), "# Peer 1\n\nPEER_ONE_DETAIL.\n", "utf8");
     await writeFile(path.join(repo, "peer2.md"), "# Peer 2\n\nPEER_TWO_DETAIL.\n", "utf8");
+    const config = await loadConfig(repo);
+    config.investigator = { type: "pi-ai" };
+    await saveConfig(repo, config);
     const h = createHarness();
     const calls: LlmRequest[] = [];
     let writerStep = 0;
@@ -365,15 +368,7 @@ describe("Proser interactive Pi extension", () => {
         async complete(req): Promise<LlmResponse> {
           calls.push(req);
           if (req.role === "researcher") {
-            return {
-              text: "",
-              toolCalls: [{
-                id: "sub-fact",
-                name: "submit_fact_card",
-                arguments: { id: "f1", question: "q", answer: "Verified fact.", provenance: ["src/index.ts"] },
-              }],
-              stopReason: "toolUse",
-            };
+            return { text: "**Verified fact.**", toolCalls: [], stopReason: "stop" };
           }
           if (req.role === "writer") {
             writerStep++;
@@ -383,10 +378,10 @@ describe("Proser interactive Pi extension", () => {
                 toolCalls: [
                   { id: "r1", name: "read_doc", arguments: { path: "peer1.md" } },
                   { id: "r2", name: "read_doc", arguments: { path: "peer2.md" } },
-                  { id: "i1", name: "investigate_code", arguments: { question: "Q1" } },
-                  { id: "i2", name: "investigate_code", arguments: { question: "Q2" } },
-                  { id: "i3", name: "investigate_code", arguments: { question: "Q3" } },
-                  { id: "i4", name: "investigate_code", arguments: { question: "Q4 over cap" } },
+                  { id: "i1", name: "exploration_agent", arguments: { prompt: "Q1" } },
+                  { id: "i2", name: "exploration_agent", arguments: { prompt: "Q2" } },
+                  { id: "i3", name: "exploration_agent", arguments: { prompt: "Q3" } },
+                  { id: "i4", name: "exploration_agent", arguments: { prompt: "Q4 over cap" } },
                 ],
                 stopReason: "toolUse",
               };
@@ -440,13 +435,14 @@ describe("Proser interactive Pi extension", () => {
       steer_prompt: "Write a grounded README.",
     }, undefined, undefined, ctx);
 
-    // Second writer turn saw both peer docs and the 4th investigate_code call hit the 3-call cap
+    // Second writer turn saw both peer docs and the 4th exploration_agent call hit the 3-call cap
     const writerFollowUp = calls.filter((c) => c.role === "writer")[1];
     const toolResults = writerFollowUp.messages.filter((m) => m.role === "toolResult");
     expect(toolResults.some((m) => m.content.includes("PEER_ONE_DETAIL"))).toBe(true);
     expect(toolResults.some((m) => m.content.includes("PEER_TWO_DETAIL"))).toBe(true);
-    expect(toolResults.filter((m) => m.toolName === "investigate_code" && !m.isError)).toHaveLength(3);
-    expect(toolResults.filter((m) => m.toolName === "investigate_code" && m.isError)).toHaveLength(1);
+    expect(toolResults.filter((m) => m.toolName === "exploration_agent" && !m.isError).map((m) => m.content))
+      .toEqual(Array(3).fill("**Verified fact.**"));
+    expect(toolResults.filter((m) => m.toolName === "exploration_agent" && m.isError)).toHaveLength(1);
 
     // Exactly 2 critic calls (the forward + swapped pairwise passes); no redundant 3rd single-draft critic
     expect(calls.filter((c) => c.role === "critic")).toHaveLength(2);
@@ -735,16 +731,7 @@ describe("Proser interactive Pi extension", () => {
           return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
         }
         if (req.role === "researcher") {
-          return {
-            text: JSON.stringify({
-              question: "What ports does the server listen on?",
-              answer: "Port 8080 by default.",
-              evidence: ["src/server.ts"],
-              confidence: "high",
-            }),
-            toolCalls: [],
-            stopReason: "stop",
-          };
+          return { text: "**Port 8080** is the default.", toolCalls: [], stopReason: "stop" };
         }
         if (req.systemPrompt.includes("SURFACE_QUICKSTART_TOKEN")) {
           return {
@@ -761,6 +748,9 @@ describe("Proser interactive Pi extension", () => {
       },
     };
 
+    const config = await loadConfig(repo);
+    config.investigator = { type: "pi-ai" };
+    await saveConfig(repo, config);
     const h = createHarness();
     registerProserPiExtension(h.fakePi, {
       defaultRepoRoot: repo,
@@ -801,9 +791,9 @@ describe("Proser interactive Pi extension", () => {
     expect(unfocusedRead.content[0].text).toContain("docs/getting-started.md");
 
     // Workspace-wide code investigation works without specifying a doc
-    const invRes = await h.tools.get("investigate_code").execute(
+    const invRes = await h.tools.get("exploration_agent").execute(
       "tc-inv",
-      { question: "What ports does the server listen on?" },
+      { prompt: "What ports does the server listen on?" },
       undefined,
       undefined,
       ctx,
@@ -850,8 +840,54 @@ describe("Proser interactive Pi extension", () => {
     ).toBe(true);
   });
 
+  it("runs coding and exploration through standalone Pi when Paseo is off", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    const calls: string[][] = [];
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo, enablePaseo: false,
+      async execOverride(command, args, { cwd }) {
+        expect(cwd).toBe(repo);
+        if (command === "git") return { stdout: "feat/docs", stderr: "" };
+        expect(command).toBe("pi");
+        calls.push(args);
+        const text = args.includes("--tools") ? "**Facts** from the checkout." : "**Tests passed.**";
+        return { stdout: JSON.stringify({ lastMessage: { role: "assistant", content: [{ type: "text", text }] } }), stderr: "" };
+      },
+    });
+    const ctx = h.makeCtx(repo);
+    await h.handlers.get("session_start")![0]({}, ctx);
+    const turn = await h.handlers.get("before_agent_start")![0]({}, ctx);
+    expect(turn.message.content).toContain("codingAgentBackend: pi");
+    expect(h.getActiveTools()).toEqual(expect.arrayContaining(["coding_agent", "exploration_agent"]));
+    const coding = h.tools.get("coding_agent");
+    const write = await coding.execute("code", {
+      task: "Run the tests.", doc: "README.md", provider: "anthropic", model: "sonnet", thinking: "high",
+    }, undefined, undefined, ctx);
+    expect(write).toMatchObject({
+      content: [{ type: "text", text: "**Tests passed.**" }],
+      details: { backend: "pi", access: "write", docSlug: "readme" },
+    });
+    expect(calls[0]).toEqual(expect.arrayContaining(["--provider", "anthropic", "--model", "sonnet", "--thinking", "high"]));
+    expect(calls[0]).not.toContain("--tools");
+
+    const read = await coding.execute("readonly", { task: "Read package.json.", read_only: true }, undefined, undefined, ctx);
+    expect(read.details).toMatchObject({ access: "read_only" });
+    const prompt = "Map the startup path.\nWhich settings does it read?";
+    const explore = await h.tools.get("exploration_agent").execute("explore", { prompt }, undefined, undefined, ctx);
+    expect(explore.content[0].text).toBe("**Facts** from the checkout.");
+    expect(explore.details.factCard.question).toBe(prompt);
+    expect(calls.slice(1).map((args) => args[args.indexOf("--tools") + 1])).toEqual(["read,grep,find,ls", "read,grep,find,ls"]);
+    const blocked = await coding.execute("self", { task: "Run the tests.", provider: "proser" }, undefined, undefined, ctx);
+    expect(blocked.content[0].text).toContain("delegate to itself");
+    expect(calls).toHaveLength(3);
+  });
+
   it("exposes read-only markdown git diff and interactive read_only/write Paseo delegation", async () => {
     const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    config.investigator = { type: "paseo" };
+    await saveConfig(repo, config);
     const calls: Array<{ command: string; args: string[] }> = [];
 
     const fakeExec = async (command: string, args: string[]) => {
@@ -869,17 +905,8 @@ describe("Proser interactive Pi extension", () => {
         return { stdout: JSON.stringify([{ provider: "codex", enabled: "Enabled" }]), stderr: "" };
       }
       if (command === "paseo") {
-        const hasSchema = args.includes("--output-schema");
-        if (hasSchema) {
-          return {
-            stdout: JSON.stringify({
-              id: "port-check",
-              question: "Default port?",
-              answer: "Listens on 8080.",
-              provenance: ["src/server.ts"],
-            }),
-            stderr: "",
-          };
+        if (args.at(-1)?.includes("Check default port")) {
+          return { stdout: "**Listens on 8080.**", stderr: "" };
         }
         return {
           stdout: "Committed README.md as abc1234 on feat/docs-refresh.",
@@ -905,7 +932,7 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(beforeOut.systemPrompt).toContain("doc_diff");
-    expect(beforeOut.systemPrompt).toContain("delegate_repo_task");
+    expect(beforeOut.systemPrompt).toContain("coding_agent");
     expect(beforeOut.systemPrompt).not.toContain("proser_delegate_paseo");
 
     // Read-only git diff scopes to markdown docs
@@ -931,21 +958,21 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(nonMdDiff.content[0].text).toContain("markdown");
 
-    // Built-in codebase investigation routes through Paseo automatically when enabled
-    const roRes = await h.tools.get("investigate_code").execute(
+    // An explicitly configured Paseo explorer returns Markdown.
+    const roRes = await h.tools.get("exploration_agent").execute(
       "tc-ro",
-      { question: "Check default port" },
+      { prompt: "Check default port" },
       undefined,
       undefined,
       ctx,
     );
-    expect(roRes.content[0].text).toContain("Listens on 8080.");
+    expect(roRes.content[0].text).toBe("**Listens on 8080.**");
     const roCall = calls.find((c) => c.command === "paseo" && c.args[0] === "run");
-    expect(roCall?.args).toContain("--output-schema");
+    expect(roCall?.args).not.toContain("--output-schema");
     expect(roCall?.args.at(-1)).toContain("Do not edit, create, or delete files");
 
     // Repository task delegation omits --output-schema and runs write/git tasks without exposing Paseo params
-    const writeRes = await h.tools.get("delegate_repo_task").execute(
+    const writeRes = await h.tools.get("coding_agent").execute(
       "tc-write",
       { task: "Commit README.md on the current branch" },
       undefined,
@@ -1110,7 +1137,7 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).toContain("set_workspace");
     expect(beforeOut.message.content).toContain("google-ai-ultra/gemini-4-hydrogen");
     expect(beforeOut.message.content).toContain("google-ai-ultra/gemini-4-neon");
-    expect(beforeOut.systemPrompt).toContain("investigate_code");
+    expect(beforeOut.systemPrompt).toContain("exploration_agent");
     expect(beforeOut.systemPrompt).not.toContain("AGENTS.md");
     expect(beforeOut.systemPrompt).not.toMatch(/\bSTE\b/);
 
@@ -1140,7 +1167,7 @@ describe("Proser interactive Pi extension", () => {
       message: { role: "toolResult", toolName: "set_workspace", details: okSwitch.details },
     });
     await h.handlers.get("session_start")![0]({}, ctx);
-    expect(h.getActiveTools()).not.toContain("delegate_repo_task");
+    expect(h.getActiveTools()).toContain("coding_agent");
 
     await h.commands.get("proser-doc").handler("README.md", ctx);
     const reloaded = createHarness();
@@ -1151,7 +1178,7 @@ describe("Proser interactive Pi extension", () => {
       execOverride: fakeExec,
     });
     await reloaded.handlers.get("session_start")![0]({}, ctx);
-    expect(reloaded.getActiveTools()).not.toContain("delegate_repo_task");
+    expect(reloaded.getActiveTools()).toContain("coding_agent");
     const prompt = await reloaded.handlers.get("before_agent_start")![0]({}, ctx);
     expect(prompt.message.content).toContain(`Native Pi tools run from ${rootRepo}`);
     const brief = await reloaded.tools.get("write_plan").execute(
@@ -1206,8 +1233,9 @@ describe("Proser interactive Pi extension", () => {
     // Repository task delegation reads configured Paseo settings and refuses self-delegation to proser
     const cfgSelf = await loadConfig(worktreeDir);
     cfgSelf.paseo = { enabled: true, provider: "proser" };
+    await h.commands.get("proser-paseo").handler("on", ctx);
     await saveConfig(worktreeDir, cfgSelf);
-    const selfDelegate = await h.tools.get("delegate_repo_task").execute(
+    const selfDelegate = await h.tools.get("coding_agent").execute(
       "tc-self",
       { task: "Check git status" },
       undefined,
@@ -1218,7 +1246,7 @@ describe("Proser interactive Pi extension", () => {
 
     cfgSelf.paseo = { enabled: true, provider: "codex", model: "gpt-5.4", thinking: "high" };
     await saveConfig(worktreeDir, cfgSelf);
-    await h.tools.get("delegate_repo_task").execute(
+    await h.tools.get("coding_agent").execute(
       "tc-paseo-model",
       { task: "Commit docs" },
       undefined,

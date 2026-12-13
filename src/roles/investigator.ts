@@ -5,12 +5,12 @@ import { promisify } from "node:util";
 import type {
   FactCard,
   LlmClient,
+  PiDelegationModel,
   ProserConfig,
   ProserPaseoConfig,
   ScanSnapshot,
 } from "../types.js";
-import { upsertFactCard } from "../workspace/state.js";
-import { extractJsonBlock } from "./prompts.js";
+import { createFactCard, upsertFactCard } from "../workspace/state.js";
 import { runCodeResearcher } from "./researcher.js";
 
 const execFileAsync = promisify(execFile);
@@ -35,36 +35,16 @@ const defaultExec: CommandExecutor = async (command, args, options) => {
   };
 };
 
-const FACT_CARD_OUTPUT_SCHEMA = JSON.stringify({
-  type: "object",
-  properties: {
-    id: { type: "string" },
-    question: { type: "string" },
-    answer: { type: "string" },
-    userFacingSnippet: { type: "string" },
-    provenance: { type: "array", items: { type: "string" } },
-  },
-  required: ["id", "question", "answer", "provenance"],
-});
+export type DelegationAccess = "read_only" | "write";
 
-export type PaseoDelegationAccess = "read_only" | "write";
-
-function buildReadOnlyInvestigationPrompt(question: string): string {
-  return [
-    "You are a read-only codebase researcher answering a factual question about this repository.",
+function delegationPrompt(task: string, access: DelegationAccess): string {
+  if (access === "read_only") return [
+    "Explore this repository and report your verified findings in Markdown.",
     "Do not edit, create, or delete files, and do not run mutating git commands.",
-    "Inspect the relevant source files, tests, configs, and docs to give an accurate, concrete answer covering observable behavior, exact commands, flags, environment variables, defaults, exports, and constraints.",
-    "Include a minimal runnable code or command snippet in `userFacingSnippet` whenever it clarifies the answer, and list every inspected file path in `provenance`.",
-    "Focus on user-visible behavior and real technical constraints unless the question explicitly asks about internal implementation details.",
+    "Include relevant file paths and runnable examples where they clarify the answer.",
     "",
-    `Question: ${question}`,
-    "",
-    "Return ONLY a valid JSON object matching:",
-    '{"id":"kebab-case-id","question":"<question>","answer":"<concise factual summary>","userFacingSnippet":"<optional minimal runnable snippet>","provenance":["relative/path.ts"]}',
+    task,
   ].join("\n");
-}
-
-function buildWriteDelegationPrompt(task: string): string {
   return [
     "Complete the requested coding, build, test, or git task in this repository.",
     "Scope your changes strictly to the requested task, and do not rewrite documentation prose unless the task explicitly asks for it.",
@@ -75,96 +55,18 @@ function buildWriteDelegationPrompt(task: string): string {
   ].join("\n");
 }
 
-function makeSlugId(question: string): string {
-  return (
-    question
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48) || "fact"
-  );
+function assertCodingProvider({ provider, model }: PiDelegationModel): void {
+  if (provider?.trim().split("/")[0].toLowerCase() === "proser" || /^proser\//i.test(model?.trim() ?? "")) {
+    throw new Error('Choose a coding provider for delegation. The "proser" provider would delegate to itself.');
+  }
 }
 
-function parseFactCardFromText(
-  rawText: string,
-  question: string,
-  commitSha: string | null,
-): FactCard {
-  const trimmed = rawText.trim();
-
-  // Paseo --json may wrap the final message inside an envelope object (e.g. { output, result, response, message }).
-  const candidates: string[] = [trimmed];
-  try {
-    const outer = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof outer.answer === "string" && typeof outer.id === "string") {
-      return {
-        id: outer.id,
-        question: typeof outer.question === "string" ? outer.question : question,
-        answer: outer.answer,
-        ...(typeof outer.userFacingSnippet === "string" && outer.userFacingSnippet
-          ? { userFacingSnippet: outer.userFacingSnippet }
-          : {}),
-        provenance: Array.isArray(outer.provenance)
-          ? outer.provenance.map(String)
-          : [],
-        commitSha,
-        updatedAt: new Date().toISOString(),
-      };
-    }
-    for (const key of ["output", "result", "response", "text", "lastMessage", "message"]) {
-      const val = outer[key];
-      if (typeof val === "string" && val.trim()) {
-        candidates.unshift(val.trim());
-      } else if (val && typeof val === "object") {
-        const obj = val as Record<string, unknown>;
-        if (typeof obj.answer === "string") {
-          candidates.unshift(JSON.stringify(obj));
-        } else if (typeof obj.content === "string") {
-          candidates.unshift(obj.content);
-        }
-      }
-    }
-  } catch {
-    // Plain text or markdown-fenced JSON
-  }
-
-  for (const candidate of candidates) {
-    try {
-      const parsed = extractJsonBlock<{
-        id?: string;
-        question?: string;
-        answer?: string;
-        userFacingSnippet?: string;
-        provenance?: string[];
-      }>(candidate);
-      if (parsed && typeof parsed.answer === "string" && parsed.answer.trim()) {
-        return {
-          id: parsed.id?.trim() || makeSlugId(question),
-          question: parsed.question?.trim() || question,
-          answer: parsed.answer.trim(),
-          ...(parsed.userFacingSnippet?.trim()
-            ? { userFacingSnippet: parsed.userFacingSnippet.trim() }
-            : {}),
-          provenance: Array.isArray(parsed.provenance)
-            ? parsed.provenance.map(String)
-            : [],
-          commitSha,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-
-  return {
-    id: makeSlugId(question),
-    question,
-    answer: candidates[0] || "(no response from coding agent investigator)",
-    provenance: [],
-    commitSha,
-    updatedAt: new Date().toISOString(),
-  };
+function modelArgs({ provider, model, thinking }: PiDelegationModel): string[] {
+  return [
+    ...(provider ? ["--provider", provider] : []),
+    ...(model ? ["--model", model] : []),
+    ...(thinking ? ["--thinking", thinking] : []),
+  ];
 }
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
@@ -219,40 +121,107 @@ function discoverPaseoProvider(
   return discovery;
 }
 
-function readPaseoResponse(envelope: Record<string, unknown>): string | undefined {
-  for (const key of ["output", "result", "response", "text", "lastMessage", "message"]) {
-    const value = envelope[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-    if (value && typeof value === "object") {
-      const message = value as Record<string, unknown>;
-      if (typeof message.answer === "string") return JSON.stringify(message);
-      for (const content of [message.content, message.text]) {
-        if (typeof content === "string" && content.trim()) return content.trim();
+function messageText(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() || undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const message = value as Record<string, unknown>;
+  if (message.role !== undefined && message.role !== "assistant") return undefined;
+  if (Array.isArray(message.content)) {
+    const text = message.content.flatMap((part) =>
+      part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n").trim();
+    return text || undefined;
+  }
+  return messageText(message.content) ?? messageText(message.text);
+}
+
+function envelopeText(envelope: Record<string, unknown>): string | undefined {
+  for (const key of ["output", "result", "response", "lastMessage", "message", "text"]) {
+    const text = messageText(envelope[key]);
+    if (text) return text;
+  }
+  return messageText(envelope);
+}
+
+function parsePiOutput(stdout: string, repoRoot: string): { rawOutput: string; provenance: string[] } {
+  const whole = jsonObject(stdout);
+  const events = whole ? [whole] : stdout.split(/\r?\n/).map(jsonObject).filter((event) => event !== undefined);
+  const reads = new Map<unknown, string>();
+  const provenance = new Set<string>();
+  let rawOutput: string | undefined;
+  let isEventStream = false;
+  for (const event of events) {
+    if (typeof event.type === "string" && /^(?:session$|agent_|turn_|message_|tool_execution_)/.test(event.type)) {
+      isEventStream = true;
+    }
+    if (event.type === "tool_execution_start" && event.toolName === "read") {
+      const args = event.args as { path?: unknown } | undefined;
+      if (typeof args?.path === "string") reads.set(event.toolCallId, args.path);
+    } else if (event.type === "tool_execution_end" && event.isError === false) {
+      const file = reads.get(event.toolCallId);
+      if (file) {
+        const relative = path.relative(repoRoot, path.resolve(repoRoot, file));
+        if (relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+          provenance.add(relative.split(path.sep).join("/"));
+        }
       }
     }
+
+    const messages = event.type === "message_end" ? [event.message]
+      : Array.isArray(event.messages) ? event.messages : [];
+    for (const message of messages) {
+      if (message?.role !== "assistant") continue;
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        throw new Error(message.errorMessage || `Pi delegation ${message.stopReason}.`);
+      }
+      if (message.stopReason !== "toolUse") rawOutput = messageText(message);
+    }
+    if (whole && !["message_end", "agent_end"].includes(String(event.type))) {
+      rawOutput = envelopeText(event) ?? rawOutput;
+    }
   }
-  return undefined;
+  return { rawOutput: requireReply(rawOutput ?? (isEventStream ? "" : stdout), "Pi"), provenance: [...provenance] };
+}
+
+function requireReply(text: string, backend: string): string {
+  const reply = text.trim();
+  if (!reply) throw new Error(`${backend} delegation completed without an assistant reply.`);
+  return reply;
+}
+
+export async function runPiDelegation(params: PiDelegationModel & {
+  repoRoot: string;
+  prompt: string;
+  access: DelegationAccess;
+  exec?: CommandExecutor;
+}): Promise<{ rawOutput: string; provenance: string[] }> {
+  assertCodingProvider(params);
+  const repoRoot = path.resolve(params.repoRoot);
+  const args = ["--print", "--no-session", "--mode", "json"];
+  if (params.access === "read_only") {
+    // Pi keeps MCP tools active by default even with a built-in tool allowlist.
+    args.push("--tools", "read,grep,find,ls", "--exclude-tools",
+      "mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
+  }
+  args.push(...modelArgs(params), "--", delegationPrompt(params.prompt, params.access));
+  const { stdout } = await (params.exec ?? defaultExec)("pi", args, { cwd: repoRoot });
+  return parsePiOutput(stdout, repoRoot);
 }
 
 export async function runPaseoDelegation(params: {
   repoRoot: string;
   question: string;
-  access?: PaseoDelegationAccess;
+  access?: DelegationAccess;
   title?: string;
   paseoConfig?: ProserPaseoConfig;
-  structuredFactCard?: boolean;
-  commitSha?: string | null;
   exec?: CommandExecutor;
-}): Promise<{ rawOutput: string; factCard: FactCard; access: PaseoDelegationAccess }> {
+}): Promise<{ rawOutput: string }> {
   const exec = params.exec ?? defaultExec;
   const cfg = params.paseoConfig ?? {};
   const repoRoot = path.resolve(params.repoRoot);
   const cwd = { cwd: repoRoot };
   const hostArgs = cfg.host ? ["--host", cfg.host] : [];
   const provider = cfg.provider?.trim() || (await discoverPaseoProvider(exec, repoRoot, hostArgs));
-  if (provider.split("/")[0].toLowerCase() === "proser") {
-    throw new Error('Choose a coding provider for Paseo delegation. The "proser" provider would delegate to itself.');
-  }
+  assertCodingProvider({ ...cfg, provider });
   if (cfg.workspace) {
     const { stdout } = await exec("paseo", ["workspace", "ls", "--background", "--json", ...hostArgs], cwd);
     const workspaces = JSON.parse(stdout) as Array<{ workspaceId: string; cwd: string }>;
@@ -265,23 +234,8 @@ export async function runPaseoDelegation(params: {
   const branch = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], cwd)
     .then(({ stdout }) => stdout.trim() || "unknown", () => "unknown");
   const workspaceHeader = `[workspace: ${repoRoot} @ ${branch}]`;
-  const access: PaseoDelegationAccess = params.access ?? "read_only";
-  const structured =
-    params.structuredFactCard !== undefined
-      ? params.structuredFactCard
-      : access === "read_only";
-
-  const prompt =
-    access === "write"
-      ? buildWriteDelegationPrompt(params.question)
-      : structured
-        ? buildReadOnlyInvestigationPrompt(params.question)
-        : [
-            "You are a read-only codebase researcher answering a factual question about this repository.",
-            "Do not modify any files or run mutating git commands.",
-            "",
-            params.question,
-          ].join("\n");
+  const access = params.access ?? "read_only";
+  const prompt = delegationPrompt(params.question, access);
 
   const defaultTitle =
     access === "write" ? "Proser delegated coding task" : "Proser read-only investigation";
@@ -295,46 +249,82 @@ export async function runPaseoDelegation(params: {
     "--json",
   ];
 
-  args.push("--provider", provider);
-  if (cfg.model) args.push("--model", cfg.model);
-  if (cfg.thinking) args.push("--thinking", cfg.thinking);
+  args.push(...modelArgs({ ...cfg, provider }));
   if (cfg.mode) args.push("--mode", cfg.mode);
   if (cfg.workspace) args.push("--workspace", cfg.workspace);
   args.push(...hostArgs);
   if (cfg.waitTimeout) args.push("--wait-timeout", cfg.waitTimeout);
-  if (structured) {
-    args.push("--output-schema", FACT_CARD_OUTPUT_SCHEMA);
-  }
   args.push(`${workspaceHeader}\nRun this task only in ${repoRoot}. Stop if the active directory differs.\n\n${prompt}`);
 
   const { stdout } = await exec("paseo", args, cwd);
   const envelope = jsonObject(stdout);
-  let rawOutput = stdout.trim();
-  if (envelope && typeof envelope.agentId === "string" && typeof envelope.answer !== "string") {
-    const response = readPaseoResponse(envelope);
-    if (response) {
-      rawOutput = response;
-    } else {
-      if (envelope.status !== "completed") {
-        throw new Error(`Paseo agent ${envelope.agentId} did not complete (status: ${envelope.status ?? "unknown"}).`);
-      }
-      const logs = await exec(
-        "paseo",
-        ["logs", envelope.agentId, "--json", "--filter", "assistant_message", ...hostArgs],
-        cwd,
-      );
-      const items = jsonObject(logs.stdout)?.items;
-      const reply = Array.isArray(items)
-        ? items.findLast((item) =>
-            item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim(),
-          )
-        : undefined;
-      if (!reply) throw new Error(`Paseo agent ${envelope.agentId} completed without an assistant reply.`);
-      rawOutput = reply.text.trim();
+  let rawOutput = envelope ? envelopeText(envelope) : undefined;
+  if (envelope && typeof envelope.agentId === "string" && !rawOutput) {
+    if (envelope.status !== "completed") {
+      throw new Error(`Paseo agent ${envelope.agentId} did not complete (status: ${envelope.status ?? "unknown"}).`);
     }
+    const logs = await exec(
+      "paseo",
+      ["logs", envelope.agentId, "--json", "--filter", "assistant_message", ...hostArgs],
+      cwd,
+    );
+    const items = jsonObject(logs.stdout)?.items;
+    const reply = Array.isArray(items)
+      ? items.findLast((item) =>
+          item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim(),
+        )
+      : undefined;
+    if (!reply) throw new Error(`Paseo agent ${envelope.agentId} completed without an assistant reply.`);
+    rawOutput = reply.text.trim();
   }
-  const factCard = parseFactCardFromText(rawOutput, params.question, params.commitSha ?? null);
-  return { rawOutput, factCard, access };
+  return { rawOutput: requireReply(rawOutput ?? stdout, "Paseo") };
+}
+
+export function resolveCodingAgentBackend(config: ProserConfig, paseoOverride?: boolean): "paseo" | "pi" | "command" {
+  if (paseoOverride ?? (config.codingAgent?.type === "paseo" || config.paseo?.enabled === true ||
+      process.env.PROSER_ENABLE_PASEO === "1" || process.env.PROSER_ENABLE_PASEO === "true")) return "paseo";
+  if (config.codingAgent?.type === "command" || config.codingAgent?.command?.length) return "command";
+  return "pi";
+}
+
+async function runDelegationCommand(params: {
+  repoRoot: string;
+  prompt: string;
+  access: DelegationAccess;
+  command: string[] | undefined;
+  exec?: CommandExecutor;
+}): Promise<{ rawOutput: string }> {
+  const [bin, ...template] = params.command ?? [];
+  if (!bin) throw new Error("The delegation command is empty in .proser/config.json.");
+  const prompt = delegationPrompt(params.prompt, params.access);
+  let substituted = false;
+  const args = template.map((arg) => arg.replace(/\{(prompt|question|task)\}/g, (_, key: string) => {
+    substituted = true;
+    return key === "prompt" ? prompt : params.prompt;
+  }));
+  if (!substituted) args.push(prompt);
+  const { stdout } = await (params.exec ?? defaultExec)(bin, args, { cwd: params.repoRoot });
+  return { rawOutput: requireReply(stdout, "Command") };
+}
+
+export async function runCodingAgent(params: {
+  repoRoot: string;
+  prompt: string;
+  access: DelegationAccess;
+  config: ProserConfig;
+  backend: ReturnType<typeof resolveCodingAgentBackend>;
+  modelOverride?: PiDelegationModel;
+  exec?: CommandExecutor;
+}): Promise<{ rawOutput: string }> {
+  const { config, backend, modelOverride } = params;
+  assertCodingProvider(modelOverride ?? {});
+  if (backend === "paseo") {
+    return runPaseoDelegation({
+      ...params, question: params.prompt, paseoConfig: { ...config.paseo, ...config.codingAgent, ...modelOverride },
+    });
+  }
+  if (backend === "command") return runDelegationCommand({ ...params, command: config.codingAgent?.command });
+  return runPiDelegation({ ...params, ...config.codingAgent, ...modelOverride });
 }
 
 export async function runInvestigator(params: {
@@ -346,65 +336,36 @@ export async function runInvestigator(params: {
   llm?: LlmClient;
   exec?: CommandExecutor;
 }): Promise<FactCard> {
-  const invType = params.config.investigator?.type ?? "pi-ai";
-  const commitSha = params.scan?.gitHead ?? null;
+  const { config, question, repoRoot, docSlug } = params;
+  const investigator = config.investigator;
+  const type = investigator?.type ?? (investigator?.paseo && investigator.paseo.enabled !== false ? "paseo" : "pi");
+  const runBuiltIn = () => {
+    if (!params.llm) throw new Error("Built-in exploration requires an LlmClient instance.");
+    return runCodeResearcher({ ...params, llm: params.llm });
+  };
+  if (type === "pi-ai") return runBuiltIn();
 
-  if (invType === "paseo") {
-    const mergedPaseo: ProserPaseoConfig = {
-      ...(params.config.paseo ?? {}),
-      ...(params.config.investigator?.paseo ?? {}),
-    };
-    const { factCard } = await runPaseoDelegation({
-      repoRoot: params.repoRoot,
-      question: params.question,
-      paseoConfig: mergedPaseo,
-      structuredFactCard: true,
-      commitSha,
-      exec: params.exec,
+  let response: { rawOutput: string; provenance?: string[] };
+  if (type === "paseo") {
+    response = await runPaseoDelegation({
+      ...params, access: "read_only", paseoConfig: { ...config.paseo, ...investigator, ...investigator?.paseo },
     });
-    await upsertFactCard(params.repoRoot, params.docSlug, factCard);
-    return factCard;
-  }
-
-  if (invType === "command") {
-    const cmdTemplate = params.config.investigator?.command;
-    if (!cmdTemplate || cmdTemplate.length === 0) {
-      throw new Error(
-        'investigator.type is "command" but investigator.command is empty in .proser/config.json.',
-      );
+  } else if (type === "command") {
+    response = await runDelegationCommand({ ...params, prompt: question, access: "read_only", command: investigator?.command });
+  } else {
+    try {
+      response = await runPiDelegation({
+        ...params, prompt: question, access: "read_only",
+        provider: investigator?.provider ?? config.roles.researcher?.provider ?? config.defaults.provider,
+        model: investigator?.model ?? config.roles.researcher?.model ?? config.defaults.model,
+        thinking: investigator?.thinking ?? config.roles.researcher?.reasoning,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !params.llm) throw error;
+      return runBuiltIn();
     }
-    const exec = params.exec ?? defaultExec;
-    const prompt = buildReadOnlyInvestigationPrompt(params.question);
-    const [bin, ...rawArgs] = cmdTemplate;
-    let substituted = false;
-    const args = rawArgs.map((arg) => {
-      if (arg.includes("{prompt}") || arg.includes("{question}")) {
-        substituted = true;
-        return arg
-          .replace(/\{prompt\}/g, prompt)
-          .replace(/\{question\}/g, params.question);
-      }
-      return arg;
-    });
-    if (!substituted) {
-      args.push(prompt);
-    }
-    const { stdout } = await exec(bin, args, { cwd: params.repoRoot });
-    const factCard = parseFactCardFromText(stdout, params.question, commitSha);
-    await upsertFactCard(params.repoRoot, params.docSlug, factCard);
-    return factCard;
   }
-
-  if (!params.llm) {
-    throw new Error('investigator.type "pi-ai" requires an LlmClient instance.');
-  }
-
-  return runCodeResearcher({
-    repoRoot: params.repoRoot,
-    docSlug: params.docSlug,
-    question: params.question,
-    config: params.config,
-    scan: params.scan,
-    llm: params.llm,
-  });
+  const card = createFactCard(question, response.rawOutput, response.provenance ?? [], params.scan?.gitHead ?? null);
+  await upsertFactCard(repoRoot, docSlug, card);
+  return card;
 }

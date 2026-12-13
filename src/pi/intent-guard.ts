@@ -422,7 +422,7 @@ async function evaluateDirectEditPath(
     return {
       allowed: false,
       reason:
-        "Direct file edit/write is only allowed on editorial plans and guides under .proser/. Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
+        "Direct file edit/write is only allowed on editorial plans and guides under .proser/. Use `draft_doc` for documentation prose or `coding_agent` for explicit user-requested code or git changes.",
     };
   }
 
@@ -433,7 +433,7 @@ async function evaluateDirectEditPath(
     return {
       allowed: false,
       reason:
-        "Direct file edit/write is only allowed on editorial plans and guides under .proser/. Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
+        "Direct file edit/write is only allowed on editorial plans and guides under .proser/. Use `draft_doc` for documentation prose or `coding_agent` for explicit user-requested code or git changes.",
     };
   }
 
@@ -475,7 +475,7 @@ async function evaluateDirectEditPath(
       isTargetMarkdownDoc,
       relPosix: realRel,
       reason:
-        "Direct file edit/write is only allowed on editorial plans and guides under .proser/ (or an explicit surgical wording/typo fix requested on this turn). If this file is an editorial plan or brief, map it with `configure_doc` (setting `plan`) so `edit`, `write_plan`, `read_plan`, and `draft_doc` use it directly. Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
+        "Direct file edit/write is only allowed on editorial plans and guides under .proser/ (or an explicit surgical wording/typo fix requested on this turn). If this file is an editorial plan or brief, map it with `configure_doc` (setting `plan`) so `edit`, `write_plan`, `read_plan`, and `draft_doc` use it directly. Use `draft_doc` for documentation prose or `coding_agent` for explicit user-requested code or git changes.",
     };
   }
 
@@ -625,7 +625,7 @@ export function createToolCallIntentGuard() {
       return {
         block: true,
         reason:
-          "This looks like a mutating git or coding command. When the user explicitly requested a code, build, or git action, prefer `delegate_repo_task` (when available). Repeat the exact same call to run it directly.",
+          "This looks like a mutating git or coding command. When the user explicitly requested a code, build, or git action, prefer `coding_agent`. Repeat the exact same call to run it directly.",
       };
     },
   };

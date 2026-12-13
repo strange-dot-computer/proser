@@ -24,26 +24,6 @@ const FINDING_SCHEMA = {
   required: ["pillar", "category", "quote", "detail", "suggestion"],
 };
 
-export const SUBMIT_FACT_CARD_TOOL: LlmToolDefinition = {
-  name: "submit_fact_card",
-  description: "Submit the verified factual answer and end the research turn.",
-  parameters: {
-    type: "object",
-    properties: {
-      id: { type: "string", description: "Short kebab-case identifier." },
-      question: { type: "string", description: "Original question." },
-      answer: { type: "string", description: "Concise factual summary grounded in inspected files." },
-      userFacingSnippet: { type: "string", description: "Optional minimal runnable snippet or command." },
-      provenance: {
-        type: "array",
-        items: { type: "string" },
-        description: "Repo-relative file paths inspected to support this answer.",
-      },
-    },
-    required: ["id", "question", "answer", "provenance"],
-  },
-};
-
 export const SUBMIT_VERDICTS_TOOL: LlmToolDefinition = {
   name: "submit_verdicts",
   description: "Submit all factual verification verdicts and end the verification turn.",
