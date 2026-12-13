@@ -509,15 +509,13 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
         );
         const cleanIsInSlotA = draftASection.includes("isolated container builds");
 
+        const cleanScores = { altitude: 4, voice_anti_slop: 5, grounding: 5, concision: 4 };
+        const sloppyScores = { altitude: 2, voice_anti_slop: 2, grounding: 2, concision: 3 };
         return {
           text: JSON.stringify({
-            margin: cleanIsInSlotA ? "A++" : "B++",
-            pillars: {
-              altitude: cleanIsInSlotA ? "A+" : "B+",
-              voice_anti_slop: cleanIsInSlotA ? "A++" : "B++",
-              grounding: cleanIsInSlotA ? "A++" : "B++",
-              concision: cleanIsInSlotA ? "A+" : "B+",
-            },
+            winner: cleanIsInSlotA ? "A" : "B",
+            scoresA: cleanIsInSlotA ? cleanScores : sloppyScores,
+            scoresB: cleanIsInSlotA ? sloppyScores : cleanScores,
             rationale: "The winning draft states the concrete capability immediately without AI preamble.",
             remainingDefects: [],
           }),
@@ -554,14 +552,21 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
     expect(requests[0].systemPrompt).toContain("SHADOW_PAIRWISE_AXIS");
 
     expect(result.winner).toBe("B");
-    expect(result.margin).toBe("B++");
     expect(result.positionSwappedAgreement).toBe(true);
-    expect(result.pillars).toEqual({
-      altitude: "B+",
-      voice_anti_slop: "B++",
-      grounding: "B++",
-      concision: "B+",
+    expect(result.scoresA).toEqual({
+      altitude: 2,
+      voice_anti_slop: 2,
+      grounding: 2,
+      concision: 3,
     });
+    expect(result.scoresB).toEqual({
+      altitude: 4,
+      voice_anti_slop: 5,
+      grounding: 5,
+      concision: 4,
+    });
+    expect(result.averageA).toBe(2.3);
+    expect(result.averageB).toBe(4.5);
     expect(result.remainingDefects).toEqual([]);
   });
 
@@ -570,18 +575,14 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
     const cfg = await loadConfig(repo);
     const docConfig = cfg.docs.readme;
 
-    // Position-biased judge always picks whichever draft is presented first ("A+").
+    // Position-biased judge always picks whichever draft is presented first ("A").
     const biasedLlm: LlmClient = {
       async complete(): Promise<LlmResponse> {
         return {
           text: JSON.stringify({
-            margin: "A+",
-            pillars: {
-              altitude: "A+",
-              voice_anti_slop: "A++",
-              grounding: "tie",
-              concision: "A+",
-            },
+            winner: "A",
+            scoresA: { altitude: 4, voice_anti_slop: 5, grounding: 3, concision: 4 },
+            scoresB: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
             rationale: "Draft A reads slightly better.",
             remainingDefects: [],
           }),
@@ -602,12 +603,6 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
 
     expect(result.positionSwappedAgreement).toBe(false);
     expect(result.winner).toBe("tie");
-    expect(result.margin).toBe("tie");
-    expect(result.pillars).toEqual({
-      altitude: "tie",
-      voice_anti_slop: "tie",
-      grounding: "tie",
-      concision: "tie",
-    });
+    expect(result.averageA).toBe(result.averageB);
   });
 });

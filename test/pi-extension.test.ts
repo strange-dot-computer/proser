@@ -352,9 +352,10 @@ describe("Proser interactive Pi extension", () => {
               id: "pw",
               name: "submit_pairwise_review",
               arguments: {
-                margin: "B+",
-                pillars: { altitude: "B+", voice_anti_slop: "tie", grounding: "B+", concision: "tie" },
-                rationale: "Fresh draft is grounded.",
+                winner: "B",
+                scoresA: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
+                scoresB: { altitude: 4, voice_anti_slop: 4, grounding: 5, concision: 4 },
+                rationale: "Draft B is grounded in real commands.",
                 remainingDefects: [],
               },
             }],
@@ -1421,20 +1422,18 @@ describe("Proser interactive Pi extension", () => {
             .map((m) => (typeof m.content === "string" ? m.content : ""))
             .join("\n");
           const aIsFork = promptText.indexOf("Forked draft") < promptText.indexOf("Fresh draft");
+          const strongScores = { altitude: 5, voice_anti_slop: 4, grounding: 5, concision: 4 };
+          const weakerScores = { altitude: 3, voice_anti_slop: 4, grounding: 3, concision: 4 };
           return {
             text: "",
             toolCalls: [{
               id: "pair-1",
               name: "submit_pairwise_review",
               arguments: {
-                margin: aIsFork ? "A+" : "B+",
-                pillars: {
-                  altitude: aIsFork ? "A+" : "B+",
-                  voice_anti_slop: "tie",
-                  grounding: aIsFork ? "A+" : "B+",
-                  concision: "tie",
-                },
-                rationale: "Forked draft stays grounded in real CLI workflows.",
+                winner: aIsFork ? "A" : "B",
+                scoresA: aIsFork ? strongScores : weakerScores,
+                scoresB: aIsFork ? weakerScores : strongScores,
+                rationale: "Selected draft stays grounded in real CLI workflows.",
                 remainingDefects: [],
               },
             }],
@@ -1507,19 +1506,36 @@ describe("Proser interactive Pi extension", () => {
       ),
     ).toBe(true);
 
+    // Curator sees a blind 1-5 scorecard without generator provenance ("fork"/"fresh")
+    const curatorReply = writeRes.content[0].text;
+    expect(curatorReply).toContain("Selected 4.5/5 vs Runner-up 3.5/5");
+    expect(curatorReply).toContain("altitude 5 vs 3");
+    expect(curatorReply).toContain("Selected draft stays grounded in real CLI workflows.");
+    expect(curatorReply).toContain("selected.md, runner-up.md");
+    expect(curatorReply).not.toMatch(/\bfork\b/i);
+    expect(curatorReply).not.toMatch(/\bfresh\b(?![_-](?:doc|section))/i);
+    expect(writeRes.details.review).toMatchObject({
+      mode: "pairwise",
+      selectedAverage: 4.5,
+      runnerUpAverage: 3.5,
+      closeCall: false,
+    });
+
     expect(writeRes.details.runDir).toMatch(/^\.proser\/runs\/readme\//);
     const runAbs = path.join(repo, writeRes.details.runDir);
-    expect(await readFile(path.join(runAbs, "fork.md"), "utf8")).toContain("Forked draft");
-    expect(await readFile(path.join(runAbs, "fresh.md"), "utf8")).toContain("Fresh draft");
+    expect(await readFile(path.join(runAbs, "selected.md"), "utf8")).toContain("Forked draft");
+    expect(await readFile(path.join(runAbs, "runner-up.md"), "utf8")).toContain("Fresh draft");
     const reviewRecord = JSON.parse(await readFile(path.join(runAbs, "review.json"), "utf8"));
     expect(reviewRecord).toMatchObject({
       target: "README.md",
       strategy: "fork_and_fresh",
       winner: "fork",
+      sources: { selected: "fork", runnerUp: "fresh" },
       pairwise: {
         winner: "A",
-        margin: "A+",
-        rationale: "Forked draft stays grounded in real CLI workflows.",
+        selectedAverage: 4.5,
+        runnerUpAverage: 3.5,
+        rationale: "Selected draft stays grounded in real CLI workflows.",
       },
     });
   });
@@ -1585,9 +1601,10 @@ describe("Proser interactive Pi extension", () => {
                 id: "pw",
                 name: "submit_pairwise_review",
                 arguments: {
-                  margin: "B+",
-                  pillars: { altitude: "B+", voice_anti_slop: "tie", grounding: "tie", concision: "tie" },
-                  rationale: "Fresh candidate is tighter.",
+                  winner: "B",
+                  scoresA: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
+                  scoresB: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                  rationale: "Candidate B is tighter.",
                   remainingDefects: [],
                 },
               }],
@@ -1638,7 +1655,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    expect(res.details.strategy).toBe("fork_and_fresh");
+    expect(res.details.review).toMatchObject({ mode: "pairwise" });
     expect(forkCalls).toHaveLength(1);
     expect(requests.length).toBeGreaterThanOrEqual(2);
     for (const req of requests) {

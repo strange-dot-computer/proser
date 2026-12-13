@@ -286,7 +286,7 @@ export type ReviewerPillar =
   | "grounding"
   | "concision";
 
-export type RubricTier = 1 | 2 | 3 | 4;
+export type RubricTier = 1 | 2 | 3 | 4 | 5;
 
 export type ReviewerPillarScores = Record<ReviewerPillar, RubricTier>;
 
@@ -330,9 +330,11 @@ export interface EditorialCritique {
 
 export interface PairwiseReviewResult {
   winner: "A" | "B" | "tie";
-  margin: PairwiseMargin;
   positionSwappedAgreement: boolean;
-  pillars: Record<ReviewerPillar, PairwiseMargin>;
+  scoresA: ReviewerPillarScores;
+  scoresB: ReviewerPillarScores;
+  averageA: number;
+  averageB: number;
   rationale: string;
   remainingDefects: EditorialCritiqueFinding[];
 }

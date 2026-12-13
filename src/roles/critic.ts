@@ -5,7 +5,6 @@ import type {
   EditorialCritiqueCategory,
   EditorialCritiqueFinding,
   LlmClient,
-  PairwiseMargin,
   PairwiseReviewResult,
   ProserConfig,
   ProseTelemetryReport,
@@ -47,8 +46,6 @@ const VALID_CATEGORIES = new Set<EditorialCritiqueCategory>([
   "voice",
 ]);
 
-const VALID_MARGINS = new Set<PairwiseMargin>(["A++", "A+", "tie", "B+", "B++"]);
-
 export interface EditorialCriticParams {
   repoRoot: string;
   docConfig: DocConfig;
@@ -87,8 +84,9 @@ interface RawCriticResponse {
 }
 
 interface RawPairwisePassResponse {
-  margin?: unknown;
-  pillars?: Partial<Record<ReviewerPillar, unknown>>;
+  winner?: unknown;
+  scoresA?: Partial<Record<ReviewerPillar, unknown>>;
+  scoresB?: Partial<Record<ReviewerPillar, unknown>>;
   rationale?: unknown;
   remainingDefects?: unknown;
 }
@@ -124,7 +122,8 @@ function clampRubricTier(value: unknown): RubricTier | null {
   if (rounded <= 1) return 1;
   if (rounded === 2) return 2;
   if (rounded === 3) return 3;
-  return 4;
+  if (rounded === 4) return 4;
+  return 5;
 }
 
 function isReviewerPillar(value: unknown): value is ReviewerPillar {
@@ -341,86 +340,75 @@ function buildPairwiseUserMessage(params: {
   return sections.join("\n\n");
 }
 
-function normalizeMargin(value: unknown): PairwiseMargin {
-  return typeof value === "string" && VALID_MARGINS.has(value as PairwiseMargin)
-    ? (value as PairwiseMargin)
-    : "tie";
-}
-
-function invertMargin(margin: PairwiseMargin): PairwiseMargin {
-  switch (margin) {
-    case "A++":
-      return "B++";
-    case "A+":
-      return "B+";
-    case "tie":
-      return "tie";
-    case "B+":
-      return "A+";
-    case "B++":
-      return "A++";
-  }
-}
-
-function marginToScore(margin: PairwiseMargin): number {
-  switch (margin) {
-    case "A++":
-      return 2;
-    case "A+":
-      return 1;
-    case "tie":
-      return 0;
-    case "B+":
-      return -1;
-    case "B++":
-      return -2;
-  }
-}
-
-function combineMargins(
-  forward: PairwiseMargin,
-  swappedCanonical: PairwiseMargin,
-): { margin: PairwiseMargin; agreed: boolean; contradicted: boolean } {
-  const s1 = marginToScore(forward);
-  const s2 = marginToScore(swappedCanonical);
-
-  // Order-flipping contradiction (e.g. model picked slot A in both orderings).
-  if ((s1 > 0 && s2 < 0) || (s1 < 0 && s2 > 0)) {
-    return { margin: "tie", agreed: false, contradicted: true };
-  }
-
-  if (s1 === 0 && s2 === 0) {
-    return { margin: "tie", agreed: true, contradicted: false };
-  }
-
-  if (s1 > 0 && s2 > 0) {
-    return {
-      margin: s1 === 2 && s2 === 2 ? "A++" : "A+",
-      agreed: true,
-      contradicted: false,
-    };
-  }
-
-  if (s1 < 0 && s2 < 0) {
-    return {
-      margin: s1 === -2 && s2 === -2 ? "B++" : "B+",
-      agreed: true,
-      contradicted: false,
-    };
-  }
-
-  // One ordering saw a tie, the other saw a win: preserve mild directional edge but flag non-agreement.
+function normalizePillarScores(
+  raw?: Partial<Record<ReviewerPillar, unknown>>,
+): ReviewerPillarScores {
   return {
-    margin: s1 + s2 > 0 ? "A+" : "B+",
+    altitude: clampRubricTier(raw?.altitude) ?? 3,
+    voice_anti_slop: clampRubricTier(raw?.voice_anti_slop) ?? 3,
+    grounding: clampRubricTier(raw?.grounding) ?? 3,
+    concision: clampRubricTier(raw?.concision) ?? 3,
+  };
+}
+
+function averagePillars(scores: ReviewerPillarScores): number {
+  return (
+    (scores.altitude + scores.voice_anti_slop + scores.grounding + scores.concision) /
+    REVIEWER_PILLARS.length
+  );
+}
+
+function normalizeWinner(
+  value: unknown,
+  scoresA: ReviewerPillarScores,
+  scoresB: ReviewerPillarScores,
+): "A" | "B" | "tie" {
+  if (value === "A" || value === "B" || value === "tie") return value;
+  const avgA = averagePillars(scoresA);
+  const avgB = averagePillars(scoresB);
+  if (avgA > avgB) return "A";
+  if (avgB > avgA) return "B";
+  return "tie";
+}
+
+function invertWinner(winner: "A" | "B" | "tie"): "A" | "B" | "tie" {
+  if (winner === "A") return "B";
+  if (winner === "B") return "A";
+  return "tie";
+}
+
+function combineWinners(
+  forward: "A" | "B" | "tie",
+  swappedCanonical: "A" | "B" | "tie",
+): { winner: "A" | "B" | "tie"; agreed: boolean; contradicted: boolean } {
+  if (
+    (forward === "A" && swappedCanonical === "B") ||
+    (forward === "B" && swappedCanonical === "A")
+  ) {
+    return { winner: "tie", agreed: false, contradicted: true };
+  }
+  if (forward === swappedCanonical) {
+    return { winner: forward, agreed: true, contradicted: false };
+  }
+  return {
+    winner: forward !== "tie" ? forward : swappedCanonical,
     agreed: false,
     contradicted: false,
   };
 }
 
-function marginToWinner(margin: PairwiseMargin): "A" | "B" | "tie" {
-  if (margin === "A++" || margin === "A+") return "A";
-  if (margin === "B++" || margin === "B+") return "B";
-  return "tie";
+function reconcilePillarScores(
+  first: ReviewerPillarScores,
+  second: ReviewerPillarScores,
+): { scores: ReviewerPillarScores; average: number } {
+  const scores: ReviewerPillarScores = {
+    altitude: clampRubricTier((first.altitude + second.altitude) / 2) ?? 3,
+    voice_anti_slop: clampRubricTier((first.voice_anti_slop + second.voice_anti_slop) / 2) ?? 3,
+    grounding: clampRubricTier((first.grounding + second.grounding) / 2) ?? 3,
+    concision: clampRubricTier((first.concision + second.concision) / 2) ?? 3,
+  };
+  const exactAverage = (averagePillars(first) + averagePillars(second)) / 2;
+  return { scores, average: Number(exactAverage.toFixed(1)) };
 }
 
 function deduplicateFindings(findings: EditorialCritiqueFinding[]): EditorialCritiqueFinding[] {
@@ -599,24 +587,25 @@ export async function runPairwiseReviewer(
     }),
   ]);
 
-  const forwardMargin = normalizeMargin(forwardParsed.margin);
-  const swappedCanonicalMargin = invertMargin(normalizeMargin(swappedParsed.margin));
-  const overall = combineMargins(forwardMargin, swappedCanonicalMargin);
+  const forwardScoresA = normalizePillarScores(forwardParsed.scoresA);
+  const forwardScoresB = normalizePillarScores(forwardParsed.scoresB);
+  // In the swapped pass, canonical A was presented as Slot B and canonical B as Slot A.
+  const swappedScoresA = normalizePillarScores(swappedParsed.scoresB);
+  const swappedScoresB = normalizePillarScores(swappedParsed.scoresA);
 
-  const pillars = {
-    altitude: "tie" as PairwiseMargin,
-    voice_anti_slop: "tie" as PairwiseMargin,
-    grounding: "tie" as PairwiseMargin,
-    concision: "tie" as PairwiseMargin,
-  };
+  const forwardWinner = normalizeWinner(forwardParsed.winner, forwardScoresA, forwardScoresB);
+  const swappedWinner = invertWinner(
+    normalizeWinner(
+      swappedParsed.winner,
+      normalizePillarScores(swappedParsed.scoresA),
+      normalizePillarScores(swappedParsed.scoresB),
+    ),
+  );
+  const overall = combineWinners(forwardWinner, swappedWinner);
+  const reconciledA = reconcilePillarScores(forwardScoresA, swappedScoresA);
+  const reconciledB = reconcilePillarScores(forwardScoresB, swappedScoresB);
 
-  for (const pillar of REVIEWER_PILLARS) {
-    const fPillar = normalizeMargin(forwardParsed.pillars?.[pillar]);
-    const sPillar = invertMargin(normalizeMargin(swappedParsed.pillars?.[pillar]));
-    pillars[pillar] = combineMargins(fPillar, sPillar).margin;
-  }
-
-  const winner = marginToWinner(overall.margin);
+  const winner = overall.winner;
   const winningDraftText =
     winner === "A"
       ? params.draftA
@@ -630,9 +619,6 @@ export async function runPairwiseReviewer(
   const swappedDefects = normalizeFindings(swappedParsed.remainingDefects, winningDraftText)
     .filter((f) => f.hasGroundedEvidence)
     .map((f) => f.finding);
-
-  const forwardWinner = marginToWinner(forwardMargin);
-  const swappedWinner = marginToWinner(swappedCanonicalMargin);
 
   const candidateDefects: EditorialCritiqueFinding[] = [];
   if (winner === "tie") {
@@ -651,8 +637,8 @@ export async function runPairwiseReviewer(
   let rationale: string;
   if (overall.contradicted) {
     const details = [
-      forwardRationale ? `Pass (A,B): ${forwardRationale}` : "",
-      swappedRationale ? `Pass (B,A): ${swappedRationale}` : "",
+      forwardRationale ? `Pass 1: ${forwardRationale}` : "",
+      swappedRationale ? `Pass 2: ${swappedRationale}` : "",
     ]
       .filter(Boolean)
       .join(" | ");
@@ -661,12 +647,12 @@ export async function runPairwiseReviewer(
       : "Position-swapped passes contradicted each other (degraded to tie).";
   } else if (!overall.agreed && forwardWinner !== winner && swappedRationale) {
     const details = [
-      forwardRationale ? `Pass (A,B): ${forwardRationale}` : "",
-      `Pass (B,A): ${swappedRationale}`,
+      forwardRationale ? `Pass 1: ${forwardRationale}` : "",
+      `Pass 2: ${swappedRationale}`,
     ]
       .filter(Boolean)
       .join(" | ");
-    rationale = `Partial position-swapped agreement (mild edge for Draft ${winner}). ${details}`;
+    rationale = `Partial position-swapped agreement. ${details}`;
   } else if (forwardRationale) {
     rationale = forwardRationale;
   } else if (swappedRationale) {
@@ -675,14 +661,16 @@ export async function runPairwiseReviewer(
     rationale =
       winner === "tie"
         ? "Both candidate drafts are evenly matched."
-        : `Draft ${winner} outperformed the alternative on blind pairwise review.`;
+        : "The selected draft outperformed the alternative on blind pairwise review.";
   }
 
   return {
     winner,
-    margin: overall.margin,
     positionSwappedAgreement: overall.agreed,
-    pillars,
+    scoresA: reconciledA.scores,
+    scoresB: reconciledB.scores,
+    averageA: reconciledA.average,
+    averageB: reconciledB.average,
     rationale,
     remainingDefects,
   };

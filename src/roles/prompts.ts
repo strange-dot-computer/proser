@@ -232,32 +232,36 @@ const REVIEWER_ANTI_SLOP_CRITERIA = `Concrete prose defects to check for:
 - Boilerplate padding: generic overview or feature bullet lists that duplicate later sections or weaken ordering.
 - Diagnostic signals: when prose metrics or defect signals are supplied, treat them as leads to verify against the actual text and cite an exact sentence when a signal reflects real reader friction.`;
 
-const ANCHORED_FOUR_PILLAR_RUBRIC = `Anchored 4-level rubric (score each pillar strictly from 1 to 4):
-Calibration bar: 3 (Solid) is publishable. 4 (Publication-Grade) is rare and reserved for prose with zero wasted beats. 2 (Noticeable Friction) means a reader slows down or hits mechanical phrasing. 1 (Broken) means the pillar fails its job. Do not reward length, extra headings, or defensive thoroughness.
+const ANCHORED_FOUR_PILLAR_RUBRIC = `Anchored 1-to-5 rubric (score each pillar as an integer from 1 to 5):
+Calibration bar: 1 (Broken) fails its job. 2 (Noticeable Friction) slows a reader down with mechanical phrasing or structural drag. 3 (Solid) is a clean, publishable baseline. 4 (Strong) is sharp, confident peer engineering prose with early proof. 5 (Publication-Grade) is rare and reserved for prose with zero wasted beats. Do not reward length, extra headings, or defensive thoroughness.
 
 1. "altitude" (Reader calibration, ordering, and scope discipline):
    - 1 (Broken): Wrong audience or buried lead; opens with low-level internals, flag catalogs, or abstract warmup before the reader knows what the tool is.
    - 2 (Noticeable Friction): Leaks low-level details into a high-altitude page, drops jargon before payoff, or hedges inline instead of linking out.
-   - 3 (Solid): Meets the reader at the right level, progresses cleanly from orientation to proof to next step, and defers deep setup to linked docs.
-   - 4 (Publication-Grade): Every section sits at the exact altitude the surface demands, with each concept earning its place right before the next builds on it.
+   - 3 (Solid): Meets the reader at the right level and defers deep setup to linked docs, with minor ordering roughness.
+   - 4 (Strong): Progresses cleanly from orientation to proof to next step at the right altitude throughout.
+   - 5 (Publication-Grade): Every section sits at the exact altitude the surface demands, with each concept earning its place right before the next builds on it.
 
 2. "voice_anti_slop" (Natural peer cadence, conviction, and craft):
    - 1 (Broken): Heavy boilerplate, throat-clearing openers, hollow slogans, synthetic contrast frames, or robotic single-beat chopping.
    - 2 (Noticeable Friction): Readable overall but weakened by stiff phrasing, formal-logic verbs, repeated openers, or bolted-on disclaimers.
-   - 3 (Solid): Calm, direct engineer-to-peer voice with natural sentence-length variation and clear cause-and-effect flow.
-   - 4 (Publication-Grade): Distinct, authoritative human cadence with zero filler and phrasing earned strictly by technical precision.
+   - 3 (Solid): Clear, direct engineer-to-peer voice without obvious filler or clichés.
+   - 4 (Strong): Calm, natural cadence with varied sentence rhythm and clear cause-and-effect flow.
+   - 5 (Publication-Grade): Distinct, authoritative human cadence with zero filler and phrasing earned strictly by technical precision.
 
 3. "grounding" (Concrete proof artifacts, plan fidelity, and claim discipline):
    - 1 (Broken): Unanchored hand-waving, contradicts locked plan invariants, invents claims, or narrates code line by line instead of letting artifacts carry proof.
    - 2 (Noticeable Friction): Abstract claims outrun proof, misses a locked invariant or link handoff, or narrates an example's toy domain instead of its principle.
-   - 3 (Solid): Claims are backed early by minimal, realistic commands, snippets, or tables; honors locked invariants; prose explains what the artifact cannot show.
-   - 4 (Publication-Grade): Proof artifacts carry the heavy lifting with zero filler; every claim is concrete, verifiable, and immediately legible to a scanning engineer.
+   - 3 (Solid): Claims are backed by realistic commands, snippets, or tables and honor locked invariants.
+   - 4 (Strong): Concrete proof lands early; surrounding prose explains what the artifact cannot show on its own.
+   - 5 (Publication-Grade): Proof artifacts carry the heavy lifting with zero filler; every claim is concrete, verifiable, and immediately legible to a scanning engineer.
 
 4. "concision" (Signal-to-noise ratio, beat economy, and structural tightness):
    - 1 (Broken): Bloated with redundant overview or feature boilerplate, walls of text, or repeated restatements.
    - 2 (Noticeable Friction): Noticeable dead weight: throat-clearing, over-explained transitions, dense paragraphs burying the point, or cuttable filler clauses.
-   - 3 (Solid): Tight, scannable beats where every paragraph advances the document's job.
-   - 4 (Publication-Grade): Surgical economy with nothing left to cut without losing meaning, while staying smooth and connected.`;
+   - 3 (Solid): Scannable beats with minimal fluff.
+   - 4 (Strong): Tight beat economy where every paragraph advances the document's job cleanly.
+   - 5 (Publication-Grade): Surgical economy with nothing left to cut without losing meaning, while staying smooth and connected.`;
 
 function buildReviewerGuideSections(
   surface: DocSurface,
@@ -303,7 +307,7 @@ ${REVIEWER_ANTI_SLOP_CRITERIA}
 ${guideSections}
 
 Evidence and output rules:
-- Score all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers 1, 2, 3, or 4.
+- Score all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers 1, 2, 3, 4, or 5.
 - For every pillar scored <= 2, include a matching entry in "findings" with an exact verbatim "quote" from the draft and a concrete positive "suggestion" (what to say or restructure instead).
 - Report at most 3 highest-leverage findings, ordered from most severe to least severe.
 - Return \`status: "pass"\` and empty \`findings\` when all 4 pillars are >= 3; otherwise return \`status: "critique"\`.
@@ -325,15 +329,11 @@ ${REVIEWER_ANTI_SLOP_CRITERIA}
 
 ${guideSections}
 
-5-point pairwise margin scale (apply to each pillar and overall "margin"):
-- "A++" / "B++": Decisive win. Clearly stronger craft, better altitude, or avoids a concrete grounding, voice, or structural defect present in the other draft.
-- "A+" / "B+": Meaningful edge. Both drafts are solid, but one reads more naturally, lands its proof faster, or removes noticeable friction.
-- "tie": Genuine coin-flip. Differences are balanced tradeoffs with no clear reader advantage.
-
 Rules:
-- Grade all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") and overall "margin" on "A++" | "A+" | "tie" | "B+" | "B++".
+- Score both Draft A (\`scoresA\`) and Draft B (\`scoresB\`) on all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers from 1 to 5.
+- Set \`winner\` to \`"A"\`, \`"B"\`, or \`"tie"\` based on which draft serves a first-time reader better overall (use \`"tie"\` only for a genuine coin-flip).
 - In \`remainingDefects\`, list at most 3 concrete, verbatim-quoted defects still present in the winning draft (or an empty array when clean or a tie with no standout defect). Include an exact verbatim \`quote\` from the winning draft and a concrete positive \`suggestion\`.
-- Call \`submit_pairwise_review\` with your overall margin, pillar grades, rationale, and remaining defects.`;
+- Call \`submit_pairwise_review\` with \`winner\`, \`scoresA\`, \`scoresB\`, \`rationale\`, and \`remainingDefects\`.`;
 }
 
 export function buildInteractiveCuratorPrompt(options?: {
@@ -385,7 +385,7 @@ Core workflow:
 - **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
 ${repoTaskNote}
 - **Editorial guides:** Use native \`edit\` (to patch in place) or \`update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides. Target repository docs (such as \`README.md\` or \`docs/*.md\`) must still go through \`draft_doc\`.
-- **After drafting:** Report the absolute document path, summarize the changes and any review findings, and quote passages when the user asks to inspect them in chat.
+- **After drafting:** Report the absolute document path, summarize the changes and the blind review scorecard (scores, rationale, and any repairs), and mention the tradeoff to the author when a race is a close call or tie. Quote passages when the user asks to inspect them in chat.
 - **Model overrides:** \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default. Pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when the user requests another model (see \`availablePiModels\` below) or when choosing a distinct model for \`critique_doc\`.
 ${briefNote}
 - **Steering the writer (\`draft_doc\`):**

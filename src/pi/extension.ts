@@ -1662,7 +1662,7 @@ export function registerProserPiExtension(
     name: "draft_doc",
     label: "Dispatch Writer",
     description:
-      "Draft or revise a document from the agreed editorial direction. Generates both a Curator-fork candidate and a fresh Writer candidate when available, then compares them via pairwise review.",
+      "Draft or revise a document from the agreed editorial direction. Generates independent candidates, scores them on a 1-5 rubric via blind review, and publishes the stronger draft.",
     parameters: {
       type: "object",
       properties: {
@@ -1848,19 +1848,22 @@ export function registerProserPiExtension(
             : freshResult.status === "rejected" ? freshResult.reason : new Error("No drafts were produced.");
         }
         const verdicts: string[] = [];
-        if (forkError) {
-          verdicts.push(`Curator fork failed (${forkError}).`);
-        }
-        if (freshError) {
-          verdicts.push(`Fresh Writer failed (${freshError}).`);
+        if (forkError || freshError) {
+          verdicts.push("One candidate did not complete; evaluated the remaining candidate.");
         }
         const scanOptions = resolveStaticScanOptions(config);
         let collapsed = false;
+        let selectedSource: "fork" | "fresh" = b?.status === "ok" ? "fresh" : "fork";
+        let selectedPreRepair: WriterRunResult | undefined = compiled;
+        let runnerUpDraft: WriterRunResult | undefined =
+          a?.status === "ok" && b?.status === "ok" ? (compiled === a ? b : a) : undefined;
         let winnerLabel: "fork" | "fresh" | "tie_fresh" | "single_fork" | "single_fresh" =
           b?.status === "ok" ? "single_fresh" : "single_fork";
         let reviewerModelLabel: string | null = null;
         let pairwiseRecord: Record<string, unknown> | null = null;
         let preFlightRecord: Record<string, unknown> | null = null;
+        let blindScorecardLines: string[] = [];
+        let blindScorecardDetails: Record<string, unknown> | undefined;
         let repairApplied = false;
         let repairDraftMarkdown: string | undefined;
         let repairAppliedFindings: Array<{ quote?: string; detail: string; suggestion: string }> = [];
@@ -1895,18 +1898,53 @@ export function registerProserPiExtension(
                 ...reviewInputs, draftA: a.after, draftB: b.after, slopTriageA, slopTriageB,
                 telemetryA: analyzeProse(a.after, scanOptions), telemetryB: analyzeProse(b.after, scanOptions),
               });
-              compiled = review.winner === "A" ? a : b;
-              winnerLabel = review.winner === "A" ? "fork" : review.winner === "B" ? "fresh" : "tie_fresh";
+              const aSelected = review.winner === "A";
+              compiled = aSelected ? a : b;
+              selectedPreRepair = compiled;
+              runnerUpDraft = aSelected ? b : a;
+              selectedSource = aSelected ? "fork" : "fresh";
+              winnerLabel = aSelected ? "fork" : review.winner === "B" ? "fresh" : "tie_fresh";
+              const selectedScores = aSelected ? review.scoresA : review.scoresB;
+              const runnerUpScores = aSelected ? review.scoresB : review.scoresA;
+              const selectedAvg = aSelected ? review.averageA : review.averageB;
+              const runnerUpAvg = aSelected ? review.averageB : review.averageA;
+              const closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
+
               pairwiseRecord = {
                 winner: review.winner,
-                margin: review.margin,
                 positionSwappedAgreement: review.positionSwappedAgreement,
-                pillars: review.pillars,
+                selectedAverage: selectedAvg,
+                runnerUpAverage: runnerUpAvg,
+                selectedScores,
+                runnerUpScores,
+                scoresA: review.scoresA,
+                scoresB: review.scoresB,
+                averageA: review.averageA,
+                averageB: review.averageB,
                 rationale: review.rationale,
                 remainingDefects: review.remainingDefects,
                 reviewerModel: reviewerModelLabel,
               };
-              verdicts.push(`Pairwise review: ${review.winner === "tie" ? "tie, fresh draft selected" : review.margin}.`);
+              verdicts.push(
+                `Blind pairwise review: Selected ${selectedAvg.toFixed(1)}/5 vs Runner-up ${runnerUpAvg.toFixed(1)}/5.`,
+              );
+              blindScorecardLines = [
+                `Review: Selected ${selectedAvg.toFixed(1)}/5 vs Runner-up ${runnerUpAvg.toFixed(1)}/5 (${review.winner === "tie" ? "tie" : review.positionSwappedAgreement ? "position-swap agreement" : "mild edge"}).`,
+                `Pillars (Selected vs Runner-up): altitude ${selectedScores.altitude} vs ${runnerUpScores.altitude} | voice ${selectedScores.voice_anti_slop} vs ${runnerUpScores.voice_anti_slop} | grounding ${selectedScores.grounding} vs ${runnerUpScores.grounding} | concision ${selectedScores.concision} vs ${runnerUpScores.concision}`,
+                `Rationale: ${review.rationale}`,
+                ...(closeCall
+                  ? ["Close call: candidates scored closely. Consider mentioning the tradeoff or comparing selected.md and runner-up.md."]
+                  : []),
+              ];
+              blindScorecardDetails = {
+                mode: "pairwise",
+                selectedAverage: selectedAvg,
+                runnerUpAverage: runnerUpAvg,
+                selectedScores,
+                runnerUpScores,
+                closeCall,
+                rationale: review.rationale,
+              };
               repairFindings = review.remainingDefects;
             } else if (gate) {
               const telemetry = analyzeProse(compiled.after, scanOptions);
@@ -1918,14 +1956,35 @@ export function registerProserPiExtension(
               const review = await runEditorialCritic({
                 ...reviewInputs, draft: compiled.after, telemetry, slopTriage,
               });
+              const avg = Number(
+                (
+                  (review.pillars.altitude +
+                    review.pillars.voice_anti_slop +
+                    review.pillars.grounding +
+                    review.pillars.concision) /
+                  4
+                ).toFixed(1),
+              );
               preFlightRecord = {
                 status: review.status,
+                average: avg,
                 pillars: review.pillars,
                 summary: review.summary,
                 findings: review.findings,
                 reviewerModel: reviewerModelLabel,
               };
-              verdicts.push(`Pre-flight review: ${review.status}.`);
+              verdicts.push(`Pre-flight review: ${avg.toFixed(1)}/5 (${review.status}).`);
+              blindScorecardLines = [
+                `Review: ${avg.toFixed(1)}/5 (${review.status}) | altitude ${review.pillars.altitude} | voice ${review.pillars.voice_anti_slop} | grounding ${review.pillars.grounding} | concision ${review.pillars.concision}`,
+                `Summary: ${review.summary}`,
+              ];
+              blindScorecardDetails = {
+                mode: "single",
+                status: review.status,
+                average: avg,
+                pillars: review.pillars,
+                summary: review.summary,
+              };
               if (review.status === "critique") {
                 repairFindings = review.findings;
               }
@@ -1950,6 +2009,9 @@ export function registerProserPiExtension(
                 repairDraftMarkdown = repaired.after;
                 repairAppliedFindings = findings;
                 verdicts.push("Applied one targeted repair.");
+                blindScorecardLines.push(
+                  `Repairs applied: ${findings.length} (${findings.map((f) => f.detail).join("; ")})`,
+                );
               } else {
                 verdicts.push("Repair needs information.");
               }
@@ -1990,6 +2052,7 @@ export function registerProserPiExtension(
         }
 
         let runDirRel: string | undefined;
+        const savedCandidateFiles: string[] = [];
         try {
           const runsParent = path.join(repoRoot, ".proser", "runs", slugifyDoc(entry.target));
           await mkdir(runsParent, { recursive: true });
@@ -1997,14 +2060,17 @@ export function registerProserPiExtension(
           const runAbs = await mkdtemp(path.join(runsParent, `${stamp}-`));
           runDirRel = path.relative(repoRoot, runAbs).split(path.sep).join("/");
           const writes: Array<Promise<void>> = [];
-          if (a?.status === "ok") {
-            writes.push(writeFileAtomic(path.join(runAbs, "fork.md"), a.after));
+          if (selectedPreRepair?.status === "ok") {
+            writes.push(writeFileAtomic(path.join(runAbs, "selected.md"), selectedPreRepair.after));
+            savedCandidateFiles.push("selected.md");
           }
-          if (b?.status === "ok") {
-            writes.push(writeFileAtomic(path.join(runAbs, "fresh.md"), b.after));
+          if (runnerUpDraft?.status === "ok" && !collapsed) {
+            writes.push(writeFileAtomic(path.join(runAbs, "runner-up.md"), runnerUpDraft.after));
+            savedCandidateFiles.push("runner-up.md");
           }
           if (repairApplied && repairDraftMarkdown !== undefined) {
             writes.push(writeFileAtomic(path.join(runAbs, "repaired.md"), repairDraftMarkdown));
+            savedCandidateFiles.push("repaired.md");
           }
           const writerModelLabel = config.roles.writer?.model
             ? `${config.roles.writer.provider ?? ""}/${config.roles.writer.model}`.replace(/^\//, "")
@@ -2018,11 +2084,19 @@ export function registerProserPiExtension(
             section: section ?? null,
             winner: winnerLabel,
             collapsed,
+            sources: {
+              selected: selectedSource,
+              runnerUp: runnerUpDraft?.status === "ok" && !collapsed
+                ? (selectedSource === "fork" ? "fresh" : "fork")
+                : null,
+            },
             fork: a
               ? {
                   status: a.status,
                   model: forkModelLabel,
-                  file: a.status === "ok" ? "fork.md" : null,
+                  file: a.status === "ok"
+                    ? (selectedSource === "fork" ? "selected.md" : !collapsed ? "runner-up.md" : "selected.md")
+                    : null,
                   wordCount: a.status === "ok" ? analyzeProse(a.after, scanOptions).wordCount : 0,
                 }
               : forkError
@@ -2032,7 +2106,9 @@ export function registerProserPiExtension(
               ? {
                   status: b.status,
                   model: writerModelLabel,
-                  file: b.status === "ok" ? "fresh.md" : null,
+                  file: b.status === "ok"
+                    ? (selectedSource === "fresh" ? "selected.md" : !collapsed ? "runner-up.md" : "selected.md")
+                    : null,
                   wordCount: b.status === "ok" ? analyzeProse(b.after, scanOptions).wordCount : 0,
                 }
               : freshError
@@ -2057,12 +2133,14 @@ export function registerProserPiExtension(
 
         const verdict = verdicts.join(" ");
         const summary = [
-          [workspace, verdict].filter(Boolean).join(" "),
-          `Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
+          `${workspace} Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
+          ...blindScorecardLines,
           postScan.lintIssues.length > 0
             ? `Static scan: ${postScan.lintIssues.length} issue(s).`
             : "Static scan: 0 issues.",
-          ...(runDirRel ? [`Run artifacts: ${runDirRel}`] : []),
+          ...(runDirRel
+            ? [`Run artifacts: ${runDirRel}${savedCandidateFiles.length > 0 ? ` (${savedCandidateFiles.join(", ")})` : ""}`]
+            : []),
         ]
           .filter(Boolean)
           .join("\n");
@@ -2073,8 +2151,8 @@ export function registerProserPiExtension(
             status: "ok",
             target: entry.target,
             absolutePath,
-            strategy,
             verdict,
+            ...(blindScorecardDetails ? { review: blindScorecardDetails } : {}),
             lifecycle: compiled.lifecycle,
             turnCount: compiled.turnCount,
             lintIssues: postScan.lintIssues,

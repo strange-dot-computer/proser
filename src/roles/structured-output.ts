@@ -133,23 +133,25 @@ export const SUBMIT_COLD_READ_TOOL: LlmToolDefinition = {
   },
 };
 
+const PILLAR_SCORE_SCHEMA = {
+  type: "object",
+  properties: {
+    altitude: { type: "integer", minimum: 1, maximum: 5 },
+    voice_anti_slop: { type: "integer", minimum: 1, maximum: 5 },
+    grounding: { type: "integer", minimum: 1, maximum: 5 },
+    concision: { type: "integer", minimum: 1, maximum: 5 },
+  },
+  required: PILLAR_ENUM,
+};
+
 export const SUBMIT_EDITORIAL_REVIEW_TOOL: LlmToolDefinition = {
   name: "submit_review",
-  description: "Submit the 4-pillar editorial review and end the review.",
+  description: "Submit the 4-pillar editorial review (1-5 scale) and end the review.",
   parameters: {
     type: "object",
     properties: {
       status: { type: "string", enum: ["pass", "critique"] },
-      pillars: {
-        type: "object",
-        properties: {
-          altitude: { type: "integer", minimum: 1, maximum: 4 },
-          voice_anti_slop: { type: "integer", minimum: 1, maximum: 4 },
-          grounding: { type: "integer", minimum: 1, maximum: 4 },
-          concision: { type: "integer", minimum: 1, maximum: 4 },
-        },
-        required: PILLAR_ENUM,
-      },
+      pillars: PILLAR_SCORE_SCHEMA,
       summary: { type: "string", description: "1-2 sentence candid editorial verdict." },
       findings: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
     },
@@ -159,7 +161,23 @@ export const SUBMIT_EDITORIAL_REVIEW_TOOL: LlmToolDefinition = {
 
 export const SUBMIT_PAIRWISE_REVIEW_TOOL: LlmToolDefinition = {
   name: "submit_pairwise_review",
-  description: "Submit the pairwise comparison verdict and end the review.",
+  description: "Submit 1-5 pillar scores for Draft A and Draft B, the winner, rationale, and any remaining defects.",
+  parameters: {
+    type: "object",
+    properties: {
+      winner: { type: "string", enum: ["A", "B", "tie"] },
+      scoresA: PILLAR_SCORE_SCHEMA,
+      scoresB: PILLAR_SCORE_SCHEMA,
+      rationale: { type: "string", description: "2-3 sentences explaining the decisive difference for a first-time reader." },
+      remainingDefects: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+    },
+    required: ["winner", "scoresA", "scoresB", "rationale"],
+  },
+};
+
+export const SUBMIT_EVAL_PAIRWISE_TOOL: LlmToolDefinition = {
+  name: "submit_pairwise_review",
+  description: "Submit the offline eval pairwise comparison verdict and end the review.",
   parameters: {
     type: "object",
     properties: {
