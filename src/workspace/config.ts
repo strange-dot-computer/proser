@@ -238,7 +238,7 @@ export async function loadGuideFile(
 export interface ResolvedLayeredGuides {
   product: string | null;
   taste: string | null;
-  curator: string | null;
+  editorial: string | null;
   plan: string | null;
   writer: string | null;
   review: string | null;
@@ -250,15 +250,17 @@ async function loadLayeredSlot(params: {
   autoCandidates: string[];
   explicitPaths: string[];
   validatePath?: (file: string) => Promise<void>;
+  legacyAutoCandidates?: string[];
 }): Promise<string | null> {
   const seen = new Set<string>();
   const chunks: string[] = [];
 
-  for (const candidate of params.autoCandidates) {
+  for (const [index, candidate] of params.autoCandidates.entries()) {
     const resolved = path.resolve(candidate);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
-    const raw = await readTextIfExists(resolved);
+    const legacy = params.legacyAutoCandidates?.[index];
+    const raw = await readTextIfExists(resolved) ?? (legacy ? await readTextIfExists(legacy) : null);
     if (raw !== null) {
       await params.validatePath?.(resolved);
       const cleaned = stripMarkdownFrontmatter(raw);
@@ -335,16 +337,16 @@ export async function resolveLayeredGuides(
       ]
     : [];
 
-  const [product, taste, curator, plan, writer, review, surfaceGuide] = await Promise.all([
+  const [product, taste, editorial, plan, writer, review, surfaceGuide] = await Promise.all([
     resolveProductGuide(repoRoot, config, globalDir),
     resolveTasteGuide(repoRoot, config, globalDir),
     loadLayeredSlot({
       repoRoot,
-      autoCandidates: autoNamed("CURATOR.md"),
-      explicitPaths: [
-        ...normalizeGuidePaths(config.guides?.curator),
-        ...normalizeGuidePaths(config.guides?.planner),
-      ],
+      autoCandidates: autoNamed("EDITORIAL.md"),
+      legacyAutoCandidates: autoNamed("CURATOR.md"),
+      explicitPaths: config.guides?.editorial !== undefined
+        ? normalizeGuidePaths(config.guides.editorial)
+        : [...normalizeGuidePaths(config.guides?.curator), ...normalizeGuidePaths(config.guides?.planner)],
     }),
     loadLayeredSlot({
       repoRoot,
@@ -374,7 +376,7 @@ export async function resolveLayeredGuides(
   return {
     product,
     taste,
-    curator,
+    editorial,
     plan,
     writer,
     review,

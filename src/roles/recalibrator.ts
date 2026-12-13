@@ -120,7 +120,7 @@ export function shouldSuggestRecalibration(signals: {
     signals.contextTokens > RECALIBRATION_CONTEXT_TOKEN_THRESHOLD
   ) {
     const approxK = Math.round(signals.contextTokens / 1000);
-    reasons.push(`Curator context is ~${approxK}K tokens (over 80K)`);
+    reasons.push(`Editorial agent context is ~${approxK}K tokens (over 80K)`);
   }
   if (
     typeof signals.consecutiveTonalRevisions === "number" &&
@@ -131,7 +131,7 @@ export function shouldSuggestRecalibration(signals: {
   if (reasons.length === 0) {
     return null;
   }
-  return `Fresh-eyes suggestion: ${reasons.join(" and ")}. Run /proser-recalibrate to distill locked invariants into a clean Curator handoff.`;
+  return `Fresh-eyes suggestion: ${reasons.join(" and ")}. Run /proser-recalibrate to distill locked invariants into a clean Editorial handoff.`;
 }
 
 function truncateText(text: string, maxChars: number, label = "truncated"): string {

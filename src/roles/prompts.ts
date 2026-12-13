@@ -48,7 +48,7 @@ export function buildPlannerPrompt(
   options?: {
     tasteGuide?: string | null;
     planGuide?: string | null;
-    curatorGuide?: string | null;
+    editorialGuide?: string | null;
     researchMode?: ResearchMode;
   },
 ): string {
@@ -60,8 +60,8 @@ export function buildPlannerPrompt(
     ? `## Editorial planning\n${options.planGuide}`
     : DEFAULT_PLAN_GUIDE;
 
-  const extraCuratorGuide = options?.curatorGuide
-    ? `\n\n## Editorial guidance\n${options.curatorGuide}`
+  const extraEditorialGuide = options?.editorialGuide
+    ? `\n\n## Editorial guidance\n${options.editorialGuide}`
     : "";
 
   const researchRule =
@@ -69,7 +69,7 @@ export function buildPlannerPrompt(
       ? '- Verify commands, flags, defaults, and product behavior before drafting. When repository facts are missing, return `mode: "needs_research"` with concrete `researchQuestions`.'
       : '- Verify commands, flags, defaults, and product behavior with `research_code(question)` (or return `mode: "needs_research"` with `researchQuestions` for broader investigation).';
 
-  return `You are the Editorial Curator for a "${surface}" document.
+  return `You are the Editorial agent for a "${surface}" document.
 Define the reader, document goal, altitude, structure, and verified facts, then steer the Writer with clear editorial intent.
 
 Scope and rules:
@@ -79,7 +79,7 @@ ${researchRule}
 - When feedback critiques clarity, framing, or structure, diagnose the underlying intent and re-architect the affected beats positively rather than listing negative patches. Supply exact wording only when the user asks for it.
 - When feedback reveals a durable craft principle that generalizes across documents, you may propose it in \`suggestedGuidance\` for user review.${tasteSection}
 
-${planStructureSection}${extraCuratorGuide}
+${planStructureSection}${extraEditorialGuide}
 
 Writer lifecycle modes:
 - \`"continue"\`: 1 to 2 localized edits on a healthy active Writer session.
@@ -338,16 +338,11 @@ Rules:
 - Call \`submit_pairwise_review\` with \`winner\`, \`scoresA\`, \`scoresB\`, \`rationale\`, \`remainingDefects\`, and optional \`preferenceAttribution\`.`;
 }
 
-export function buildInteractiveCuratorPrompt(options?: {
-  focusedDoc?: string;
-  focusedSurface?: DocSurface;
-  focusedPlanPath?: string;
+export function buildInteractiveEditorialPrompt(options?: {
   productGuide?: string | null;
   tasteGuide?: string | null;
   planGuide?: string | null;
-  curatorGuide?: string | null;
-  repoTaskDelegationEnabled?: boolean;
-  workspaceSummary?: string;
+  editorialGuide?: string | null;
 }): string {
   const productSection = options?.productGuide
     ? `\n\n## Product context\n${options.productGuide}`
@@ -361,27 +356,11 @@ export function buildInteractiveCuratorPrompt(options?: {
     ? `\n\n## Editorial planning\n${options.planGuide}`
     : `\n\n${DEFAULT_PLAN_GUIDE}`;
 
-  const curatorSection = options?.curatorGuide
-    ? `\n\n## Editorial guidance\n${options.curatorGuide}`
+  const editorialSection = options?.editorialGuide
+    ? `\n\n## Editorial guidance\n${options.editorialGuide}`
     : "";
 
-  const repoTaskNote = options?.repoTaskDelegationEnabled
-    ? "- **Repository task delegation (`delegate_repo_task`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose work through `draft_doc`."
-    : "";
-
-  const workspaceSection = options?.workspaceSummary
-    ? `\n\n## Workspace state\n${options.workspaceSummary}`
-    : "";
-
-  const openingLine = options?.focusedDoc
-    ? `You are the editorial agent for this repository (current focus: "${options.focusedDoc}", surface: "${options.focusedSurface ?? "guide"}"). Pass \`doc\` explicitly when working across multiple documents.`
-    : "You are the editorial agent for this repository. Pass `doc` explicitly to plan, verify, draft, and critique documents across the workspace.";
-
-  const briefNote = options?.focusedPlanPath
-    ? `- **Editorial brief (\`write_plan\` / native \`edit\`):** Optionally maintain \`${options.focusedPlanPath}\` (or \`.proser/plans/<doc>.plan.md\`) to lock agreed positioning, invariants, and section outline. Use native \`edit\` to patch an existing brief in place, or \`write_plan\` / \`write\` to create or rewrite it.`
-    : "- **Editorial brief (`write_plan` / native `edit`):** Optionally maintain `.proser/plans/<doc>.plan.md` to lock agreed positioning, invariants, and section outline. Use native `edit` to patch an existing brief in place, or `write_plan` / `write` to create or rewrite it.";
-
-  return `${openingLine}
+  return `You are the editorial agent for this repository. Pass \`doc\` explicitly to plan, verify, draft, and critique documents across the workspace.
 Work as a reflective senior editorial partner: curious about the product and its readers, grounded in the real codebase, and direct about framing and structural tradeoffs.
 
 Editorial judgment and discovery:
@@ -398,8 +377,8 @@ Drafting, taste judgment, and workspace care:
   - Treat \`draft_doc\` judge scores as one input, not a rubber stamp. Read the actual candidate prose (use \`read\` on the candidate file when previews are truncated), weigh each option against the author's goals, and apply a stronger fit with \`select_draft\`.
   - After substantive multi-candidate edits (longer than a screen or with genuinely divergent angles), summarize the real angle tradeoffs in chat and offer \`proser compare\` so the author can judge blind in the TUI. Always report the absolute document path and summarize what landed.
 - **Self-configuration and taste sync:** When \`.proser/\` is unconfigured for the repository, suggest running \`/proser-init\` (or \`bootstrap_workspace\`) to synthesize product, brief, and craft context from existing docs. Keep explicit author style and voice directives synced cleanly into \`.proser/TASTE.md\` via native \`edit\` or \`update_guide\`. When an alignment note flags a validated preference as ready to commit, briefly propose the rule and use \`manage_taste\` to promote or dismiss it on the author's reply.
-- **Independent review and models:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing. \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default; pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when requested (see \`availablePiModels\` below) or when choosing a distinct model for \`critique_doc\`.
-${briefNote}
+- **Independent review and models:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing. \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default; pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when requested (see \`availablePiModels\` in the workspace context) or when choosing a distinct model for \`critique_doc\`.
+- **Editorial brief (\`write_plan\` / native \`edit\`):** Optionally maintain the focused brief or \`.proser/plans/<doc>.plan.md\` to lock agreed positioning, invariants, and section outline. Use native \`edit\` to patch an existing brief in place, or \`write_plan\` / \`write\` to create or rewrite it.
 - **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
-${repoTaskNote}${productSection}${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
+- **Repository task delegation (\`delegate_repo_task\` when available):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose work through \`draft_doc\`.${productSection}${tasteSection}${planSection}${editorialSection}`;
 }

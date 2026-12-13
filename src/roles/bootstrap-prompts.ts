@@ -1,6 +1,6 @@
 export interface BootstrapPromptOptions {
   repoName?: string;
-  existingGuides?: Partial<Record<"product" | "plans" | "curator" | "taste", string>>;
+  existingGuides?: Partial<Record<"product" | "plans" | "editorial" | "taste", string>>;
 }
 
 const PRODUCT_GUIDE_SPEC = `### \`.proser/PRODUCT.md\` (Product identity and reader bar)
@@ -17,9 +17,9 @@ Inspect whether the repository already maintains internal briefs, specs, content
 - If no in-repo brief convention exists, define a lightweight, optional brief convention: short bullets separating settled invariants (\`## Locked invariants\`) from the current framing and section arc (\`## Active angle\`).
 - Keep plans optional and freeform; never prescribe a rigid mandatory template or negative-constraint feedback logs.`;
 
-const CURATOR_AND_TASTE_SPEC = `### \`.proser/CURATOR.md\` and \`.proser/TASTE.md\` (Cross-doc craft patterns)
+const EDITORIAL_AND_TASTE_SPEC = `### \`.proser/EDITORIAL.md\` and \`.proser/TASTE.md\` (Cross-doc craft patterns)
 Compare **multiple** existing docs across different surfaces (such as README, conceptual guides, quickstarts, and site navigation) rather than generalizing from a single page:
-- **\`.proser/CURATOR.md\`** (editorial judgment for this repo): Document how pages divide responsibility across the docs site, how topics hand off via links, what belongs at high altitude vs. deep reference, and which local terminology or framing traps to watch for.
+- **\`.proser/EDITORIAL.md\`** (editorial judgment for this repo): Document how pages divide responsibility across the docs site, how topics hand off via links, what belongs at high altitude vs. deep reference, and which local terminology or framing traps to watch for.
 - **\`.proser/TASTE.md\`** (distilled voice and prose craft): Extract *why* the strongest existing docs work in their own context: audience calibration, proof-before-prose rhythm, sentence cadence, heading discipline, and terminology precision.
 - **Anti-mimicry discipline:** Never prescribe copying one page's outline, heading sequence, or section template across other docs. Actively filter out leftover LLM tics found in existing drafts (throat-clearing openers, synthetic antithesis, staccato slogans, bolted-on disclaimers, or redundant overview lists) instead of codifying them as house style.
 - Keep each file concise, specific, and scannable (roughly 20 to 50 lines each).`;
@@ -56,7 +56,7 @@ ${PRODUCT_GUIDE_SPEC}
 
 ${PLANS_GUIDE_SPEC}
 
-${CURATOR_AND_TASTE_SPEC}
+${EDITORIAL_AND_TASTE_SPEC}
 
 ${GROUNDING_RULES}${existing}`;
 }
@@ -87,16 +87,16 @@ ${PLANS_GUIDE_SPEC}
 ${GROUNDING_RULES}${existing}`;
 }
 
-export function buildBootstrapCuratorAndTastePrompt(options?: BootstrapPromptOptions): string {
+export function buildBootstrapEditorialAndTastePrompt(options?: BootstrapPromptOptions): string {
   const repoLabel = options?.repoName ? ` for "${options.repoName}"` : "";
   const existing = formatExistingGuides({
-    ...(options?.existingGuides?.curator ? { curator: options.existingGuides.curator } : {}),
+    ...(options?.existingGuides?.editorial ? { editorial: options.existingGuides.editorial } : {}),
     ...(options?.existingGuides?.taste ? { taste: options.existingGuides.taste } : {}),
   });
 
-  return `You are synthesizing \`.proser/CURATOR.md\` and \`.proser/TASTE.md\`${repoLabel} by comparing multiple existing documentation files across the repository.
+  return `You are synthesizing \`.proser/EDITORIAL.md\` and \`.proser/TASTE.md\`${repoLabel} by comparing multiple existing documentation files across the repository.
 
-${CURATOR_AND_TASTE_SPEC}
+${EDITORIAL_AND_TASTE_SPEC}
 
 ${GROUNDING_RULES}${existing}`;
 }

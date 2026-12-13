@@ -183,7 +183,7 @@ describe("Proser interactive Pi extension", () => {
     expect(await readFile(path.join(root, "README.md"), "utf8")).toContain("Initial text.");
   });
 
-  it("replaces coding-agent system prompt with conversational Curator prompt, gates optional Paseo tool, and dispatches Writer on demand", async () => {
+  it("replaces coding-agent system prompt with conversational Editorial prompt, gates optional Paseo tool, and dispatches Writer on demand", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();
 
@@ -279,7 +279,7 @@ describe("Proser interactive Pi extension", () => {
     const target = path.join(repo, "README.md");
     const requests: LlmRequest[] = [];
     const forkCalls: Context[] = [];
-    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const prefix = [
       { role: "system", content: "Pi scaffold", timestamp: 1, toolsAdded: [
         { name: "draft_doc", description: "Dispatch", parameters: {} },
@@ -289,7 +289,7 @@ describe("Proser interactive Pi extension", () => {
     const ctx = {
       ...h.makeCtx(repo),
       model,
-      getSystemPrompt: () => "Exact Curator prompt",
+      getSystemPrompt: () => "Exact Editorial prompt",
       modelRegistry: {
         find: () => undefined,
         streamSimple(_model: unknown, context: Context) {
@@ -328,7 +328,7 @@ describe("Proser interactive Pi extension", () => {
     }, undefined, undefined, ctx);
     expect(forkCalls).toHaveLength(1);
     expect(forkCalls[0].messages.slice(0, -1)).toEqual([
-      { ...prefix[0], content: "Exact Curator prompt" }, prefix[1],
+      { ...prefix[0], content: "Exact Editorial prompt" }, prefix[1],
     ]);
     expect(forkCalls[0].messages.at(-1)).toMatchObject({ role: "user" });
     expect(JSON.stringify(forkCalls[0])).not.toContain("REVIEWER_ONLY_TOKEN");
@@ -413,11 +413,11 @@ describe("Proser interactive Pi extension", () => {
       },
     });
 
-    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const ctx = {
       ...h.makeCtx(repo),
       model,
-      getSystemPrompt: () => "Curator",
+      getSystemPrompt: () => "Editorial",
       modelRegistry: {
         find: () => undefined,
         streamSimple: () => ({
@@ -430,7 +430,7 @@ describe("Proser interactive Pi extension", () => {
     };
     await h.handlers.get("context_with_system")![0]({
       messages: [
-        { role: "system", content: "Curator", timestamp: 1 },
+        { role: "system", content: "Editorial", timestamp: 1 },
         { role: "user", content: [{ type: "text", text: "Draft README." }], timestamp: 2 },
       ],
     }, ctx);
@@ -458,7 +458,7 @@ describe("Proser interactive Pi extension", () => {
     const target = path.join(repo, "README.md");
     const original = "# Demo\n\nOld opening.\n\n## Install\n\nKeep this exact section.\n";
     await writeFile(target, original);
-    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
 
     const longBody = `${"Concrete CLI workflow detail. ".repeat(850)}\n`;
     const optionStrong = `# Demo\n\nWorkflow-first opening.\n\n${longBody}`;
@@ -763,9 +763,9 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(beforeOut.systemPrompt).toContain("list_docs");
-    expect(beforeOut.systemPrompt).toContain("README.md");
-    expect(beforeOut.systemPrompt).toContain("docs/getting-started.md");
-    expect(beforeOut.systemPrompt).toContain("docs/deployment.md");
+    expect(beforeOut.message.content).toContain("README.md");
+    expect(beforeOut.message.content).toContain("docs/getting-started.md");
+    expect(beforeOut.message.content).toContain("docs/deployment.md");
     expect(beforeOut.systemPrompt).not.toContain('collaborating directly with the author on "README.md"');
 
     // list_docs returns all workspace markdown docs and excludes Proser guidance files like TASTE.md
@@ -905,7 +905,7 @@ describe("Proser interactive Pi extension", () => {
     const diffCall = calls.find((c) => c.command === "git" && c.args[0] === "diff");
     expect(diffCall?.args).toContain("*.md");
 
-    // Non-markdown path is rejected to keep raw source diffs out of Curator context
+    // Non-markdown path is rejected to keep raw source diffs out of Editorial context
     const nonMdDiff = await h.tools.get("doc_diff").execute(
       "tc-diff-src",
       { doc: "src/index.ts" },
@@ -978,10 +978,10 @@ describe("Proser interactive Pi extension", () => {
       { systemPrompt: "" },
       ctx,
     );
-    expect(beforeOut.systemPrompt).toContain("site/docs/intro.md");
-    expect(beforeOut.systemPrompt).toContain("site/docs/mapping.mdx");
-    expect(beforeOut.systemPrompt).not.toContain("docs/internal/secret.md");
-    expect(beforeOut.systemPrompt).not.toContain("site/docs/AGENTS.md");
+    expect(beforeOut.message.content).toContain("site/docs/intro.md");
+    expect(beforeOut.message.content).toContain("site/docs/mapping.mdx");
+    expect(beforeOut.message.content).not.toContain("docs/internal/secret.md");
+    expect(beforeOut.message.content).not.toContain("site/docs/AGENTS.md");
 
     const listRes = await h.tools
       .get("list_docs")
@@ -1092,8 +1092,8 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(beforeOut.systemPrompt).toContain("set_workspace");
-    expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-hydrogen");
-    expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-neon");
+    expect(beforeOut.message.content).toContain("google-ai-ultra/gemini-4-hydrogen");
+    expect(beforeOut.message.content).toContain("google-ai-ultra/gemini-4-neon");
     expect(beforeOut.systemPrompt).toContain("investigate_code");
     expect(beforeOut.systemPrompt).not.toContain("AGENTS.md");
     expect(beforeOut.systemPrompt).not.toMatch(/\bSTE\b/);
@@ -1137,7 +1137,7 @@ describe("Proser interactive Pi extension", () => {
     await reloaded.handlers.get("session_start")![0]({}, ctx);
     expect(reloaded.getActiveTools()).not.toContain("delegate_repo_task");
     const prompt = await reloaded.handlers.get("before_agent_start")![0]({}, ctx);
-    expect(prompt.systemPrompt).toContain(`Native Pi tools run from ${rootRepo}`);
+    expect(prompt.message.content).toContain(`Native Pi tools run from ${rootRepo}`);
     const brief = await reloaded.tools.get("write_plan").execute(
       "brief", { content: "Lead with the reader's task." }, undefined, undefined, ctx,
     );
@@ -1381,7 +1381,7 @@ describe("Proser interactive Pi extension", () => {
       getContextUsage: () => ({ tokens: 85_000, contextWindow: 200_000, percent: 42.5 }),
     };
     const highTokenPrompt = await h.handlers.get("before_agent_start")![0]({}, highTokenCtx);
-    expect(highTokenPrompt.systemPrompt).toContain("/proser-recalibrate");
+    expect(highTokenPrompt.message.content).toContain("/proser-recalibrate");
     expect(h.notices.some((n) => n.includes("/proser-recalibrate") && n.includes("85K"))).toBe(true);
 
     // 4) Gentle suggestion when consecutiveTonalRevisions >= 2 (with low context tokens)
@@ -1399,7 +1399,7 @@ describe("Proser interactive Pi extension", () => {
       getContextUsage: () => ({ tokens: 12_000, contextWindow: 200_000, percent: 6 }),
     };
     const tonalPrompt = await h.handlers.get("before_agent_start")![0]({}, tonalCtx);
-    expect(tonalPrompt.systemPrompt).toContain("/proser-recalibrate");
+    expect(tonalPrompt.message.content).toContain("/proser-recalibrate");
     expect(h.notices.some((n) => n.includes("2 consecutive tonal revisions"))).toBe(true);
   });
 
@@ -1635,11 +1635,11 @@ describe("Proser interactive Pi extension", () => {
     const repo = await makeTempRepo();
     const h = createHarness();
     const forkCalls: Context[] = [];
-    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const ctx = {
       ...h.makeCtx(repo),
       model,
-      getSystemPrompt: () => "Exact Curator prompt",
+      getSystemPrompt: () => "Exact Editorial prompt",
       modelRegistry: {
         find: () => undefined,
         streamSimple(_model: unknown, context: Context) {
@@ -1767,13 +1767,13 @@ describe("Proser interactive Pi extension", () => {
     ).toBe(true);
 
     // Editorial agent sees blind 1-5 ranked scorecard + inline previews without generator provenance ("fork"/"fresh")
-    const curatorReply = writeRes.content[0].text;
-    expect(curatorReply).toContain("Candidate 1 (4.5/5) vs Candidate 2 (3.5/5)");
-    expect(curatorReply).toContain("altitude 5 | voice 4 | grounding 5 | concision 4");
-    expect(curatorReply).toContain("Selected draft stays grounded in real CLI workflows.");
-    expect(curatorReply).toContain("candidate-1.md");
-    expect(curatorReply).toContain("candidate-2.md");
-    expect(curatorReply).not.toMatch(/\bhistory_iterative\b|\bcold_blind\b/i);
+    const editorialReply = writeRes.content[0].text;
+    expect(editorialReply).toContain("Candidate 1 (4.5/5) vs Candidate 2 (3.5/5)");
+    expect(editorialReply).toContain("altitude 5 | voice 4 | grounding 5 | concision 4");
+    expect(editorialReply).toContain("Selected draft stays grounded in real CLI workflows.");
+    expect(editorialReply).toContain("candidate-1.md");
+    expect(editorialReply).toContain("candidate-2.md");
+    expect(editorialReply).not.toMatch(/\bhistory_iterative\b|\bcold_blind\b/i);
     expect(writeRes.details.candidates).toHaveLength(2);
     expect(writeRes.details.candidates[0]).toMatchObject({ rank: 1, applied: true, average: 4.5 });
     expect(writeRes.details.candidates[1]).toMatchObject({ rank: 2, applied: false, average: 3.5 });
@@ -1798,10 +1798,20 @@ describe("Proser interactive Pi extension", () => {
     });
   });
 
-  it("keeps before_agent_start systemPrompt stable across write_plan and draft_doc so prompt cache is preserved", async () => {
+  it("keeps before_agent_start systemPrompt stable across focus, recalibration suggestions, and explicit taste promotions", async () => {
     const repo = await makeTempRepo();
+    await writeFile(path.join(repo, "guide.md"), "# Guide\n");
     const fakeLlm: LlmClient = {
       async complete(req): Promise<LlmResponse> {
+        if (req.role === "tasteObserver") {
+          return {
+            text: JSON.stringify({ mutations: [{
+              kind: "add", explicit: true,
+              entry: { id: "dash-style", title: "Dash style", rule: "Use periods instead of em dashes." },
+            }] }),
+            toolCalls: [], stopReason: "stop",
+          };
+        }
         if (req.role === "critic") {
           return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
         }
@@ -1833,6 +1843,36 @@ describe("Proser interactive Pi extension", () => {
     );
     const beforeAfterDraft = await h.handlers.get("before_agent_start")![0]({}, ctx);
     expect(beforeAfterDraft.systemPrompt).toBe(beforeFirst.systemPrompt);
+    expect(beforeFirst.message?.content).toContain("## Workspace & focus context");
+    expect(beforeAfterDraft.message).toBeUndefined();
+
+    await h.commands.get("proser-doc").handler("guide.md", ctx);
+    const highContext = { ...ctx, getContextUsage: () => ({ tokens: 85_000 }) };
+    const changed = await h.handlers.get("before_agent_start")![0]({ prompt: "Never use em dashes." }, highContext);
+    expect(changed.systemPrompt).toBe(beforeFirst.systemPrompt);
+    expect(changed.message?.content).toContain("focusedDoc: guide.md");
+    expect(changed.message?.content).toContain("85K");
+    expect(changed.message?.content).toContain("Use periods instead of em dashes.");
+    expect(changed.message?.content).not.toContain("workspaceDocs");
+    expect((await h.handlers.get("before_agent_start")![0]({}, highContext)).message).toBeUndefined();
+
+    await h.handlers.get("session_tree")![0]({}, highContext);
+    const rewound = await h.handlers.get("before_agent_start")![0]({}, highContext);
+    expect(rewound.systemPrompt).toContain("Use periods instead of em dashes.");
+    expect(rewound.message?.content).toContain("## Workspace & focus context");
+
+    const updated = await h.tools.get("update_guide").execute(
+      "editorial-guide", { file: "EDITORIAL.md", content: "Lead with a result." }, undefined, undefined, highContext,
+    );
+    expect(updated.details.ok).toBe(true);
+    const afterGuide = await h.handlers.get("before_agent_start")![0]({}, highContext);
+    expect(afterGuide.systemPrompt).toBe(rewound.systemPrompt);
+    expect(afterGuide.message?.content).toContain("Editorial guide changed: EDITORIAL.md");
+
+    await h.handlers.get("session_compact")![0]({}, highContext);
+    const compacted = await h.handlers.get("before_agent_start")![0]({}, highContext);
+    expect(compacted.systemPrompt).toContain("Lead with a result.");
+    expect(compacted.message?.content).toContain("## Workspace & focus context");
   });
 
   it("defaults writer and critic to the active session model, omits strategy param, races Fork + Fresh on continue, and surfaces combined failure diagnostics", async () => {
@@ -1880,7 +1920,7 @@ describe("Proser interactive Pi extension", () => {
     const ctx = {
       ...h.makeCtx(repo),
       model: activeModel,
-      getSystemPrompt: () => "Curator prompt",
+      getSystemPrompt: () => "Editorial prompt",
       modelRegistry: {
         find: () => undefined,
         getAvailable: () => [disabledFirstModel, activeModel],
@@ -1899,7 +1939,7 @@ describe("Proser interactive Pi extension", () => {
     await h.handlers.get("context_with_system")![0](
       {
         messages: [
-          { role: "system", content: "Curator prompt", timestamp: 1 },
+          { role: "system", content: "Editorial prompt", timestamp: 1 },
           { role: "user", content: [{ type: "text", text: "Tighten the opening." }], timestamp: 2 },
         ],
       },
@@ -1935,7 +1975,7 @@ describe("Proser interactive Pi extension", () => {
     const failingCtx = {
       ...failingH.makeCtx(repo),
       model: activeModel,
-      getSystemPrompt: () => "Curator prompt",
+      getSystemPrompt: () => "Editorial prompt",
       modelRegistry: {
         find: () => undefined,
         getAvailable: () => [activeModel],
@@ -1950,7 +1990,7 @@ describe("Proser interactive Pi extension", () => {
     await failingH.handlers.get("context_with_system")![0](
       {
         messages: [
-          { role: "system", content: "Curator prompt", timestamp: 1 },
+          { role: "system", content: "Editorial prompt", timestamp: 1 },
           { role: "user", content: [{ type: "text", text: "Draft." }], timestamp: 2 },
         ],
       },
@@ -1993,7 +2033,7 @@ describe("Proser interactive Pi extension", () => {
     ]);
 
     const coachPrompts: string[] = [];
-    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const h = createHarness();
     registerProserPiExtension(h.fakePi, {
       defaultRepoRoot: repo,

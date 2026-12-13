@@ -5,7 +5,7 @@ import { parseMarkdownSections } from "../markdown/sections.js";
 import { extractJsonBlock } from "../roles/prompts.js";
 import type { ProserConfig } from "../types.js";
 import { isForbiddenDocPath, resolveDocEntry } from "../workspace/config.js";
-import { readTextIfExists } from "../workspace/fs.js";
+import { fileExists, readTextIfExists } from "../workspace/fs.js";
 
 export type ToolCallIntent =
   | "safe_orientation"
@@ -332,7 +332,7 @@ function makeCallKey(event: ToolCallEventLike): string {
 
 const ALLOWED_PROSER_EDIT_PATTERNS = [
   /^\.proser\/plans\/(?:[^/]+\/)*[^/]+\.md$/,
-  /^\.proser\/(?:PRODUCT|TASTE|PLAN|CURATOR)\.md$/,
+  /^\.proser\/(?:PRODUCT|TASTE|PLAN|EDITORIAL|CURATOR)\.md$/,
   /^\.proser\/(?:surfaces|exemplars)\/[^/]+\.md$/,
 ];
 
@@ -437,7 +437,8 @@ async function evaluateDirectEditPath(
     };
   }
 
-  const matchesAllowed = ALLOWED_PROSER_EDIT_PATTERNS.some((pattern) => pattern.test(relPosix));
+  const matchesAllowed = ALLOWED_PROSER_EDIT_PATTERNS.some((pattern) => pattern.test(relPosix))
+    && (relPosix !== ".proser/CURATOR.md" || await fileExists(resolvedPath));
   const realRepo = await resolveNearestRealpath(resolvedRepo);
   const realTarget = await resolveNearestRealpath(resolvedPath);
   const realRel = path.relative(realRepo, realTarget).split(path.sep).join("/");
@@ -451,7 +452,7 @@ async function evaluateDirectEditPath(
   const targets = await realPaths(Object.values(config.docs).map((entry) => entry.target));
   const plans = await realPaths(Object.values(config.docs).flatMap((entry) => entry.plan ? [entry.plan] : []));
   const guides = config.guides;
-  const guideValues = guides ? [guides.taste, guides.curator, guides.planner, guides.plan, guides.writer, guides.review, guides.coldReader, ...Object.values(guides.surfaces ?? {})].flatMap((v) => v ? (Array.isArray(v) ? v : [v]) : []) : [];
+  const guideValues = guides ? [guides.taste, ...(guides.editorial !== undefined ? [guides.editorial] : [guides.curator, guides.planner]), guides.plan, guides.writer, guides.review, guides.coldReader, ...Object.values(guides.surfaces ?? {})].flatMap((v) => v ? (Array.isArray(v) ? v : [v]) : []) : [];
   const productPaths = [guides?.product].flatMap((value) => value ?? []).filter((value) => /\.mdx?$/i.test(value));
   const guidePaths = await realPaths([...guideValues, ...productPaths]);
   const forbidden = isForbiddenDocPath(relPosix) || isForbiddenDocPath(realRel);
@@ -464,7 +465,7 @@ async function evaluateDirectEditPath(
       return {
         allowed: false,
         reason:
-          "Direct edit/write is blocked on internal .proser/ state files. Only .proser/plans/*.md and editorial guides (.proser/PRODUCT.md, TASTE.md, PLAN.md, CURATOR.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
+          "Direct edit/write is blocked on internal .proser/ state files. Only .proser/plans/*.md and editorial guides (.proser/PRODUCT.md, TASTE.md, PLAN.md, EDITORIAL.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
       };
     }
     const isTargetMarkdownDoc =

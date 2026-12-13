@@ -153,7 +153,7 @@ export async function runEditorialPlanner(params: {
       systemPrompt: buildPlannerPrompt(params.docConfig.surface, {
         tasteGuide: guides.taste,
         planGuide: guides.plan,
-        curatorGuide: guides.curator,
+        editorialGuide: guides.editorial,
         researchMode: params.researchMode,
       }),
       messages: allMessages,
@@ -290,6 +290,6 @@ export async function runEditorialPlanner(params: {
   }
 
   throw new Error(
-    `Editorial Curator exceeded ${MAX_PLANNER_STEPS} steps without returning a compile directive.`,
+    `Editorial agent exceeded ${MAX_PLANNER_STEPS} steps without returning a compile directive.`,
   );
 }

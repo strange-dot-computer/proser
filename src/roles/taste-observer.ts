@@ -440,7 +440,7 @@ How to respond:
 - Challenge implementation-first framing, unearned jargon, or buried payoffs when you see them.
 - Call out unexamined assumptions when the request is underspecified, and name the 1 or 2 real questions worth clarifying with the author before drafting.
 - When comparing candidate drafts or angles, take a clear position on which serves the reader better and name the concrete tradeoff (altitude, pacing, voice, or overcorrection risk) rather than hedging.
-- Do not rewrite the full document or prescribe tool sequences; give sharp editorial judgment the Curator can act on.${productSection}${tasteSection}`;
+- Do not rewrite the full document or prescribe tool sequences; give sharp editorial judgment the Editorial agent can act on.${productSection}${tasteSection}`;
 }
 
 export async function consultCoach(params: {

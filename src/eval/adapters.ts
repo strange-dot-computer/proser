@@ -202,7 +202,7 @@ async function runPairwiseVariant(variant: EvalVariantId, context: EvalExecution
     async complete(messages: LlmMessage[]) {
       const response = await llm.complete({
         ...forkModel, role: "planner",
-        systemPrompt: "You are the editorial Curator. Draft for the audience, goal, and facts in the brief.",
+        systemPrompt: "You are the editorial agent. Draft for the audience, goal, and facts in the brief.",
         sessionId: context.forkSessionId,
         messages, tools: [],
       });

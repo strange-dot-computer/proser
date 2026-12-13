@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
@@ -31,7 +31,7 @@ it("discovers repository docs and plans, previews writes, and preserves existing
           stopReason: "toolUse",
           toolCalls: [{
             id: "guides", name: "submit_workspace_guides",
-            arguments: { product: "# Product\nFor engineers.", plans: "# Briefs\nKeep them in docs/internal.", curator: "# Curator\nLead with the job.", taste: "Generated taste." },
+            arguments: { product: "# Product\nFor engineers.", plans: "# Briefs\nKeep them in docs/internal.", editorial: "# Editorial\nLead with the job.", taste: "Generated taste." },
           }],
         };
       },
@@ -50,6 +50,15 @@ it("discovers repository docs and plans, previews writes, and preserves existing
     expect(await loadConfig(repoRoot)).toMatchObject({ defaults: { provider: "mock", model: "mock" }, docs: result.docs });
     expect(await readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8")).toBe("Human taste.\n");
     expect(await readFile(path.join(repoRoot, ".proser/PLANS.md"), "utf8")).toContain("docs/internal");
+    const canonical = path.join(repoRoot, ".proser/EDITORIAL.md");
+    const legacy = path.join(repoRoot, ".proser/CURATOR.md");
+    expect(await readFile(canonical, "utf8")).toContain("Lead with the job.");
+    await rename(canonical, legacy);
+    await bootstrapWorkspace({ repoRoot, config, llm });
+    await expect(readFile(canonical)).rejects.toMatchObject({ code: "ENOENT" });
+    await bootstrapWorkspace({ repoRoot, config, llm, overwrite: true });
+    expect(await readFile(canonical, "utf8")).toContain("Lead with the job.");
+    expect(await readFile(legacy, "utf8")).toContain("Lead with the job.");
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
   }

@@ -10,14 +10,14 @@ import { completeWithTerminalTool } from "./structured-output.js";
 const GUIDE_FILES = {
   product: "PRODUCT.md",
   plans: "PLANS.md",
-  curator: "CURATOR.md",
+  editorial: "EDITORIAL.md",
   taste: "TASTE.md",
 } as const;
 type Guide = keyof typeof GUIDE_FILES;
 
 const CONFIG_NAME = /^(?:documentation\.[cm]?[jt]s|docusaurus\.config\..+|sidebars\..+|astro\.config\..+|mkdocs\.ya?ml|docs\.json|mint\.json|_config\.ya?ml)$/i;
 const PLAN_PATH = /(?:^docs\/(?:internal|plans|specs)\/|[.-](?:plan|brief)\.mdx?$)/i;
-const SUPPORT_DOC = /(?:^|\/)(?:AGENTS|PRODUCT|PLANS|CURATOR|TASTE|WRITER|REVIEW|LICENSE|CHANGELOG|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY)\.mdx?$/i;
+const SUPPORT_DOC = /(?:^|\/)(?:AGENTS|PRODUCT|PLANS|EDITORIAL|CURATOR|TASTE|WRITER|REVIEW|LICENSE|CHANGELOG|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY)\.mdx?$/i;
 const PUBLIC_DOC = /^(?:README\.mdx?$|(?:docs|documentation|website\/docs|src\/content\/docs|content\/docs)\/)/i;
 const SUBMIT_GUIDES: LlmToolDefinition = {
   name: "submit_workspace_guides",
@@ -109,6 +109,10 @@ export async function bootstrapWorkspace(params: {
     const existing = await readEvidence(repoRoot, `.proser/${GUIDE_FILES[key]}`);
     if (existing !== null) existingGuides[key] = existing;
   }
+  if (existingGuides.editorial === undefined) {
+    const legacy = await readEvidence(repoRoot, ".proser/CURATOR.md");
+    if (legacy !== null) existingGuides.editorial = legacy;
+  }
   const requested = guideKeys.filter((key) =>
     (key !== "plans" || plans.size > 0) && (params.overwrite || existingGuides[key] === undefined));
 
@@ -172,6 +176,7 @@ export async function bootstrapWorkspace(params: {
     for (const key of requested) {
       const file = `.proser/${GUIDE_FILES[key]}`;
       if (Object.values(docs).some((doc) => path.resolve(repoRoot, doc.target) === path.join(repoRoot, file))) continue;
+      if (key === "editorial" && !params.overwrite && await readEvidence(repoRoot, ".proser/CURATOR.md") !== null) continue;
       const info = await lstat(path.join(repoRoot, file)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;

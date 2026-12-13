@@ -115,8 +115,8 @@ export async function runForkDrafter(params: ForkTransport & {
     if (response.stopReason === "error" || response.stopReason === "aborted" || toolCalls.length > 0) {
       const detail = response.errorMessage
         ?? (toolCalls.length > 0
-          ? `Curator fork attempted tool call(s) (${toolCalls.join(", ")}) instead of outputting Markdown.`
-          : `Curator fork stopped with stopReason="${response.stopReason}".`);
+          ? `Editorial fork attempted tool call(s) (${toolCalls.join(", ")}) instead of outputting Markdown.`
+          : `Editorial fork stopped with stopReason="${response.stopReason}".`);
       throw new Error(detail);
     }
     text = response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
@@ -124,14 +124,14 @@ export async function runForkDrafter(params: ForkTransport & {
     const response = await params.complete([...params.messages, { role: "user", content }]);
     if (response.stopReason !== "stop" || response.toolCalls.length) {
       const detail = response.toolCalls.length > 0
-        ? `Curator fork attempted tool call(s) (${response.toolCalls.map((t) => t.name).join(", ")}) instead of outputting Markdown.`
-        : `Curator fork stopped with stopReason="${response.stopReason}".`;
+        ? `Editorial fork attempted tool call(s) (${response.toolCalls.map((t) => t.name).join(", ")}) instead of outputting Markdown.`
+        : `Editorial fork stopped with stopReason="${response.stopReason}".`;
       throw new Error(detail);
     }
     text = response.text;
   }
   const draft = parseWriterOutput(text);
-  if (draft.status === "ok" && !draft.markdown) throw new Error("The Curator fork returned an empty draft.");
+  if (draft.status === "ok" && !draft.markdown) throw new Error("The Editorial fork returned an empty draft.");
   return draft;
 }
 

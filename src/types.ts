@@ -30,6 +30,7 @@ export type GuidePathConfig = string | string[];
 export interface ProserGuidesConfig {
   product?: GuidePathConfig;
   taste?: GuidePathConfig;
+  editorial?: GuidePathConfig;
   curator?: GuidePathConfig;
   planner?: GuidePathConfig;
   plan?: GuidePathConfig;
@@ -372,7 +373,7 @@ export type CompileDirectiveMode =
   | "needs_research";
 
 export interface SuggestedGuidance {
-  target: "taste" | "curator" | "writer" | "review" | `surface:${string}`;
+  target: "taste" | "editorial" | "writer" | "review" | `surface:${string}`;
   principle: string;
   rationale: string;
 }

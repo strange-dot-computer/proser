@@ -37,7 +37,7 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_revise",
-    "Run the Proser two-agent writing loop: stateful Curator steers a managed-lifecycle Writer in a clean room and returns deterministic output lint + optional review verdicts. In research_mode='host', yields researchQuestions back to the driving coding agent instead of running local code search.",
+    "Run the Proser two-agent writing loop: the stateful Editorial agent steers a managed-lifecycle Writer in a clean room and returns deterministic output lint + optional review verdicts. In research_mode='host', yields researchQuestions back to the driving coding agent instead of running local code search.",
     {
       doc: z.string().describe("Document slug or repo-relative path (e.g. README.md)."),
       raw_user_feedback: z
@@ -111,7 +111,7 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_plan",
-    "Run the stateful Editorial Curator without invoking the Writer yet.",
+    "Run the stateful Editorial agent without invoking the Writer yet.",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
       raw_user_feedback: z.string().describe("Verbatim user editorial feedback."),
@@ -253,7 +253,7 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
 
   server.tool(
     "proser_critique",
-    "Run a 3rd-party senior editorial critic on <doc>.md (blind to Curator chat history and brief; max 3 high-leverage findings).",
+    "Run a 3rd-party senior editorial critic on <doc>.md (blind to Editorial agent chat history and brief; max 3 high-leverage findings).",
     {
       doc: z.string().describe("Document slug or repo-relative path."),
       provider: z.string().optional(),

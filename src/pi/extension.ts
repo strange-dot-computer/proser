@@ -34,7 +34,7 @@ import {
   runPaseoDelegation,
   type CommandExecutor,
 } from "../roles/investigator.js";
-import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
+import { buildInteractiveEditorialPrompt } from "../roles/prompts.js";
 import {
   createToolCallIntentGuard,
   detectDirectDrivenWriting,
@@ -297,13 +297,14 @@ const CORE_PROSER_TOOLS = [
 const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "product.md",
   "taste.md",
+  "editorial.md",
   "curator.md",
   "writer.md",
   "review.md",
   "plans.md",
 ]);
 
-const EDITORIAL_GUIDE_PATH = /^(?:(?:PRODUCT|TASTE|WRITER|REVIEW|CURATOR|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
+const EDITORIAL_GUIDE_PATH = /^(?:(?:PRODUCT|TASTE|WRITER|REVIEW|EDITORIAL|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
 const SAFE_EXEMPLAR_SURFACE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export interface WorkspaceDocSummary {
@@ -563,6 +564,23 @@ export function registerProserPiExtension(
   let displayWhispersOverride: boolean | undefined;
   let pendingRecalibration: { mode: RecalibrationMode; userNote?: string } | null = null;
   let lastRecalibrationSuggestion: string | null = null;
+  let sessionSystemPrompt: string | undefined;
+  let previousWorkspaceContext: Record<string, string> | undefined;
+  let previousGuides: Record<string, string | null> | undefined;
+  const workspaceNotices = new Map<string, Set<string>>();
+  const noteWorkspaceChange = (repoRoot: string, notice: string) => {
+    const notices = workspaceNotices.get(repoRoot) ?? new Set<string>();
+    notices.add(notice);
+    workspaceNotices.set(repoRoot, notices);
+  };
+  const resetEditorialContext = () => {
+    sessionSystemPrompt = undefined;
+    previousWorkspaceContext = undefined;
+    previousGuides = undefined;
+    lastRecalibrationSuggestion = null;
+    editorialPrefix = undefined;
+  };
+
 
   const extractRecentTurns = (ctx: PiExtensionContextLike, limit = 4, authorOnly = false): string | undefined => {
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
@@ -889,7 +907,8 @@ export function registerProserPiExtension(
   });
 
   const restoreBranch = async (_event: unknown, ctx: PiExtensionContextLike) => {
-    curatorPrefix = undefined;
+    resetEditorialContext();
+    workspaceNotices.clear();
     latestUserTurn = "";
     currentUserTurn = "";
     observedDiffHashes.clear();
@@ -898,7 +917,6 @@ export function registerProserPiExtension(
     focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
     paseoEnabledOverride = saved.paseoEnabled === null ? undefined : saved.paseoEnabled ?? defaultPaseoEnabled;
     pendingRecalibration = null;
-    lastRecalibrationSuggestion = null;
     const { config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
@@ -906,6 +924,7 @@ export function registerProserPiExtension(
   };
   pi.on("session_start", restoreBranch);
   pi.on("session_tree", restoreBranch);
+  pi.on("session_compact", resetEditorialContext);
 
   pi.on("session_before_compact", async (event: PiSessionBeforeCompactEventLike, ctx) => {
     const pending = pendingRecalibration;
@@ -958,19 +977,19 @@ export function registerProserPiExtension(
     }
   });
 
-  let curatorPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
+  let editorialPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
   let latestUserTurn = "";
   let currentUserTurn = "";
   pi.on("context_with_system", (event: { messages: Array<{ role: string; content?: unknown; timestamp?: number }> }, ctx) => {
     const messages = event.messages;
     latestUserTurn = latestUserText(messages as Message[]);
-    curatorPrefix = undefined;
+    editorialPrefix = undefined;
     const systemPrompt = ctx.getSystemPrompt?.();
     if (!ctx.model || !systemPrompt || messages.some(
       (message) => !["system", "user", "assistant", "toolResult", "custom"].includes(message.role),
     )) return;
 
-    // Pi projects the forced Curator prompt after the context event, retaining the tool declarations.
+    // Pi projects the forced Editorial prompt after the context event, retaining the tool declarations.
     // Convert Pi `custom` messages (such as Alignment Coach whispers) to `user` messages to match Pi's convertToLlm.
     const system = getCurrentSystemMessage(messages as Message[]);
     const head: Message = { role: "system", content: systemPrompt, timestamp: system?.timestamp ?? 0,
@@ -990,7 +1009,7 @@ export function registerProserPiExtension(
         normalized.push(structuredClone(message) as Message);
       }
     }
-    curatorPrefix = {
+    editorialPrefix = {
       context: { messages: [head, ...normalized] },
       model: ctx.model,
       sessionId: ctx.sessionManager?.getSessionId?.(),
@@ -998,7 +1017,7 @@ export function registerProserPiExtension(
   });
 
   function getFork(ctx: PiExtensionContextLike, signal?: AbortSignal) {
-    const prefix = curatorPrefix;
+    const prefix = editorialPrefix;
     const registry = ctx.modelRegistry;
     if (!prefix || !registry || prefix.sessionId !== ctx.sessionManager?.getSessionId?.()) return undefined;
     return {
@@ -1014,7 +1033,7 @@ export function registerProserPiExtension(
   }
 
   pi.on("before_agent_start", async (event, ctx) => {
-    curatorPrefix = undefined;
+    editorialPrefix = undefined;
     latestUserTurn = "";
     currentUserTurn =
       typeof event?.prompt === "string" && event.prompt.trim()
@@ -1029,6 +1048,12 @@ export function registerProserPiExtension(
       config,
       focusedResolved?.entry.surface ?? "guide",
     );
+    const systemPrompt = sessionSystemPrompt ??= buildInteractiveEditorialPrompt({
+      productGuide: guides.product,
+      tasteGuide: guides.taste,
+      planGuide: guides.plan,
+      editorialGuide: guides.editorial,
+    });
     const state = await loadState(repoRoot);
     const docs = await discoverWorkspaceDocs(repoRoot, config, state);
 
@@ -1057,9 +1082,9 @@ export function registerProserPiExtension(
     };
 
     const reviewNotes: string[] = [];
-    const promotedTitles = new Set<string>();
+    const promotedRules = new Map<string, ShadowRubricEntry>();
     const reportPromotions = (promoted?: readonly ShadowRubricEntry[]) => {
-      for (const entry of promoted ?? []) promotedTitles.add(entry.title);
+      for (const entry of promoted ?? []) promotedRules.set(entry.id, entry);
     };
     const pendingReviews = await listPendingHumanReviews(repoRoot).catch((error: unknown) => {
       ctx.ui?.notify?.(`Could not load draft comparisons: ${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -1233,85 +1258,87 @@ export function registerProserPiExtension(
       fileExists(path.join(repoRoot, ".proser", "PRODUCT.md")),
     ]);
     const availableModels = getAvailablePiModelIds(ctx);
-    const summaryLines: string[] = [
-      `workspaceRoot: ${repoRoot}`,
-      ...(repoRoot !== path.resolve(ctx.cwd) ? [
-        `Native Pi tools run from ${ctx.cwd}. Pass absolute paths under ${repoRoot} to read and navigation tools, and run shell commands from that directory.`,
-      ] : []),
-      `mode: ${focusedResolved ? `focused (${focusedResolved.entry.target}, multi-doc enabled)` : "workspace-wide (multi-doc)"}`,
-      `activeSessionModel: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "configured via .proser/config.json"}`,
-      ...(availableModels.length > 0
-        ? [
-            `availablePiModels: ${availableModels.slice(0, 20).join(", ")}${availableModels.length > 20 ? `, ... (+${availableModels.length - 20} more)` : ""}`,
-          ]
-        : []),
-      `repoTaskDelegationAvailable: ${paseoEnabled}`,
-    ];
-
-    if (!hasConfig || !hasProduct) {
-      const missing = [!hasConfig && ".proser/config.json", !hasProduct && ".proser/PRODUCT.md"].filter(Boolean);
-      summaryLines.push(`Workspace setup is incomplete (${missing.join(", ")} missing). Offer to discover docs and generate guides with bootstrap_workspace or /proser-init.`);
-    }
-    if (docs.length === 0) {
-      summaryLines.push("workspaceDocs: none discovered yet");
-    } else {
-      summaryLines.push(`workspaceDocs (${docs.length} total):`);
-      for (const d of docs.slice(0, 25)) {
-        summaryLines.push(`- ${d.path} (surface=${d.surface})`);
+    const missing = [!hasConfig && ".proser/config.json", !hasProduct && ".proser/PRODUCT.md"].filter(Boolean);
+    const workspaceContext = {
+      workspace: [
+        `workspaceRoot: ${repoRoot}`,
+        ...(repoRoot !== path.resolve(ctx.cwd) ? [
+          `Native Pi tools run from ${ctx.cwd}. Pass absolute paths under ${repoRoot} to read and navigation tools, and run shell commands from that directory.`,
+        ] : []),
+      ].join("\n"),
+      focusedDoc: `focusedDoc: ${focusedResolved?.entry.target ?? "none (workspace-wide)"}`,
+      focusedSurface: focusedResolved ? `focusedSurface: ${focusedResolved.entry.surface}` : "",
+      focusedPlanPath: focusedResolved
+        ? `focusedPlanPath: ${focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`}`
+        : "",
+      model: `activeSessionModel: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "configured via .proser/config.json"}`,
+      availableModels: `availablePiModels: ${availableModels.slice(0, 20).join(", ") || "none reported"}${availableModels.length > 20 ? `, ... (+${availableModels.length - 20} more)` : ""}`,
+      delegation: `repoTaskDelegationAvailable: ${paseoEnabled}`,
+      setup: missing.length
+        ? `Workspace setup is incomplete (${missing.join(", ")} missing). Offer to discover docs and generate guides with bootstrap_workspace or /proser-init.`
+        : "",
+      docs: docs.length === 0 ? "workspaceDocs: none discovered yet" : [
+        `workspaceDocs (${docs.length} total):`,
+        ...docs.slice(0, 25).map((doc) => `- ${doc.path} (surface=${doc.surface})`),
+        ...(docs.length > 25 ? [`- ... (${docs.length - 25} more; call list_docs to inspect)`] : []),
+      ].join("\n"),
+    };
+    const contextLines = Object.entries(workspaceContext).flatMap(([key, value]) => {
+      const previous = previousWorkspaceContext?.[key];
+      if (value === previous) return [];
+      if (!value && previous) {
+        if (key === "setup") return ["Workspace setup is complete."];
+        return [`${key}: none`];
       }
-      if (docs.length > 25) {
-        summaryLines.push(`- ... (${docs.length - 25} more; call list_docs to inspect)`);
-      }
-    }
+      return value ? [value] : [];
+    });
 
-    const contextTokens = ctx.getContextUsage?.()?.tokens ?? undefined;
-    const consecutiveTonalRevisions = focusedResolved
-      ? (state.docs[focusedResolved.slug]?.consecutiveTonalRevisions ?? 0)
-      : docs.reduce((max, d) => Math.max(max, d.consecutiveTonalRevisions), 0);
     const recalibrationSuggestion = shouldSuggestRecalibration({
-      contextTokens,
-      consecutiveTonalRevisions,
+      contextTokens: ctx.getContextUsage?.()?.tokens,
+      consecutiveTonalRevisions: focusedResolved
+        ? (state.docs[focusedResolved.slug]?.consecutiveTonalRevisions ?? 0)
+        : docs.reduce((max, doc) => Math.max(max, doc.consecutiveTonalRevisions), 0),
     });
-    if (recalibrationSuggestion) {
-      summaryLines.push(`recalibrationSuggestion: ${recalibrationSuggestion}`);
-      if (recalibrationSuggestion !== lastRecalibrationSuggestion) {
-        lastRecalibrationSuggestion = recalibrationSuggestion;
-        ctx.ui?.notify?.(recalibrationSuggestion, "info");
-      }
-    } else {
-      lastRecalibrationSuggestion = null;
+    if (recalibrationSuggestion && recalibrationSuggestion !== lastRecalibrationSuggestion) {
+      contextLines.push(`recalibrationSuggestion: ${recalibrationSuggestion}`);
+      ctx.ui?.notify?.(recalibrationSuggestion, "info");
     }
+    lastRecalibrationSuggestion = recalibrationSuggestion;
 
-    const focusedPlanPath = focusedResolved
-      ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
-      : undefined;
-
-    if (promotedTitles.size) whispers.push(`Saved to .proser/TASTE.md: ${[...promotedTitles].join(", ")}.`);
-    const tasteGuide = promotedTitles.size ? await resolveTasteGuide(repoRoot, config) : guides.taste;
-
-    const systemPrompt = buildInteractiveCuratorPrompt({
-      focusedDoc: focusedResolved?.entry.target,
-      focusedSurface: focusedResolved?.entry.surface,
-      focusedPlanPath,
-      productGuide: guides.product,
-      tasteGuide,
-      planGuide: guides.plan,
-      curatorGuide: guides.curator,
-      repoTaskDelegationEnabled: paseoEnabled,
-      workspaceSummary: summaryLines.join("\n"),
-    });
+    const savedTaste = promotedRules.size ? await resolveTasteGuide(repoRoot, config) : guides.taste;
+    const guideSnapshot = {
+      "PRODUCT.md": guides.product, "TASTE.md": savedTaste,
+      "PLANS.md": guides.plan, "EDITORIAL.md": guides.editorial,
+    };
+    const notices = workspaceNotices.get(repoRoot) ?? new Set<string>();
+    workspaceNotices.delete(repoRoot);
+    if (previousGuides) {
+      for (const [file, content] of Object.entries(guideSnapshot)) {
+        if (content !== previousGuides[file] && (file !== "TASTE.md" || !promotedRules.size)) {
+          notices.add(`Editorial guide changed: ${file}. Check the current guide before relying on the session snapshot.`);
+        }
+      }
+    }
+    previousGuides = guideSnapshot;
+    previousWorkspaceContext = workspaceContext;
+    contextLines.push(...notices);
+    if (promotedRules.size) {
+      whispers.push("Saved to .proser/TASTE.md:\n" + [...promotedRules.values()]
+        .map(({ title, rule }) => `- ${title}: ${rule}`).join("\n"));
+    }
 
     return {
       systemPrompt,
-      ...(whispers.length > 0 || reviewNotes.length > 0
+      ...(contextLines.length > 0 || whispers.length > 0 || reviewNotes.length > 0
         ? {
             message: {
               customType: "editorial_alignment",
               content: [
+                ...(contextLines.length ? [`## Workspace & focus context\n${contextLines.join("\n")}`] : []),
                 ...(reviewNotes.length ? [`## Human draft review\n${reviewNotes.join("\n\n")}`] : []),
                 ...(whispers.length ? [`## Alignment note\n${whispers.join("\n\n")}`] : []),
               ].join("\n\n"),
-              display: reviewNotes.length > 0 || displayWhispers,
+              display: reviewNotes.length > 0 || (whispers.length > 0 && displayWhispers),
               details: { source: "alignment_coach" },
             },
           }
@@ -1693,7 +1720,7 @@ export function registerProserPiExtension(
       properties: {
         file: {
           type: "string",
-          description: "TASTE.md, WRITER.md, REVIEW.md, CURATOR.md, PLANS.md, or surfaces/<name>.md.",
+          description: "PRODUCT.md, TASTE.md, WRITER.md, REVIEW.md, EDITORIAL.md, PLANS.md, or surfaces/<name>.md.",
           pattern: EDITORIAL_GUIDE_PATH.source,
         },
         content: { type: "string", description: "Complete markdown content of the guide." },
@@ -1719,6 +1746,7 @@ export function registerProserPiExtension(
         content,
       });
       if (!writeResult.ok) return reject(writeResult.error);
+      if (writeResult.changed) noteWorkspaceChange(repoRoot, `Editorial guide changed: ${file}. Check the current guide before relying on the session snapshot.`);
       return {
         content: [
           {
@@ -2910,7 +2938,9 @@ export function registerProserPiExtension(
 
   const runBootstrap = async (ctx: PiExtensionContextLike, overwrite: boolean, dryRun: boolean) => {
     const { repoRoot, config } = await resolveWorkspace(ctx);
-    return bootstrapWorkspace({ repoRoot, config, llm: getLlm(ctx), overwrite, dryRun });
+    const result = await bootstrapWorkspace({ repoRoot, config, llm: getLlm(ctx), overwrite, dryRun });
+    if (!result.dryRun) noteWorkspaceChange(repoRoot, describeBootstrap(result));
+    return result;
   };
   const describeBootstrap = (result: Awaited<ReturnType<typeof bootstrapWorkspace>>) => {
     const files = result.files.length ? result.files.join(", ") : "no guide changes";
@@ -3396,7 +3426,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-write", {
-    description: "Ask the Curator to dispatch Proser's Writer now (optional note)",
+    description: "Ask the Editorial agent to dispatch Proser's Writer now (optional note)",
     handler(args) {
       const note = args.trim();
       pi.sendUserMessage?.(
@@ -3408,7 +3438,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-fresh", {
-    description: "Ask the Curator to rotate to a fresh Writer session now (optional note)",
+    description: "Ask the Editorial agent to rotate to a fresh Writer session now (optional note)",
     handler(args) {
       const note = args.trim();
       pi.sendUserMessage?.(
@@ -3433,7 +3463,7 @@ export function registerProserPiExtension(
 
   pi.registerCommand("proser-recalibrate", {
     description:
-      "Distill locked invariants and session traps into a fresh-eyes Curator handoff (/proser-recalibrate [--neutral|--diagnostic] [note])",
+      "Distill locked invariants and session traps into a fresh-eyes Editorial handoff (/proser-recalibrate [--neutral|--diagnostic] [note])",
     async handler(args, ctx) {
       const { mode, userNote } = parseRecalibrateArgs(args);
 
@@ -3443,6 +3473,7 @@ export function registerProserPiExtension(
           ...(userNote ? { customInstructions: userNote } : {}),
           onComplete: () => {
             pendingRecalibration = null;
+            resetEditorialContext();
           },
           onError: (error) => {
             pendingRecalibration = null;
@@ -3459,6 +3490,7 @@ export function registerProserPiExtension(
           mode,
           userNote,
         });
+        resetEditorialContext();
         const savedLabel = result.relativeHandoffPath ?? result.handoffPath ?? "handoff";
         ctx.ui?.notify?.(
           `Editorial recalibration (${result.mode}, ~${result.estimatedTokens} tokens) saved to ${savedLabel}`,

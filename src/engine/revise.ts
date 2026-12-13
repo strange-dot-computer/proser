@@ -823,7 +823,7 @@ export async function reviseDocument(options: ReviseOptions): Promise<ReviseResu
       }
     }
 
-    // Persist latest review flags into state telemetry for the Curator's next lifecycle decision.
+    // Persist latest review flags into state telemetry for the Editorial agent's next lifecycle decision.
     const latestState = await loadState(options.repoRoot);
     if (latestState.docs[slug]) {
       latestState.docs[slug].lastReviewFlags = collectReviewFlags(postScan, verdicts);

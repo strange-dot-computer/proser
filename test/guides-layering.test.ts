@@ -23,14 +23,14 @@ afterEach(async () => {
 });
 
 describe("resolveLayeredGuides", () => {
-  it("auto-discovers shared TASTE.md, per-agent CURATOR/WRITER/REVIEW, optional PLANS, and surface guides", async () => {
+  it("auto-discovers shared TASTE.md, per-agent EDITORIAL/WRITER/REVIEW, optional PLANS, and surface guides", async () => {
     const globalDir = await makeTempDir("proser-global-");
     const repo = await makeTempDir("proser-repo-");
     await mkdir(path.join(repo, ".proser", "surfaces"), { recursive: true });
 
     await writeFile(path.join(globalDir, "TASTE.md"), "Global taste: crisp peer tone.\n", "utf8");
     await writeFile(path.join(repo, "TASTE.md"), "Repo taste: never hedge AUTH_MODE.\n", "utf8");
-    await writeFile(path.join(repo, ".proser", "CURATOR.md"), "Curator: guard altitude.\n", "utf8");
+    await writeFile(path.join(repo, ".proser", "EDITORIAL.md"), "Editorial: guard altitude.\n", "utf8");
     await writeFile(path.join(repo, ".proser", "WRITER.md"), "Writer: cut dead weight.\n", "utf8");
     await writeFile(path.join(repo, ".proser", "REVIEW.md"), "Review: flag passive fluff.\n", "utf8");
     await writeFile(path.join(repo, ".proser", "PLANS.md"), "Plans: terse bullets only.\n", "utf8");
@@ -50,12 +50,29 @@ describe("resolveLayeredGuides", () => {
       guides.taste!.indexOf("Repo taste"),
     );
 
-    expect(guides.curator).toBe("Curator: guard altitude.");
+    expect(guides.editorial).toBe("Editorial: guard altitude.");
     expect(guides.writer).toBe("Writer: cut dead weight.");
     expect(guides.review).toBe("Review: flag passive fluff.");
     expect(guides.plan).toBe("Plans: terse bullets only.");
     expect(guides.surface).toContain("# README Surface");
     expect(guides.surface).not.toContain("name: readme-skill");
+  });
+
+  it("prefers canonical Editorial guides while loading legacy guide paths as a fallback", async () => {
+    const globalDir = await makeTempDir("proser-global-");
+    const repo = await makeTempDir("proser-repo-");
+    await mkdir(path.join(repo, ".proser"));
+    await writeFile(path.join(repo, ".proser/CURATOR.md"), "Legacy file.");
+    await writeFile(path.join(repo, "legacy.md"), "Legacy configured guide.");
+    const config = createDefaultConfig();
+    config.guides = { curator: "legacy.md" };
+    expect((await resolveLayeredGuides(repo, config, "guide", { globalDir })).editorial)
+      .toBe("Legacy file.\n\nLegacy configured guide.");
+    await writeFile(path.join(repo, ".proser/EDITORIAL.md"), "Canonical file.");
+    await writeFile(path.join(repo, "canonical.md"), "Canonical configured guide.");
+    config.guides.editorial = "canonical.md";
+    expect((await resolveLayeredGuides(repo, config, "guide", { globalDir })).editorial)
+      .toBe("Canonical file.\n\nCanonical configured guide.");
   });
 
   it("loads PRODUCT.md for each drafting path without reading a legacy exemplar into the prompt", async () => {

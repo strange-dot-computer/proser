@@ -38,7 +38,7 @@ afterEach(async () => {
 });
 
 describe("Proser v0.2 writing harness engine", () => {
-  it("supports Curator steering (steerPrompt, background, peerDocs, anchored existingDoc) and Writer continue vs. fresh rotation", async () => {
+  it("supports Editorial steering (steerPrompt, background, peerDocs, anchored existingDoc) and Writer continue vs. fresh rotation", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, "docs"), { recursive: true });
     const peers = Array.from({ length: 6 }, (_, i) => `docs/peer-${i}.md`);
@@ -445,7 +445,7 @@ describe("Proser v0.2 writing harness engine", () => {
             };
           }
           if (plannerCount === 2) {
-            // Even if Curator asks to continue after a manual edit, harness upgrades to fresh_doc anchored
+            // Even if Editorial asks to continue after a manual edit, harness upgrades to fresh_doc anchored
             return {
               text: JSON.stringify({
                 mode: "continue",
@@ -527,12 +527,12 @@ describe("Proser v0.2 writing harness engine", () => {
     });
   });
 
-  it("routes TASTE.md to Curator and Writer while scoping CURATOR.md/PLANS.md, WRITER.md/surfaces, and REVIEW.md to their owning agents", async () => {
+  it("routes TASTE.md to Editorial and Writer while scoping EDITORIAL.md/PLANS.md, WRITER.md/surfaces, and REVIEW.md to their owning agents", async () => {
     const repo = await makeTempRepo();
     await mkdir(path.join(repo, ".proser", "surfaces"), { recursive: true });
     await writeFile(path.join(repo, "TASTE.md"), "SHARED_TASTE_TOKEN: direct engineering voice.", "utf8");
-    await writeFile(path.join(repo, "CURATOR.md"), "CURATOR_RULE_TOKEN: reject laundry lists.", "utf8");
-    await writeFile(path.join(repo, "PLANS.md"), "CURATOR_PLAN_TOKEN: terse bullets only.", "utf8");
+    await writeFile(path.join(repo, "EDITORIAL.md"), "EDITORIAL_RULE_TOKEN: reject laundry lists.", "utf8");
+    await writeFile(path.join(repo, "PLANS.md"), "EDITORIAL_PLAN_TOKEN: terse bullets only.", "utf8");
     await writeFile(path.join(repo, "WRITER.md"), "WRITER_STYLE_TOKEN: vary sentence cadence.", "utf8");
     await writeFile(path.join(repo, "REVIEW.md"), "COLD_REVIEW_TOKEN: catch dead weight.", "utf8");
     await writeFile(
@@ -584,8 +584,8 @@ describe("Proser v0.2 writing harness engine", () => {
     const coldReq = captured.find((r) => r.role === "coldReader")!;
 
     expect(plannerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
-    expect(plannerReq.systemPrompt).toContain("CURATOR_RULE_TOKEN");
-    expect(plannerReq.systemPrompt).toContain("CURATOR_PLAN_TOKEN");
+    expect(plannerReq.systemPrompt).toContain("EDITORIAL_RULE_TOKEN");
+    expect(plannerReq.systemPrompt).toContain("EDITORIAL_PLAN_TOKEN");
     expect(plannerReq.systemPrompt).not.toContain("WRITER_STYLE_TOKEN");
     expect(plannerReq.systemPrompt).not.toContain("WRITER_SURFACE_TOKEN");
     expect(plannerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
@@ -593,15 +593,15 @@ describe("Proser v0.2 writing harness engine", () => {
     expect(writerReq.systemPrompt).toContain("SHARED_TASTE_TOKEN");
     expect(writerReq.systemPrompt).toContain("WRITER_STYLE_TOKEN");
     expect(writerReq.systemPrompt).toContain("WRITER_SURFACE_TOKEN");
-    expect(writerReq.systemPrompt).not.toContain("CURATOR_RULE_TOKEN");
-    expect(writerReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("EDITORIAL_RULE_TOKEN");
+    expect(writerReq.systemPrompt).not.toContain("EDITORIAL_PLAN_TOKEN");
     expect(writerReq.systemPrompt).not.toContain("COLD_REVIEW_TOKEN");
 
     expect(coldReq.systemPrompt).toContain("COLD_REVIEW_TOKEN");
-    expect(coldReq.systemPrompt).not.toContain("CURATOR_PLAN_TOKEN");
+    expect(coldReq.systemPrompt).not.toContain("EDITORIAL_PLAN_TOKEN");
   });
 
-  it("surfaces Curator suggestedGuidance without mutating files and scopes lint.forbidEmDash to output prose", async () => {
+  it("surfaces Editorial suggestedGuidance without mutating files and scopes lint.forbidEmDash to output prose", async () => {
     const repo = await makeTempRepo();
     const cfgPath = path.join(repo, ".proser", "config.json");
     const cfg = JSON.parse(await readFile(cfgPath, "utf8"));

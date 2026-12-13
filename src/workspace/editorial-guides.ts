@@ -10,7 +10,7 @@ export async function validateAndWriteProserGuide(params: {
   config: ProserConfig;
   relativeFile: string;
   content: string;
-}): Promise<{ ok: true; absolutePath: string; warnings: string[] } | { ok: false; error: string }> {
+}): Promise<{ ok: true; absolutePath: string; changed: boolean; warnings: string[] } | { ok: false; error: string }> {
   const guideRoot = path.join(params.repoRoot, ".proser");
   const absolutePath = path.join(guideRoot, params.relativeFile);
   if (
@@ -54,8 +54,14 @@ export async function validateAndWriteProserGuide(params: {
     }
   }
 
-  await writeFileAtomic(absolutePath, `${params.content.trimEnd()}\n`);
-  return { ok: true, absolutePath, warnings };
+  const content = `${params.content.trimEnd()}\n`;
+  const info = await lstat(absolutePath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  const changed = !info?.isFile() || await readTextIfExists(absolutePath) !== content;
+  if (changed) await writeFileAtomic(absolutePath, content);
+  return { ok: true, absolutePath, changed, warnings };
 }
 
 export function formatTasteRule(title: string, rule: string): string {
