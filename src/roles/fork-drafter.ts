@@ -100,7 +100,7 @@ export async function runForkDrafter(params: ForkTransport & {
     ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
     : "the full document";
   const content = [
-    `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Output Markdown only.`,
+    `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Tools are disabled for this drafting pass: ignore any earlier instruction to delegate drafting and output only the finished Markdown document.`,
     params.direction.trim(),
     ...(exemplar ? ["Voice exemplar (match tone and rhythm without copying phrasing)", exemplar] : []),
   ].filter(Boolean).join("\n\n");
@@ -110,15 +110,24 @@ export async function runForkDrafter(params: ForkTransport & {
       ...params.prefix,
       messages: [...params.prefix.messages, { role: "user", content, timestamp: Date.now() }],
     });
-    if (response.stopReason === "error" || response.stopReason === "aborted" ||
-        response.content.some((block) => block.type === "toolCall")) {
-      throw new Error(response.errorMessage ?? "The Curator fork did not complete a draft.");
+    const toolCalls = response.content
+      .filter((block): block is Extract<typeof block, { type: "toolCall" }> => block.type === "toolCall")
+      .map((block) => block.name);
+    if (response.stopReason === "error" || response.stopReason === "aborted" || toolCalls.length > 0) {
+      const detail = response.errorMessage
+        ?? (toolCalls.length > 0
+          ? `Curator fork attempted tool call(s) (${toolCalls.join(", ")}) instead of outputting Markdown.`
+          : `Curator fork stopped with stopReason="${response.stopReason}".`);
+      throw new Error(detail);
     }
     text = response.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
   } else {
     const response = await params.complete([...params.messages, { role: "user", content }]);
     if (response.stopReason !== "stop" || response.toolCalls.length) {
-      throw new Error("The Curator fork did not complete a draft.");
+      const detail = response.toolCalls.length > 0
+        ? `Curator fork attempted tool call(s) (${response.toolCalls.map((t) => t.name).join(", ")}) instead of outputting Markdown.`
+        : `Curator fork stopped with stopReason="${response.stopReason}".`;
+      throw new Error(detail);
     }
     text = response.text;
   }

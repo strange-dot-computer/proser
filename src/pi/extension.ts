@@ -77,6 +77,7 @@ import { fileExists, readTextIfExists, sha256, withDocLock, writeFileAtomic } fr
 import {
   captureManualIdeDiff,
   dismissShadowEntry,
+  getWriterSnapshotPath,
   listShadowRubricEntries,
   loadShadowRubric,
   markShadowEntryPromoted,
@@ -264,7 +265,7 @@ const defaultGitExec: CommandExecutor = async (command, args, options) => {
   };
 };
 
-const NATIVE_DISCOVERY_TOOLS = new Set(["read", "grep", "find", "ls", "bash"]);
+const NATIVE_DISCOVERY_TOOLS = new Set(["read", "edit", "write", "grep", "find", "ls", "bash"]);
 
 const CORE_PROSER_TOOLS = [
   "list_docs",
@@ -797,7 +798,39 @@ export function registerProserPiExtension(
 
   pi.on("tool_call", async (event: ToolCallEventLike, ctx) => {
     const { repoRoot, config } = await resolveWorkspace(ctx);
-    return intentGuard.evaluate(event, config, ctx, { repoRoot, focusedDoc });
+    return intentGuard.evaluate(event, config, ctx, {
+      repoRoot,
+      focusedDoc,
+      latestUserTurn: currentUserTurn || latestUserTurn,
+    });
+  });
+
+  pi.on("tool_result", async (event: { toolName?: string; input?: Record<string, unknown>; isError?: boolean }, ctx) => {
+    if (event?.toolName !== "edit" || event?.isError) return;
+    const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
+    if (!rawPath) return;
+    try {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const resolvedPath = path.resolve(ctx.cwd, rawPath);
+      const relPosix = path.relative(path.resolve(repoRoot), resolvedPath).split(path.sep).join("/");
+      if (!relPosix || relPosix.startsWith("../") || relPosix.startsWith(".proser/") || !/\.(md|mdx)$/i.test(relPosix)) {
+        return;
+      }
+      const { slug } = resolveDocEntry(config, relPosix);
+      const state = await loadState(repoRoot);
+      const docState = state.docs[slug];
+      if (!docState) return;
+      const updated = await readTextIfExists(resolvedPath);
+      if (updated === null) return;
+      docState.lastCompiledHash = sha256(updated);
+      await saveState(repoRoot, state);
+      const snapshotPath = getWriterSnapshotPath(repoRoot, slug);
+      if (await fileExists(snapshotPath)) {
+        await writeFileAtomic(snapshotPath, updated);
+      }
+    } catch {
+      // Best-effort state sync; never fail a completed tool result.
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -866,6 +899,7 @@ export function registerProserPiExtension(
 
   let curatorPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
   let latestUserTurn = "";
+  let currentUserTurn = "";
   pi.on("context_with_system", (event: { messages: Array<{ role: string; content?: unknown; timestamp?: number }> }, ctx) => {
     const messages = event.messages;
     latestUserTurn = latestUserText(messages as Message[]);
@@ -921,6 +955,10 @@ export function registerProserPiExtension(
   pi.on("before_agent_start", async (event, ctx) => {
     curatorPrefix = undefined;
     latestUserTurn = "";
+    currentUserTurn =
+      typeof event?.prompt === "string" && event.prompt.trim()
+        ? event.prompt.trim()
+        : "";
     const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
     syncActiveTools(paseoEnabled);
 
@@ -1624,18 +1662,13 @@ export function registerProserPiExtension(
     name: "draft_doc",
     label: "Dispatch Writer",
     description:
-      "Draft or revise a document from the agreed editorial direction. Automatic routing can use a Curator fork, a fresh Writer, or both.",
+      "Draft or revise a document from the agreed editorial direction. Generates both a Curator-fork candidate and a fresh Writer candidate when available, then compares them via pairwise review.",
     parameters: {
       type: "object",
       properties: {
         doc: {
           type: "string",
           description: "Repo-relative markdown path or doc slug to write (required unless a focus doc is pinned).",
-        },
-        strategy: {
-          type: "string",
-          enum: ["auto", ...DRAFT_STRATEGIES],
-          description: "Choose automatic routing, a Curator fork, parallel drafts, or a fresh Writer.",
         },
         tonal_correction: {
           type: "boolean",
@@ -1741,16 +1774,10 @@ export function registerProserPiExtension(
         const state = (await loadState(repoRoot)).docs[slug];
         const classify = createDraftClassifier(ctx, signal);
         const fork = getFork(ctx, signal);
-        const explicitStrategy = DRAFT_STRATEGIES.find((item) => item === params.strategy);
-        const routed = explicitStrategy ?? await routeDraftStrategy({
-            lifecycle, surface: entry.surface, targetSection,
-            latestUserTurn: latestUserTurn || steerPrompt,
-            writerTurnCount: state?.writerTurnCount ?? 0,
-            consecutiveTonalRevisions: state?.consecutiveTonalRevisions ?? 0,
-          }, classify);
-        const strategy: DraftDispatchStrategy = fork ? routed : "fresh_only";
-        const useFreshLifecycle = routed === "fork_and_fresh" || explicitStrategy === "fresh_only" ||
-          (routed === "fresh_only" && Boolean(fork)) || (state?.consecutiveTonalRevisions ?? 0) >= 2;
+        // Always race Fork + Fresh whenever a live Curator context is available so every draft
+        // gets two independent candidates for pairwise evaluation.
+        const strategy: DraftDispatchStrategy = fork ? "fork_and_fresh" : "fresh_only";
+        const useFreshLifecycle = strategy === "fork_and_fresh" || (state?.consecutiveTonalRevisions ?? 0) >= 2;
         const tonalCorrection = params.tonal_correction === true;
         const background = typeof params.background === "string" ? params.background : undefined;
         const writerConfig: ProserConfig =
@@ -1801,19 +1828,31 @@ export function registerProserPiExtension(
         };
         const [forkResult, freshResult] = await Promise.allSettled([
           strategy === "fresh_only" ? undefined : draftFork(),
-          strategy === "fork_only" ? undefined : fresh(),
+          fresh(),
         ]);
         signal?.throwIfAborted();
         const a = forkResult.status === "fulfilled" ? forkResult.value : undefined;
         const b = freshResult.status === "fulfilled" ? freshResult.value : undefined;
+        const forkError = forkResult.status === "rejected"
+          ? (forkResult.reason instanceof Error ? forkResult.reason.message : String(forkResult.reason))
+          : undefined;
+        const freshError = freshResult.status === "rejected"
+          ? (freshResult.reason instanceof Error ? freshResult.reason.message : String(freshResult.reason))
+          : undefined;
         let compiled = b?.status === "ok" ? b : a ?? b;
         if (!compiled) {
+          if (forkError && freshError) {
+            throw new Error(`Both candidate drafts failed. Fork: ${forkError} | Fresh: ${freshError}`);
+          }
           throw forkResult.status === "rejected" ? forkResult.reason
             : freshResult.status === "rejected" ? freshResult.reason : new Error("No drafts were produced.");
         }
         const verdicts: string[] = [];
-        if (forkResult.status === "rejected" || freshResult.status === "rejected") {
-          verdicts.push(forkResult.status === "rejected" ? "Curator fork failed." : "Fresh Writer failed.");
+        if (forkError) {
+          verdicts.push(`Curator fork failed (${forkError}).`);
+        }
+        if (freshError) {
+          verdicts.push(`Fresh Writer failed (${freshError}).`);
         }
         const scanOptions = resolveStaticScanOptions(config);
         let collapsed = false;
@@ -1986,7 +2025,9 @@ export function registerProserPiExtension(
                   file: a.status === "ok" ? "fork.md" : null,
                   wordCount: a.status === "ok" ? analyzeProse(a.after, scanOptions).wordCount : 0,
                 }
-              : null,
+              : forkError
+                ? { status: "error", model: forkModelLabel, error: forkError }
+                : null,
             fresh: b
               ? {
                   status: b.status,
@@ -1994,7 +2035,9 @@ export function registerProserPiExtension(
                   file: b.status === "ok" ? "fresh.md" : null,
                   wordCount: b.status === "ok" ? analyzeProse(b.after, scanOptions).wordCount : 0,
                 }
-              : null,
+              : freshError
+                ? { status: "error", model: writerModelLabel, error: freshError }
+                : null,
             pairwise: pairwiseRecord,
             preFlight: preFlightRecord,
             repair: {

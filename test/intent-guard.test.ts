@@ -44,7 +44,7 @@ function makeClassifierCtx(choice: string, confidence = 0.9) {
 
 describe("Proser Pi tool_call intent guard", () => {
   const config: ProserConfig = createDefaultConfig();
-  it("nudges once on classifier-detected draft prose and honors the deterministic steer budget", async () => {
+  it("nudges once on classifier-detected draft prose, allows long steering by default, and honors an explicit steer budget", async () => {
     const guard = createToolCallIntentGuard();
     const { ctx, classifyCalls } = makeClassifierCtx("verbatim_ghostwriting");
     const dispatch = {
@@ -53,9 +53,100 @@ describe("Proser Pi tool_call intent guard", () => {
     };
     expect(await guard.evaluate(dispatch, config, ctx)).toMatchObject({ block: true });
     expect(await guard.evaluate(dispatch, config, ctx)).toBeUndefined();
+
+    // Long steer prompts (> 1800 chars) are allowed when maxSteerChars is not configured
+    const longSteer = {
+      toolName: "draft_doc",
+      input: { steer_prompt: "A".repeat(3500) },
+    };
+    expect(await guard.evaluate(longSteer, config, { cwd: "/repo" })).toBeUndefined();
+
     const shortBudget = { ...config, writer: { maxSteerChars: 20 } };
     expect(await guard.evaluate(dispatch, shortBudget, { cwd: "/repo" })).toMatchObject({ block: true });
     expect(classifyCalls).toHaveLength(1);
+  });
+
+  it("allows native edit on .proser/ plans/guides and turn-scoped surgical doc edits when explicitly requested", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-guard-edit-"));
+    try {
+      await mkdir(path.join(repoRoot, ".proser/plans"), { recursive: true });
+      await writeFile(path.join(repoRoot, "README.md"), "# Demo\n\nOld phrase.\n");
+
+      const guard = createToolCallIntentGuard();
+      const target = { repoRoot, focusedDoc: "README.md" };
+
+      // Plans and guides under .proser/ pass without calling the classifier
+      const { ctx: draftingCtx, classifyCalls: draftingCalls } = makeClassifierCtx("editorial_drafting", 0.95);
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: ".proser/plans/readme.plan.md", oldText: "a", newText: "b" } },
+          config,
+          { ...draftingCtx, cwd: repoRoot },
+          target,
+        ),
+      ).toBeUndefined();
+      expect(draftingCalls).toHaveLength(0);
+
+      // Internal .proser/ state files and source code are always blocked
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: ".proser/shadow-rubric.json", oldText: "a", newText: "b" } },
+          config,
+          { ...draftingCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: "Edit the shadow rubric directly." },
+        ),
+      ).toMatchObject({ block: true });
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: "src/index.ts", oldText: "a", newText: "b" } },
+          config,
+          { ...draftingCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: "Change x to y in src/index.ts." },
+        ),
+      ).toMatchObject({ block: true });
+
+      // Open-ended editorial request stays blocked on target docs
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: "README.md", oldText: "Old phrase.", newText: "New phrase." } },
+          config,
+          { ...draftingCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: "Tighten the opening so it feels less salesy." },
+        ),
+      ).toMatchObject({ block: true });
+
+      // Explicit surgical edit approved by classifier at >= 0.80 confidence passes for `edit`, never `write`
+      const { ctx: surgicalCtx } = makeClassifierCtx("explicit_surgical_edit", 0.92);
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: "README.md", oldText: "Old phrase.", newText: "Exact phrase." } },
+          config,
+          { ...surgicalCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: 'Replace "Old phrase." with "Exact phrase." in README.md.' },
+        ),
+      ).toBeUndefined();
+      expect(
+        await guard.evaluate(
+          { toolName: "write", input: { path: "README.md", content: "# Full overwrite" } },
+          config,
+          { ...surgicalCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: 'Replace "Old phrase." with "Exact phrase." in README.md.' },
+        ),
+      ).toMatchObject({ block: true });
+
+      // Low-confidence surgical approval (< 0.80) stays blocked
+      const { ctx: lowConfCtx } = makeClassifierCtx("explicit_surgical_edit", 0.72);
+      expect(
+        await guard.evaluate(
+          { toolName: "edit", input: { path: "README.md", oldText: "Old phrase.", newText: "Exact phrase." } },
+          config,
+          { ...lowConfCtx, cwd: repoRoot },
+          { ...target, latestUserTurn: "Tweak the wording slightly." },
+        ),
+      ).toMatchObject({ block: true });
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+    }
   });
 
 

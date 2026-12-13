@@ -168,11 +168,11 @@ describe("Proser interactive Pi extension", () => {
       await fn({}, ctx);
     }
 
-    // Native discovery/navigation tools remain active; edit and write stay stripped
+    // Native tools remain active; edit and write are guarded by intent-guard to .proser/ plans & guides (and turn-scoped surgical doc edits)
     expect(h.getActiveTools()).toContain("read");
+    expect(h.getActiveTools()).toContain("edit");
+    expect(h.getActiveTools()).toContain("write");
     expect(h.getActiveTools()).toContain("bash");
-    expect(h.getActiveTools()).not.toContain("edit");
-    expect(h.getActiveTools()).not.toContain("write");
     expect(h.getActiveTools()).toContain("list_docs");
     expect(h.getActiveTools()).toContain("read_doc");
     expect(h.getActiveTools()).toContain("doc_diff");
@@ -182,9 +182,21 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).not.toContain("delegate_repo_task");
     expect(h.tools.has("proser_delegate_paseo")).toBe(false);
 
-    // tool_call hook intercepts direct markdown shell writes
+    // tool_call hook allows edit on .proser/ plans/guides, blocks target prose & protected .proser/ state
     const toolCallHandlers = h.handlers.get("tool_call") ?? [];
     expect(toolCallHandlers.length).toBeGreaterThan(0);
+    expect(
+      await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/plans/readme.plan.md" } }, ctx),
+    ).toBeUndefined();
+    expect(
+      await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/TASTE.md" } }, ctx),
+    ).toBeUndefined();
+    expect(
+      await toolCallHandlers[0]({ toolName: "edit", input: { path: "README.md" } }, ctx),
+    ).toMatchObject({ block: true });
+    expect(
+      await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/shadow-rubric.json" } }, ctx),
+    ).toMatchObject({ block: true });
     const blockedProse = await toolCallHandlers[0](
       { toolName: "bash", input: { command: "echo hi > README.md" } },
       ctx,
@@ -1480,7 +1492,7 @@ describe("Proser interactive Pi extension", () => {
 
     const writeRes = await h.tools.get("draft_doc").execute(
       "tc-fork-fresh",
-      { doc: "README.md", lifecycle: "fresh_doc", strategy: "fork_and_fresh", steer_prompt: "Rewrite the opening." },
+      { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Rewrite the opening." },
       undefined,
       undefined,
       ctx,
@@ -1547,5 +1559,136 @@ describe("Proser interactive Pi extension", () => {
     );
     const beforeAfterDraft = await h.handlers.get("before_agent_start")![0]({}, ctx);
     expect(beforeAfterDraft.systemPrompt).toBe(beforeFirst.systemPrompt);
+  });
+
+  it("defaults writer and critic to the active session model, omits strategy param, races Fork + Fresh on continue, and surfaces combined failure diagnostics", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "proser-pi-ext-"));
+    tempDirs.push(repo);
+    await writeFile(path.join(repo, "README.md"), "# Demo\n\nInitial text.\n", "utf8");
+
+    const requests: LlmRequest[] = [];
+    const forkCalls: Context[] = [];
+    const activeModel = { id: "gemini-4-neon", provider: "google-ai-ultra", api: "google-generative-ai" as const };
+    const disabledFirstModel = { id: "claude-fable-5", provider: "opencode", api: "anthropic-messages" as const };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          requests.push(req);
+          if (req.role === "critic") {
+            return {
+              text: "",
+              toolCalls: [{
+                id: "pw",
+                name: "submit_pairwise_review",
+                arguments: {
+                  margin: "B+",
+                  pillars: { altitude: "B+", voice_anti_slop: "tie", grounding: "tie", concision: "tie" },
+                  rationale: "Fresh candidate is tighter.",
+                  remainingDefects: [],
+                },
+              }],
+              stopReason: "toolUse",
+            };
+          }
+          return { text: "# Demo\n\nFresh draft on session model.\n", toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+
+    // draft_doc should not expose a manual strategy selector
+    expect(h.tools.get("draft_doc").parameters.properties.strategy).toBeUndefined();
+
+    const ctx = {
+      ...h.makeCtx(repo),
+      model: activeModel,
+      getSystemPrompt: () => "Curator prompt",
+      modelRegistry: {
+        find: () => undefined,
+        getAvailable: () => [disabledFirstModel, activeModel],
+        streamSimple: (_m: unknown, context: Context) => {
+          forkCalls.push(context);
+          return {
+            result: async () => ({
+              stopReason: "stop" as const,
+              content: [{ type: "text" as const, text: "# Demo\n\nFork draft on session model." }],
+            }),
+          };
+        },
+      },
+    };
+
+    await h.handlers.get("context_with_system")![0](
+      {
+        messages: [
+          { role: "system", content: "Curator prompt", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Tighten the opening." }], timestamp: 2 },
+        ],
+      },
+      ctx,
+    );
+
+    const res = await h.tools.get("draft_doc").execute(
+      "tc-continue-race",
+      { doc: "README.md", lifecycle: "continue", steer_prompt: "Tighten the opening." },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(res.details.strategy).toBe("fork_and_fresh");
+    expect(forkCalls).toHaveLength(1);
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    for (const req of requests) {
+      expect(req.provider).toBe("google-ai-ultra");
+      expect(req.model).toBe("gemini-4-neon");
+    }
+
+    // When both Fork and Fresh fail, surface both failure reasons cleanly
+    const failingH = createHarness();
+    registerProserPiExtension(failingH.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(): Promise<LlmResponse> {
+          throw new Error("fresh 403 error");
+        },
+      },
+    });
+    const failingCtx = {
+      ...failingH.makeCtx(repo),
+      model: activeModel,
+      getSystemPrompt: () => "Curator prompt",
+      modelRegistry: {
+        find: () => undefined,
+        getAvailable: () => [activeModel],
+        streamSimple: () => ({
+          result: async () => ({
+            stopReason: "toolUse" as const,
+            content: [{ type: "toolCall" as const, id: "t1", name: "draft_doc", arguments: {} }],
+          }),
+        }),
+      },
+    };
+    await failingH.handlers.get("context_with_system")![0](
+      {
+        messages: [
+          { role: "system", content: "Curator prompt", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Draft." }], timestamp: 2 },
+        ],
+      },
+      failingCtx,
+    );
+    await expect(
+      failingH.tools.get("draft_doc").execute(
+        "tc-both-fail",
+        { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Draft." },
+        undefined,
+        undefined,
+        failingCtx,
+      ),
+    ).rejects.toThrow(/draft_doc.*fresh 403 error/);
   });
 });
