@@ -34,6 +34,7 @@ import {
 import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
 import {
   createToolCallIntentGuard,
+  detectDirectDrivenWriting,
   type PiClassifierModelLike,
   type PiClassifierResultLike,
   type ToolCallEventLike,
@@ -1881,13 +1882,18 @@ export function registerProserPiExtension(
           : null;
         const forkModelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
 
-        type CandidateSource = "history_iterative" | "cold_blind" | "cold_iterative";
+        const directDriven = direction
+          ? await detectDirectDrivenWriting(direction, config, ctx)
+          : false;
+
+        type CandidateSource = "proposed_faithful" | "history_iterative" | "cold_blind" | "cold_iterative";
         interface DraftCandidate {
           source: CandidateSource;
           angle: string;
           after: string;
           passage: string;
           model: string | null;
+          isProposedFaithful?: boolean;
           average?: number;
           pillars?: ReviewerPillarScores;
           summary?: string;
@@ -1903,9 +1909,71 @@ export function registerProserPiExtension(
 
         const generationTasks: Array<{ label: string; run: () => Promise<{ candidates: DraftCandidate[]; gaps: WriterGap[] }> }> = [];
 
+        if (directDriven) {
+          generationTasks.push({
+            label: "proposed_faithful",
+            run: async () => {
+              if (fork) {
+                const parsed = await runForkDrafter({
+                  ...fork,
+                  repoRoot,
+                  docConfig: entry,
+                  direction,
+                  targetSection: section,
+                  mode: "faithful",
+                });
+                if (parsed.status === "needs_info") {
+                  return { candidates: [], gaps: parsed.gaps };
+                }
+                return {
+                  candidates: [{
+                    source: "proposed_faithful",
+                    angle: "Requested wording applied faithfully",
+                    after: assembleForkDraft(before, parsed.markdown, section),
+                    passage: parsed.markdown,
+                    model: forkModelLabel,
+                    isProposedFaithful: true,
+                  }],
+                  gaps: parsed.gaps,
+                };
+              }
+              const faithful = await runZeroContextWriter({
+                repoRoot,
+                docSlug: slug,
+                docConfig: entry,
+                config: writerConfig,
+                llm,
+                peerDocs,
+                allowResearchTools,
+                exec: options?.execOverride,
+                lifecycle: effectiveLifecycle,
+                anchored: true,
+                targetSection: section,
+                steerPrompt: `Apply the requested wording below faithfully with minimal surrounding integration; keep the proposed phrasing intact rather than rewriting it.\n\n${direction}`,
+                background,
+                dryRun: true,
+              });
+              if (faithful.status === "needs_info") {
+                return { candidates: [], gaps: faithful.gaps };
+              }
+              return {
+                candidates: [{
+                  source: "proposed_faithful",
+                  angle: "Requested wording applied faithfully",
+                  after: faithful.after,
+                  passage: faithful.passage ?? faithful.after,
+                  model: writerModelLabel,
+                  isProposedFaithful: true,
+                }],
+                gaps: faithful.gaps,
+              };
+            },
+          });
+        }
+
         if (fork) {
           generationTasks.push({
-            label: "history_iterative",
+            label: directDriven ? "history_challenger" : "history_iterative",
             run: async () => {
               const parsed = await runForkDrafter({
                 ...fork,
@@ -1913,6 +1981,7 @@ export function registerProserPiExtension(
                 docConfig: entry,
                 direction,
                 targetSection: section,
+                mode: directDriven ? "challenge" : "default",
               });
               if (parsed.status === "needs_info") {
                 return { candidates: [], gaps: parsed.gaps };
@@ -1920,7 +1989,9 @@ export function registerProserPiExtension(
               return {
                 candidates: [{
                   source: "history_iterative",
-                  angle: "Primary revision",
+                  angle: directDriven
+                    ? "Iterative alternative challenging the proposed wording"
+                    : "Primary revision",
                   after: assembleForkDraft(before, parsed.markdown, section),
                   passage: parsed.markdown,
                   model: forkModelLabel,
@@ -1947,6 +2018,7 @@ export function registerProserPiExtension(
               background,
               peerDocs,
               allowResearchTools,
+              challengeProposedProse: directDriven,
               exec: options?.execOverride,
             });
             if (multi.status === "needs_info") {
@@ -2111,10 +2183,10 @@ export function registerProserPiExtension(
           await Promise.all(ranked.map((cand) => scoreSingleCandidate(cand)));
           ranked.sort((x, y) => (y.average ?? 0) - (x.average ?? 0));
 
-          // Eliminate weak candidates (< 3.0) while keeping at least 2 finalists
+          // Eliminate weak candidates (< 3.0) while keeping at least 2 finalists and never dropping the requested-wording baseline
           const survivors: DraftCandidate[] = [];
           for (const cand of ranked) {
-            if (survivors.length < 2 || (cand.average ?? 0) >= 3.0) {
+            if (survivors.length < 2 || (cand.average ?? 0) >= 3.0 || cand.isProposedFaithful) {
               survivors.push(cand);
             } else {
               cand.eliminated = true;
@@ -2236,16 +2308,23 @@ export function registerProserPiExtension(
           }
         }
 
-        // Targeted repair pass on Candidate #1 when grounded defects exist
+        // Determine which candidate gets applied to disk:
+        // In direct-driven mode, apply the faithful proposed-wording baseline by default without mutating it via auto-repair,
+        // while keeping the blind ranking intact so higher-scoring challengers stand out clearly.
         let repairApplied = false;
         let preRepairMarkdown: string | undefined;
         let repairAppliedFindings: EditorialCritiqueFinding[] = [];
-        const winner = ranked[0]!;
+        const faithfulIdx = directDriven ? ranked.findIndex((cand) => cand.isProposedFaithful) : -1;
+        const appliedIndex = faithfulIdx >= 0 ? faithfulIdx : 0;
+        const appliedRank = appliedIndex + 1;
+        const appliedCand = ranked[appliedIndex]!;
 
-        const passageNorm = section ? winner.passage.replace(/\s+/g, " ") : undefined;
-        const actionableFindings = repairFindings
-          .filter(({ quote }) => !section || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
-          .slice(0, 2);
+        const passageNorm = section ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
+        const actionableFindings = appliedCand.isProposedFaithful
+          ? []
+          : repairFindings
+              .filter(({ quote }) => !section || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
+              .slice(0, 2);
         if (actionableFindings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0) {
           const repaired = await runZeroContextWriter({
             repoRoot,
@@ -2258,7 +2337,7 @@ export function registerProserPiExtension(
             exec: options?.execOverride,
             lifecycle: effectiveLifecycle,
             targetSection: section,
-            draftBase: winner.after,
+            draftBase: appliedCand.after,
             dryRun: true,
             background,
             steerPrompt: actionableFindings
@@ -2266,9 +2345,9 @@ export function registerProserPiExtension(
               .join("\n\n"),
           });
           if (repaired.status === "ok") {
-            preRepairMarkdown = winner.after;
-            winner.after = repaired.after;
-            winner.passage = repaired.passage ?? repaired.after;
+            preRepairMarkdown = appliedCand.after;
+            appliedCand.after = repaired.after;
+            appliedCand.passage = repaired.passage ?? repaired.after;
             repairApplied = true;
             repairAppliedFindings = actionableFindings;
           }
@@ -2287,7 +2366,7 @@ export function registerProserPiExtension(
           repoRoot,
           docSlug: slug,
           docConfig: entry,
-          markdown: winner.after,
+          markdown: appliedCand.after,
           turnCount: nextTurnCount,
           consecutiveTonalRevisions: 0,
           planContent,
@@ -2328,11 +2407,14 @@ export function registerProserPiExtension(
             target: entry.target,
             section: section ?? null,
             explore,
+            directDriven,
+            appliedCandidate: appliedRank,
             collapsed,
             candidateCount: candidates.length,
             ranked: ranked.map((cand, idx) => ({
               rank: idx + 1,
-              applied: idx === 0,
+              applied: idx === appliedIndex,
+              proposedFaithful: Boolean(cand.isProposedFaithful),
               file: `candidate-${idx + 1}.md`,
               source: cand.source,
               model: cand.model,
@@ -2387,7 +2469,11 @@ export function registerProserPiExtension(
             : "unscored";
 
         const headerLines: string[] = [
-          `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length}${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`,
+          appliedCand.isProposedFaithful && appliedRank > 1
+            ? `${workspace} Updated ${absolutePath} (applied Candidate ${appliedRank} of ${ranked.length} matching requested wording; blind Candidate 1 scored higher: ${(ranked[0]!.average ?? 0).toFixed(1)}/5 vs ${(appliedCand.average ?? 0).toFixed(1)}/5 - inspect alternatives below and consider switching with select_draft or offering Candidate 1 to the author).`
+            : appliedCand.isProposedFaithful
+              ? `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length} matching requested wording; ranked #1${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`
+              : `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length}${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`,
         ];
         if (ranked.length >= 2 && pairwiseRationale) {
           headerLines.push(
@@ -2400,9 +2486,14 @@ export function registerProserPiExtension(
             `Summary: ${ranked[0]!.summary}`,
           );
         }
+        if (appliedCand.isProposedFaithful && appliedCand.findings?.length) {
+          headerLines.push(
+            `Review notes on requested wording: ${appliedCand.findings.slice(0, 2).map((f) => f.detail).join("; ")}`,
+          );
+        }
         if (repairApplied) {
           headerLines.push(
-            `Repairs applied to Candidate 1: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
+            `Repairs applied to Candidate ${appliedRank}: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
           );
         }
         headerLines.push(
@@ -2416,14 +2507,25 @@ export function registerProserPiExtension(
           );
         }
 
-        const shownCandidates = ranked.slice(0, MAX_INLINE_CANDIDATES);
-        const candidateBlocks = shownCandidates.map((cand, idx) => {
+        const shownIndexes: number[] = [];
+        for (let i = 0; i < Math.min(MAX_INLINE_CANDIDATES, ranked.length); i++) {
+          shownIndexes.push(i);
+        }
+        if (!shownIndexes.includes(appliedIndex)) {
+          shownIndexes.push(appliedIndex);
+        }
+        const candidateBlocks = shownIndexes.map((idx) => {
+          const cand = ranked[idx]!;
           const rank = idx + 1;
           const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
           const previewSource = section ? cand.passage : cand.after;
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
+          const tags = [
+            ...(idx === appliedIndex ? ["[applied]"] : []),
+            ...(cand.isProposedFaithful ? ["[requested wording]"] : []),
+          ].join(" ");
           return [
-            `#### Candidate ${rank}${rank === 1 ? " [applied]" : ""} - ${scoreLabel} (${formatPillars(cand.pillars)})`,
+            `#### Candidate ${rank}${tags ? ` ${tags}` : ""} - ${scoreLabel} (${formatPillars(cand.pillars)})`,
             `Angle: ${cand.angle}`,
             `File: ${relFile}`,
             formatPreview(previewSource, relFile),
@@ -2444,15 +2546,20 @@ export function registerProserPiExtension(
             status: "ok",
             target: entry.target,
             absolutePath,
-            appliedCandidate: 1,
-            candidates: shownCandidates.map((cand, idx) => ({
-              rank: idx + 1,
-              applied: idx === 0,
-              angle: cand.angle,
-              average: cand.average ?? null,
-              pillars: cand.pillars ?? null,
-              file: runDirRel ? `${runDirRel}/candidate-${idx + 1}.md` : null,
-            })),
+            directDriven,
+            appliedCandidate: appliedRank,
+            candidates: shownIndexes.map((idx) => {
+              const cand = ranked[idx]!;
+              return {
+                rank: idx + 1,
+                applied: idx === appliedIndex,
+                proposedFaithful: Boolean(cand.isProposedFaithful),
+                angle: cand.angle,
+                average: cand.average ?? null,
+                pillars: cand.pillars ?? null,
+                file: runDirRel ? `${runDirRel}/candidate-${idx + 1}.md` : null,
+              };
+            }),
             closeCall,
             ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
             turnCount: nextTurnCount,
@@ -2613,7 +2720,7 @@ export function registerProserPiExtension(
           trackBackgroundObservation(
             observeUserCritique({
               repoRoot,
-              userMessage: `Preferred Candidate ${candidateNum} over Candidate 1: ${reason}`,
+              userMessage: `Preferred Candidate ${candidateNum} over the previously applied draft: ${reason}`,
               priorDraftExcerpt: markdown.slice(0, 2_400),
               brief: planContent ?? undefined,
               latestRunContext,

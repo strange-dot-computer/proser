@@ -640,6 +640,7 @@ export async function runZeroContextMultiDraft(params: {
   background?: string;
   peerDocs?: string[];
   allowResearchTools?: boolean;
+  challengeProposedProse?: boolean;
   exec?: CommandExecutor;
 }): Promise<MultiDraftRunResult> {
   const roleCfg = resolveRoleConfig(params.config, "writer");
@@ -734,7 +735,14 @@ export async function runZeroContextMultiDraft(params: {
   }
 
   userParts.push(
-    `## Task\nProduce ${optionCount} genuinely distinct draft options via \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`. Make each option take a clearly different opening hook, structural ordering, or framing angle rather than paraphrasing Option 1. Give each option a 1-sentence \`angle\` label and complete Markdown.`,
+    [
+      `## Task\nProduce ${optionCount} genuinely distinct draft options via \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`. Make each option take a clearly different opening hook, structural ordering, or framing angle rather than paraphrasing Option 1. Give each option a 1-sentence \`angle\` label and complete Markdown.`,
+      ...(params.challengeProposedProse
+        ? [
+            "If the direction above includes drafted prose, treat it only as a clue to intended meaning and write fresh, independent takes in the repository's natural house voice rather than copying or closely paraphrasing that wording.",
+          ]
+        : []),
+    ].join("\n\n"),
   );
 
   const systemPrompt = `${buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {

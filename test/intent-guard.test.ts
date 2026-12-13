@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createToolCallIntentGuard } from "../src/pi/intent-guard.js";
+import { createToolCallIntentGuard, detectDirectDrivenWriting } from "../src/pi/intent-guard.js";
 import type { ProserConfig } from "../src/types.js";
 import { createDefaultConfig } from "../src/workspace/config.js";
 
@@ -44,26 +44,30 @@ function makeClassifierCtx(choice: string, confidence = 0.9) {
 
 describe("Proser Pi tool_call intent guard", () => {
   const config: ProserConfig = createDefaultConfig();
-  it("nudges once on classifier-detected draft prose, allows long steering by default, and honors an explicit steer budget", async () => {
+  it("does not bounce draft_doc on direct-driven wording, exposes detectDirectDrivenWriting, and honors an explicit steer budget", async () => {
     const guard = createToolCallIntentGuard();
     const { ctx, classifyCalls } = makeClassifierCtx("verbatim_ghostwriting");
     const dispatch = {
       toolName: "draft_doc",
-      input: { steer_prompt: "Deploy in minutes. Your first service is ready.\n\nStart with an API key." },
+      input: { direction: "Deploy in minutes. Your first service is ready.\n\nStart with an API key." },
     };
-    expect(await guard.evaluate(dispatch, config, ctx)).toMatchObject({ block: true });
     expect(await guard.evaluate(dispatch, config, ctx)).toBeUndefined();
+    expect(classifyCalls).toHaveLength(0);
+
+    expect(
+      await detectDirectDrivenWriting(dispatch.input.direction, config, ctx),
+    ).toBe(true);
+    expect(classifyCalls).toHaveLength(1);
 
     // Long steer prompts (> 1800 chars) are allowed when maxSteerChars is not configured
     const longSteer = {
       toolName: "draft_doc",
-      input: { steer_prompt: "A".repeat(3500) },
+      input: { direction: "A".repeat(3500) },
     };
     expect(await guard.evaluate(longSteer, config, { cwd: "/repo" })).toBeUndefined();
 
     const shortBudget = { ...config, writer: { maxSteerChars: 20 } };
     expect(await guard.evaluate(dispatch, shortBudget, { cwd: "/repo" })).toMatchObject({ block: true });
-    expect(classifyCalls).toHaveLength(1);
   });
 
   it("allows native edit on .proser/ plans/guides and turn-scoped surgical doc edits when explicitly requested", async () => {

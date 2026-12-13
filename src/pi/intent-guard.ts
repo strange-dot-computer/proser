@@ -310,6 +310,16 @@ async function hasEditorialIntent(
   }
 }
 
+export async function detectDirectDrivenWriting(
+  direction: string,
+  config: ProserConfig,
+  ctx: PiGuardContextLike,
+): Promise<boolean> {
+  const steerPrompt = direction.trim();
+  if (!steerPrompt) return false;
+  return hasEditorialIntent("verbatim_ghostwriting", { steerPrompt }, config, ctx);
+}
+
 function getLockedInvariants(markdown: string): string {
   const section = parseMarkdownSections(markdown).sections.find(
     ({ normalizedHeading }) => normalizedHeading === "locked invariants",
@@ -530,11 +540,6 @@ export function createToolCallIntentGuard() {
 
         if (overBudget) {
           return nudge(callKey, `Steering is ${steerPrompt.length} characters. Aim for ${maxSteerChars} characters of editorial intent.`);
-        }
-        if (isDispatch && steerPrompt && await hasEditorialIntent(
-          "verbatim_ghostwriting", { steerPrompt }, config, ctx,
-        )) {
-          return nudge(callKey, "The steering reads like draft prose. Describe what the reader should understand and let the Writer phrase it.");
         }
         if (isPlanWrite && doc && typeof event.input?.content === "string") {
           const { slug, entry } = resolveDocEntry(config, doc);

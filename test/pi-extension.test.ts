@@ -2021,4 +2021,209 @@ describe("Proser interactive Pi extension", () => {
     expect(dismissed.details.status).toBe("dismissed");
     expect((await loadShadowRubric(repo)).some((e) => e.id === "drop-me")).toBe(false);
   });
+
+  it("applies direct-driven wording faithfully while blindly scoring independent challengers and surfacing higher-scoring options", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(path.join(repo, "README.md"), "# Verdict\n\nOld intro.\n", "utf8");
+    const forkPrompts: string[] = [];
+    const coldPrompts: string[] = [];
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req) {
+          if (req.role === "writer") {
+            const promptText = `${req.systemPrompt}\n${req.messages.map((m) => m.content).join("\n")}`;
+            coldPrompts.push(promptText);
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "multi-challenger",
+                  name: "submit_draft_options",
+                  arguments: {
+                    options: [
+                      {
+                        angle: "Direct house-voice opening",
+                        markdown: "# Verdict\n\nVerdict compiles authorization policies into parameterized SQL queries.",
+                      },
+                      {
+                        angle: "Compact capability summary",
+                        markdown: "# Verdict\n\nDefine access rules once and run them directly inside PostgreSQL.",
+                      },
+                    ],
+                  },
+                },
+              ],
+              stopReason: "toolUse",
+            };
+          }
+          if (req.role === "critic") {
+            const prompt = req.messages.map((m) => m.content).join("\n");
+            if (req.tools?.some((t) => t.name === "submit_pairwise_review")) {
+              const aIsChallenger = prompt.split("DRAFT B:")[0]?.includes("compiles authorization policies");
+              return {
+                text: "",
+                toolCalls: [
+                  {
+                    id: "pw-dd",
+                    name: "submit_pairwise_review",
+                    arguments: {
+                      winner: aIsChallenger ? "A" : "B",
+                      scoresA: aIsChallenger
+                        ? { altitude: 5, voice_anti_slop: 5, grounding: 4, concision: 5 }
+                        : { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                      scoresB: aIsChallenger
+                        ? { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 }
+                        : { altitude: 5, voice_anti_slop: 5, grounding: 4, concision: 5 },
+                      rationale: "The direct house-voice opening avoids essayistic buildup.",
+                      remainingDefects: [],
+                    },
+                  },
+                ],
+                stopReason: "toolUse",
+              };
+            }
+            const isFaithful = prompt.includes("Modern software teams have long struggled");
+            const isStrong = prompt.includes("compiles authorization policies");
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "rev-dd",
+                  name: "submit_review",
+                  arguments: {
+                    status: isFaithful ? "critique" : "pass",
+                    pillars: isFaithful
+                      ? { altitude: 2, voice_anti_slop: 2, grounding: 3, concision: 3 }
+                      : isStrong
+                        ? { altitude: 5, voice_anti_slop: 5, grounding: 4, concision: 5 }
+                        : { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                    summary: isFaithful ? "Opens with essayistic throat-clearing." : "Direct and grounded.",
+                    findings: isFaithful
+                      ? [{ quote: "Modern software teams have long struggled", detail: "Essayistic cold open", suggestion: "Lead with what Verdict does." }]
+                      : [],
+                  },
+                },
+              ],
+              stopReason: "toolUse",
+            };
+          }
+          return { text: "{}", toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+
+    const ctx = {
+      cwd: repo,
+      hasUI: false,
+      getSystemPrompt: () => "Editorial agent",
+      model: { provider: "openai", id: "gpt-5.4", api: "openai-responses" as const },
+      modelRegistry: {
+        find: () => undefined,
+        getAvailable: () => [],
+        findOfType: (_type: "classifier", provider: string, id: string) =>
+          provider === "opencode" && id === "jev-1.14"
+            ? { type: "classifier" as const, provider, id, api: "typesafe-system-one" }
+            : undefined,
+        getAvailableOfType: async () => [
+          { type: "classifier" as const, provider: "opencode", id: "jev-1.14", api: "typesafe-system-one" },
+        ],
+        classify: async (_model: any, context: any) => {
+          const qKey = Object.keys(context.questions)[0];
+          if (qKey === "verbatim_ghostwriting") {
+            return {
+              stopReason: "stop" as const,
+              answers: {
+                verbatim_ghostwriting: {
+                  type: "choice" as const,
+                  choice: "verbatim_ghostwriting",
+                  probabilities: { verbatim_ghostwriting: 0.92, acceptable: 0.08 },
+                  confidence: 0.92,
+                },
+              },
+            };
+          }
+          return {
+            stopReason: "stop" as const,
+            answers: {
+              [qKey]: { type: "choice" as const, choice: "yes", probabilities: { yes: 0.9 }, confidence: 0.9 },
+            },
+          };
+        },
+        streamSimple: (_model: any, context: any) => {
+          const lastUser = context.messages[context.messages.length - 1];
+          const text = typeof lastUser?.content === "string" ? lastUser.content : "";
+          forkPrompts.push(text);
+          const isFaithfulCall = text.toLowerCase().includes("faithfully");
+          return {
+            result: async () => ({
+              role: "assistant",
+              stopReason: "stop",
+              content: [
+                {
+                  type: "text",
+                  text: isFaithfulCall
+                    ? "# Verdict\n\nModern software teams have long struggled with authorization sprawl."
+                    : "# Verdict\n\nVerdict embeds Datalog policy evaluation directly into your database queries.",
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    await h.handlers.get("context_with_system")![0](
+      {
+        messages: [
+          { role: "system", content: "Editorial agent", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Let's refine the intro wording." }], timestamp: 2 },
+        ],
+      },
+      ctx,
+    );
+
+    const draftRes = await h.tools.get("draft_doc").execute(
+      "tc-dd",
+      {
+        doc: "README.md",
+        direction: "Use this opening wording: 'Modern software teams have long struggled with authorization sprawl.'",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    // Faithful proposed wording is applied to disk by default (not overwritten by higher-scoring challenger or repair pass),
+    // and is NOT eliminated even though it scored 2.5/5 (< 3.0).
+    const onDisk = await readFile(path.join(repo, "README.md"), "utf8");
+    expect(onDisk).toContain("Modern software teams have long struggled with authorization sprawl.");
+    expect(draftRes.details.directDriven).toBe(true);
+    expect(draftRes.details.appliedCandidate).toBeGreaterThan(1);
+
+    // Fork ran both a faithful pass and a baseline-to-beat challenger pass, and Cold Multi-Draft was told to write independently.
+    expect(forkPrompts.some((p) => p.toLowerCase().includes("faithfully"))).toBe(true);
+    expect(forkPrompts.some((p) => p.toLowerCase().includes("baseline to beat"))).toBe(true);
+    expect(coldPrompts.some((p) => p.toLowerCase().includes("clue to intended meaning"))).toBe(true);
+
+    // Tool output clearly flags that Candidate 1 scored higher than the applied wording, and select_draft switches cleanly to Candidate 1.
+    const outText = draftRes.content[0].text;
+    expect(outText).toContain("[applied]");
+    expect(outText).toContain("[requested wording]");
+    expect(outText).toContain("scored higher");
+
+    const switched = await h.tools.get("select_draft").execute(
+      "sd-dd",
+      { doc: "README.md", run_dir: draftRes.details.runDir, candidate: 1, reason: "Adopt stronger non-essayistic opening" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(switched.details.status).toBe("ok");
+    const afterSwitch = await readFile(path.join(repo, "README.md"), "utf8");
+    expect(afterSwitch).toContain("Verdict compiles authorization policies into parameterized SQL queries.");
+  });
 });

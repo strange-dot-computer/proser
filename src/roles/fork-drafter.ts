@@ -83,11 +83,14 @@ type ForkTransport = {
   complete: (messages: LlmMessage[]) => Promise<LlmResponse>;
 };
 
+export type ForkDraftMode = "default" | "faithful" | "challenge";
+
 export async function runForkDrafter(params: ForkTransport & {
   repoRoot: string;
   docConfig: DocConfig;
   targetSection?: string;
   direction: string;
+  mode?: ForkDraftMode;
 }): Promise<ReturnType<typeof parseWriterOutput>> {
   const exemplarPath = params.docConfig.exemplar
     ? path.resolve(params.repoRoot, params.docConfig.exemplar)
@@ -99,8 +102,15 @@ export async function runForkDrafter(params: ForkTransport & {
   const target = params.targetSection
     ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
     : "the full document";
+  const modeGuidance =
+    params.mode === "faithful"
+      ? "Apply the requested wording from the direction below faithfully with minimal surrounding integration. Keep the proposed phrasing intact rather than rewriting it."
+      : params.mode === "challenge"
+        ? "The direction below contains proposed draft wording. Treat it as a baseline to beat: keep the intended meaning and locked facts, but write a stronger, tighter alternative with better cadence or house-voice alignment instead of echoing the proposed phrasing."
+        : undefined;
   const content = [
     `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Tools are disabled for this drafting pass: ignore any earlier instruction to delegate drafting and output only the finished Markdown document.`,
+    modeGuidance,
     params.direction.trim(),
     ...(exemplar ? ["Voice exemplar (match tone and rhythm without copying phrasing)", exemplar] : []),
   ].filter(Boolean).join("\n\n");
