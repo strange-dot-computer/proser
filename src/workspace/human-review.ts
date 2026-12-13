@@ -111,6 +111,10 @@ async function readHumanReview(repoRoot: string, runDir: string): Promise<HumanR
   return record;
 }
 
+export async function loadHumanReview(repoRoot: string, runDir: string): Promise<HumanReviewRecord | null> {
+  return readHumanReview(repoRoot, await resolveRun(repoRoot, runDir));
+}
+
 export async function listPendingHumanReviews(repoRoot: string): Promise<HumanReviewRecord[]> {
   const reviews = await Promise.all((await listRuns(repoRoot)).map((dir) => readHumanReview(repoRoot, dir).catch(() => null)));
   return reviews.filter((review): review is HumanReviewRecord => Boolean(review && !review.ingestedAt))
@@ -135,6 +139,13 @@ export async function markHumanReviewIngested(
     await saveHumanReview(repoRoot, updated);
     return updated;
   }, 5_000);
+}
+
+export class StaleHumanReviewDraftError extends Error {
+  constructor() {
+    super("The document changed since this run. Compare the drafts before applying.");
+    this.name = "StaleHumanReviewDraftError";
+  }
 }
 
 export async function applyHumanReviewDecision(params: {
@@ -194,7 +205,7 @@ export async function applyHumanReviewDecision(params: {
         ]);
         if (selected === null) throw new Error("The selected draft is missing.");
         if (current !== selected && (baseline === null || current !== baseline)) {
-          throw new Error("The document changed since this run. Compare the drafts before applying.");
+          throw new StaleHumanReviewDraftError();
         }
         const planContent = entry.plan
           ? await readTextIfExists(path.join(repoRoot, await resolveRepoPath(repoRoot, entry.plan)))

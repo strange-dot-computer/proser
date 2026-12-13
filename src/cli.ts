@@ -84,6 +84,7 @@ Usage:
   proser init --discover [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser bootstrap [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser init [doc] [--surface <surface>] [--plan <path>] [--research-mode host|local|auto] [--provider <id>] [--model <id>]
+  proser compare [run-dir]
   proser status [doc]
   proser scan <doc>
   proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--research-mode host|local|auto] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
@@ -212,6 +213,16 @@ async function main(): Promise<void> {
   }
 
   const repoRoot = path.resolve(getStringFlag(flags, "cwd") ?? process.cwd());
+
+  if (command === "compare") {
+    if (positionals.length > 2) throw new Error("Usage: proser compare [run-dir]");
+    if (!input.isTTY || !output.isTTY) {
+      throw new Error("proser compare requires an interactive terminal.");
+    }
+    const { runCompare } = await import("./tui/compare.js");
+    await runCompare(repoRoot, positionals[1]);
+    return;
+  }
 
   if (command === "eval") {
     await handleEval(repoRoot, positionals.slice(1), flags);

@@ -36,13 +36,20 @@ function sideBySide(a: string, b: string, width: number) {
   ].join("\n");
 }
 
+type InteractiveBattle = {
+  battle: EvalBattle;
+  swapped: boolean;
+  save(human: BlindReview["human"], note: string): Promise<void>;
+};
+
 export async function runBlindReview(options: {
   runDir: string;
-  ask(prompt: string): Promise<string>;
-  show(text: string): void;
   columns?: number;
   exportShadow?: string;
-}) {
+} & (
+  | { ask(prompt: string): Promise<string>; show(text: string): void }
+  | { reviewBattle(context: InteractiveBattle): Promise<"next" | "quit"> }
+)) {
   return withDocLock(options.runDir, "blind-review", async () => {
     const { battles } = JSON.parse(await readFile(path.join(options.runDir, "summary.json"), "utf8")) as {
       battles: EvalBattle[];
@@ -57,6 +64,16 @@ export async function runBlindReview(options: {
     for (const battle of battles) {
       if (reviews.has(battle.id)) continue;
       const swapped = randomInt(2) === 1;
+      const save: InteractiveBattle["save"] = async (human, note) => {
+        const review: BlindReview = { battleId: battle.id, swapped, judge: battle.judgment.winner, human, note };
+        const next = new Map(reviews).set(battle.id, review);
+        await writeFileAtomic(checkpoint, JSON.stringify([...next.values()], null, 2) + "\n");
+        reviews.set(battle.id, review);
+      };
+      if ("reviewBattle" in options) {
+        if (await options.reviewBattle({ battle, swapped, save }) === "quit") break;
+        continue;
+      }
       const [a, b] = swapped ? [battle.b.draft, battle.a.draft] : [battle.a.draft, battle.b.draft];
       options.show(sideBySide(a, b, width));
       let human = "";
@@ -65,12 +82,7 @@ export async function runBlindReview(options: {
       }
       if (human === "quit") break;
       const note = human === "skip" ? "" : (await options.ask("Taste note (optional)? ")).trim().replace(/\s+/gu, " ");
-      reviews.set(battle.id, {
-        battleId: battle.id, swapped, judge: battle.judgment.winner,
-        human: human === "a" || human === "b" ? human.toUpperCase() as "A" | "B" : human as "tie" | "skip",
-        note,
-      });
-      await writeFileAtomic(checkpoint, JSON.stringify([...reviews.values()], null, 2) + "\n");
+      await save(human === "a" || human === "b" ? human.toUpperCase() as "A" | "B" : human as "tie" | "skip", note);
     }
 
     const results = [...reviews.values()].filter((review) => current.has(review.battleId));

@@ -119,13 +119,19 @@ export async function handleEval(
   }
 
   if (command === "blind") {
+    const exportPath = flag("export-shadow");
+    const exportShadow = exportPath ? resolve(exportPath) : undefined;
+    if (input.isTTY && output.isTTY && !pi) {
+      const { runInteractiveEvalBlind } = await import("../tui/eval-blind.js");
+      print(await runInteractiveEvalBlind(resolve(arg), exportShadow));
+      return;
+    }
     const rl = readline.createInterface({ input, output });
     try {
-      const exportPath = flag("export-shadow");
       print(await runBlindReview({
         runDir: resolve(arg), columns: output.columns,
         ask: (prompt) => rl.question(prompt), show: (value) => console.log(value),
-        exportShadow: exportPath ? resolve(exportPath) : undefined,
+        exportShadow,
       }));
     } finally {
       rl.close();
