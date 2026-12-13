@@ -332,7 +332,7 @@ export async function runZeroContextWriter(params: {
     }
     if (exemplarContent?.trim()) {
       userParts.push(
-        "=== GOLDEN VOICE EXEMPLAR (CADENCE & REGISTER ONLY — NEVER COPY PHRASING, OPENINGS, OR STRUCTURE) ===",
+        "=== VOICE EXEMPLAR (MATCH TONE AND RHYTHM WITHOUT COPYING PHRASING OR STRUCTURE) ===",
         exemplarContent.trim(),
       );
     }

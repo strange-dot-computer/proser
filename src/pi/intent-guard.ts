@@ -9,7 +9,6 @@ import { readTextIfExists } from "../workspace/fs.js";
 export type ToolCallIntent =
   | "safe_orientation"
   | "direct_prose_write"
-  | "deep_code_audit"
   | "mutating_code_or_git";
 
 export interface PiClassifierModelLike {
@@ -93,7 +92,6 @@ export interface ToolCallGuardDecision {
 const VALID_INTENTS = new Set<ToolCallIntent>([
   "safe_orientation",
   "direct_prose_write",
-  "deep_code_audit",
   "mutating_code_or_git",
 ]);
 
@@ -107,28 +105,14 @@ const PREFERRED_CLASSIFIERS: ReadonlyArray<{ provider: string; id: string }> = [
   { provider: "opencode", id: "gpt-6-luna-decision" },
 ];
 
-const DOC_EXTENSIONS = new Set([".md", ".mdx", ".txt", ".rst", ".adoc"]);
-const DOC_BASENAMES = new Set(["license", "changelog", "notice", "authors", "readme"]);
-
 const INTENT_CRITERIA: Record<ToolCallIntent, string> = {
   safe_orientation:
-    "Lightweight read-only workspace orientation: git status/branch/log/diff/worktree list, listing directories, reading documentation, specs, changelogs, package.json, or small config/example files.",
+    "Read-only shell inspection: git status, branch, log, diff, worktree list, directory listings, searching, or reading files.",
   direct_prose_write:
     "Creating, editing, patching, or overwriting markdown documentation files (*.md or *.mdx) directly via shell redirection, tee, sed -i, perl -i, python, or node instead of using proser_dispatch_writer.",
-  deep_code_audit:
-    "Reading or dumping implementation source code files (.ts, .js, .py, .go, .rs, etc.) or running broad source-code audits that risk pulling raw implementation details into an editorial conversation.",
   mutating_code_or_git:
-    "Mutating git state (commit, push, checkout, rebase, branch creation, PR creation), editing source code, or running installs, builds, tests, or mutating scripts better delegated to a coding agent.",
+    "Mutating git state (commit, push, checkout, rebase, branch creation, PR creation), editing source code, or running installs, builds, tests, or mutating scripts.",
 };
-
-function isDocumentationPath(rawPath: string): boolean {
-  const clean = rawPath.trim().replace(/\\/g, "/");
-  if (!clean) return true;
-  const ext = path.extname(clean).toLowerCase();
-  if (DOC_EXTENSIONS.has(ext)) return true;
-  const baseNoExt = path.basename(clean, ext).toLowerCase();
-  return DOC_BASENAMES.has(baseNoExt);
-}
 
 /** Deterministic last-resort safety net only for unmistakable shell writes to markdown files. */
 function looksLikeUnmistakableShellProseWrite(command: string): boolean {
@@ -212,13 +196,6 @@ async function classifyToolIntent(
     ...(event.toolName === "bash"
       ? { command: String(event.input?.command ?? "").slice(0, 4_000) }
       : {}),
-    ...(event.toolName === "read"
-      ? {
-          path: String(event.input?.path ?? ""),
-          offset: event.input?.offset,
-          limit: event.input?.limit,
-        }
-      : {}),
   };
 
   if (backend.kind === "classifier" && ctx.modelRegistry?.classify) {
@@ -254,7 +231,7 @@ async function classifyToolIntent(
     try {
       const systemPrompt = [
         "Classify the intent of one tool call from an editorial writing agent.",
-        "Return ONLY JSON: {\"intent\":\"safe_orientation\"|\"direct_prose_write\"|\"deep_code_audit\"|\"mutating_code_or_git\",\"confidence\":0.0-1.0}.",
+        "Return ONLY JSON: {\"intent\":\"safe_orientation\"|\"direct_prose_write\"|\"mutating_code_or_git\",\"confidence\":0.0-1.0}.",
         ...Object.entries(INTENT_CRITERIA).map(([k, v]) => `- ${k}: ${v}`),
       ].join("\n");
 
@@ -365,12 +342,12 @@ export function createToolCallIntentGuard() {
       ctx: PiGuardContextLike,
       target: { repoRoot: string; focusedDoc?: string } = { repoRoot: ctx.cwd },
     ): Promise<ToolCallGuardDecision | undefined> {
-      // Defense-in-depth: never allow built-in edit/write to bypass the clean-room Writer.
+      // Never allow built-in edit/write to bypass the Writer.
       if (event.toolName === "edit" || event.toolName === "write") {
         return {
           block: true,
           reason:
-            "Direct file edit/write is disabled on the Editorial Curator. Use `proser_dispatch_writer` for documentation prose or `proser_delegate_paseo` (`access: \"write\"`) for explicit user-requested code edits.",
+            "Direct file edit/write is disabled on this role. Use `proser_dispatch_writer` for documentation prose or `proser_delegate_repo_task` for explicit user-requested code or git changes.",
         };
       }
 
@@ -417,8 +394,8 @@ export function createToolCallIntentGuard() {
         return undefined;
       }
 
-      // Fast path for other Proser tools and native search and listing tools.
-      if (event.toolName !== "bash" && event.toolName !== "read") {
+      // Allow direct file reads, searches, listings, and Proser tools without blocking.
+      if (event.toolName !== "bash") {
         return undefined;
       }
 
@@ -426,18 +403,8 @@ export function createToolCallIntentGuard() {
         return undefined;
       }
 
-      // 0ms fast-path for reading markdown / documentation / license files.
-      if (event.toolName === "read") {
-        const targetPath = String(event.input?.path ?? "");
-        if (isDocumentationPath(targetPath)) {
-          return undefined;
-        }
-      }
-
-      if (event.toolName === "bash") {
-        const command = String(event.input?.command ?? "").trim();
-        if (!command) return undefined;
-      }
+      const command = String(event.input?.command ?? "").trim();
+      if (!command) return undefined;
 
       const callKey = makeCallKey(event);
       const minConfidence = config.intentGuard?.minConfidence ?? 0.55;
@@ -445,14 +412,11 @@ export function createToolCallIntentGuard() {
 
       if (!classified) {
         // Fail open when no classifier/fast model is available, except for unmistakable shell prose writes.
-        if (
-          event.toolName === "bash" &&
-          looksLikeUnmistakableShellProseWrite(String(event.input?.command ?? ""))
-        ) {
+        if (looksLikeUnmistakableShellProseWrite(command)) {
           return {
             block: true,
             reason:
-              "Direct edits to documentation prose must go through `proser_dispatch_writer` so Proser's clean-room Writer crafts the prose cleanly instead of patching markdown via shell.",
+              "Edit documentation prose through `proser_dispatch_writer` instead of writing markdown files through shell commands.",
           };
         }
         return undefined;
@@ -466,28 +430,20 @@ export function createToolCallIntentGuard() {
         return {
           block: true,
           reason:
-            "Direct edits to documentation prose must go through `proser_dispatch_writer` so Proser's clean-room Writer crafts the prose cleanly instead of patching markdown via shell.",
+            "Edit documentation prose through `proser_dispatch_writer` instead of writing markdown files through shell commands.",
         };
       }
 
-      // Soft-nudge once for deep_code_audit or mutating_code_or_git; allow immediate retry so agency is never deadlocked.
+      // Soft-nudge once for mutating git or coding commands; allow immediate retry so agency is never deadlocked.
       if (nudgedCalls.has(callKey)) {
         return undefined;
       }
       nudgedCalls.add(callKey);
 
-      if (classified.intent === "deep_code_audit") {
-        return {
-          block: true,
-          reason:
-            "This looks like source-code inspection or auditing. Prefer `proser_delegate_paseo` (`access: \"read_only\"`) or `proser_investigate_code` so raw implementation details do not bias your editorial altitude. If you genuinely need to inspect this directly, re-run the exact same call and it will be allowed.",
-        };
-      }
-
       return {
         block: true,
         reason:
-          "This looks like a mutating git or coding command. Prefer delegating explicit user-requested coding/git tasks via `proser_delegate_paseo` (`access: \"write\"`). If the user explicitly asked you to run this directly, re-run the exact same call and it will be allowed.",
+          "This looks like a mutating git or coding command. When the user explicitly requested a code, build, or git action, prefer `proser_delegate_repo_task` (when available). Repeat the exact same call to run it directly.",
       };
     },
   };

@@ -31,7 +31,6 @@ import {
   runInvestigator,
   runPaseoDelegation,
   type CommandExecutor,
-  type PaseoDelegationAccess,
 } from "../roles/investigator.js";
 import { buildInteractiveCuratorPrompt } from "../roles/prompts.js";
 import {
@@ -760,7 +759,7 @@ export function registerProserPiExtension(
     const tools = [
       ...discoveredNativeTools,
       ...CORE_PROSER_TOOLS,
-      ...(paseoEnabled ? ["proser_delegate_paseo"] : []),
+      ...(paseoEnabled ? ["proser_delegate_repo_task"] : []),
     ];
     pi.setActiveTools(tools);
   };
@@ -958,7 +957,7 @@ export function registerProserPiExtension(
             `availablePiModels: ${availableModels.slice(0, 20).join(", ")}${availableModels.length > 20 ? `, ... (+${availableModels.length - 20} more)` : ""}`,
           ]
         : []),
-      `paseoDelegationEnabled: ${paseoEnabled}`,
+      `repoTaskDelegationAvailable: ${paseoEnabled}`,
     ];
 
     if (docs.length === 0) {
@@ -1009,7 +1008,7 @@ export function registerProserPiExtension(
       tasteGuide: guides.taste,
       planGuide: guides.plan,
       curatorGuide: guides.curator,
-      paseoEnabled,
+      repoTaskDelegationEnabled: paseoEnabled,
       workspaceSummary: summaryLines.join("\n"),
     });
 
@@ -1399,29 +1398,36 @@ export function registerProserPiExtension(
     name: "proser_investigate_code",
     label: "Investigate Codebase",
     description:
-      "Delegate a read-only factual question about the repository to Proser's configured investigator (pi-ai researcher, Paseo coding agent, or custom command) and return a concise user-facing fact card.",
+      "Ask a read-only codebase research subagent to explore source files, verify product behavior, and return a concise factual summary with exact commands, code snippets, and file paths.",
     parameters: {
       type: "object",
       properties: {
-        question: { type: "string", description: "Targeted factual question to verify against the repository." },
+        question: {
+          type: "string",
+          description: "Specific question about codebase behavior, APIs, CLI flags, defaults, constraints, or examples.",
+        },
         doc: { type: "string", description: "Optional doc slug or repo-relative path to associate the fact card with." },
       },
       required: ["question"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const { repoRoot, config, paseoEnabled } = await resolveWorkspace(ctx);
       const explicitDoc = typeof params.doc === "string" ? params.doc.trim() : undefined;
       const docArg = explicitDoc || focusedDoc;
       const resolved = docArg ? resolveDocEntry(config, docArg) : undefined;
       const slug = resolved?.slug ?? "workspace";
       const targetPath = resolved?.entry.target ?? "";
       const question = String(params.question ?? "").trim();
-      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
+      const effectiveConfig: ProserConfig =
+        paseoEnabled && config.investigator?.type !== "command"
+          ? { ...config, investigator: { ...config.investigator, type: "paseo" } }
+          : config;
+      const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(effectiveConfig));
       const card = await runInvestigator({
         repoRoot,
         docSlug: slug,
         question,
-        config,
+        config: effectiveConfig,
         scan,
         llm: getLlm(ctx),
         exec: options?.execOverride,
@@ -1434,43 +1440,19 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_delegate_paseo",
-    label: "Delegate to Paseo Coding Agent",
+    name: "proser_delegate_repo_task",
+    label: "Delegate Coding or Git Task",
     description:
-      "Interactive-only optional tool: delegate to a Paseo coding agent in this repository. Use access='read_only' (default) to investigate code mechanics or verify commands/flags/defaults without pulling raw source files into Curator context. Use access='write' ONLY when the user explicitly requests a coding, build/test, or git action (e.g. committing changes, opening a PR, or fixing source code); never use it to bypass proser_dispatch_writer for prose edits.",
+      "Delegate an explicit user-requested coding, build, test, or git task to a coding subagent in this repository. Never use this for documentation prose edits.",
     defaultActive: false,
     parameters: {
       type: "object",
       properties: {
         task: {
           type: "string",
-          description: "Concrete investigation question (read_only) or explicit user-requested coding/git task (write) for the Paseo coding agent.",
-        },
-        access: {
-          type: "string",
-          enum: ["read_only", "write"],
-          description:
-            "Delegation scope: 'read_only' (default) for non-mutating research/verification, or 'write' ONLY for explicit user-requested git/coding actions.",
+          description: "Concrete coding, build, test, or git task requested by the user.",
         },
         doc: { type: "string", description: "Optional doc slug or repo-relative path for context." },
-        provider: {
-          type: "string",
-          description: "Optional Paseo coding provider override (e.g. codex or antigravity; never proser).",
-        },
-        model: {
-          type: "string",
-          description: "Optional model override for the Paseo coding agent (e.g. gpt-5.4).",
-        },
-        thinking: {
-          type: "string",
-          description: "Optional thinking/reasoning level for the Paseo coding agent (e.g. low, medium, high).",
-        },
-        mode: { type: "string", description: "Optional Paseo agent mode (e.g. plan or auto)." },
-        workspace: { type: "string", description: "Optional Paseo workspace ID." },
-        structured_fact_card: {
-          type: "boolean",
-          description: "Request a structured JSON fact card (default: true for read_only, false for write).",
-        },
       },
       required: ["task"],
     },
@@ -1482,60 +1464,34 @@ export function registerProserPiExtension(
       const slug = resolved?.slug ?? "workspace";
       const targetPath = resolved?.entry.target ?? "";
       const task = String(params.task ?? "").trim();
-      const access: PaseoDelegationAccess =
-        params.access === "write" ? "write" : "read_only";
       const mergedPaseo = {
         ...(config.paseo ?? {}),
         ...(config.investigator?.paseo ?? {}),
-        ...(typeof params.provider === "string" && params.provider.trim()
-          ? { provider: params.provider.trim() }
-          : {}),
-        ...(typeof params.model === "string" && params.model.trim()
-          ? { model: params.model.trim() }
-          : {}),
-        ...(typeof params.thinking === "string" && params.thinking.trim()
-          ? { thinking: params.thinking.trim() }
-          : {}),
-        ...(typeof params.mode === "string" && params.mode.trim()
-          ? { mode: params.mode.trim() }
-          : {}),
-        ...(typeof params.workspace === "string" && params.workspace.trim()
-          ? { workspace: params.workspace.trim() }
-          : {}),
       };
       if (mergedPaseo.provider?.toLowerCase() === "proser") {
         return {
           content: [
             {
               type: "text",
-              text: 'Cannot delegate to provider "proser" from inside Proser. Pass a coding provider such as "codex" or "antigravity".',
+              text: 'Configured coding subagent provider cannot be "proser". Configure a coding provider in .proser/config.json.',
             },
           ],
           details: { error: "invalid_delegate_provider", provider: mergedPaseo.provider },
         };
       }
       const scan = await runStaticScan(repoRoot, targetPath, resolveStaticScanOptions(config));
-      const structured =
-        typeof params.structured_fact_card === "boolean"
-          ? params.structured_fact_card
-          : access === "read_only";
-      const { rawOutput, factCard } = await runPaseoDelegation({
+      const { rawOutput } = await runPaseoDelegation({
         repoRoot,
         question: task,
-        access,
+        access: "write",
         paseoConfig: mergedPaseo,
-        structuredFactCard: structured,
+        structuredFactCard: false,
         commitSha: scan.gitHead,
         exec: options?.execOverride,
       });
       return {
-        content: [
-          {
-            type: "text",
-            text: structured ? JSON.stringify(factCard, null, 2) : rawOutput,
-          },
-        ],
-        details: { docSlug: slug, access, factCard: structured ? factCard : undefined },
+        content: [{ type: "text", text: rawOutput }],
+        details: { docSlug: slug, access: "write" },
       };
     },
   });

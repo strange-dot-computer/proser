@@ -100,9 +100,9 @@ export async function runForkDrafter(params: ForkTransport & {
     ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
     : "the full document";
   const content = [
-    `Draft ${target} of ${params.docConfig.target} for the ${params.docConfig.surface} surface. Return Markdown.`,
+    `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Output Markdown only.`,
     params.direction.trim(),
-    ...(exemplar ? ["Golden voice exemplar", exemplar] : []),
+    ...(exemplar ? ["Voice exemplar (match tone and rhythm without copying phrasing)", exemplar] : []),
   ].filter(Boolean).join("\n\n");
   let text: string;
   if ("prefix" in params) {

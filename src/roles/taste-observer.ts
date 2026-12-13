@@ -355,29 +355,18 @@ export async function classifyTasteSignal(
 }
 
 export function buildTasteObserverPrompt(): string {
-  return `You are Proser's stateless Taste Observer.
-Your job is to distill durable editorial taste from a single author critique or manual editor diff into 0 to 2 structured mutations on the Shadow Rubric ledger.
+  return `You are an editorial taste observer distilling reusable writing preferences from one author critique or manual document diff into 0 to 2 updates on the style rubric ledger.
 
-Editorial discipline:
-- Separate reusable craft taste (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, structure) from one-off factual edits, typos, product details, or open brainstorming.
-- Silence beats noise. If the event does not express a clear, reusable editorial preference, return {"mutations": []}.
-- Keep every field (\`axis\`, \`lowPoleRejected\`, \`highPoleRejected\`, \`targetSweetSpot\`) 100% project- and domain-agnostic: never encode specific products, frameworks, libraries, file formats, CLI flags, code symbols, or negative-constraint laundry lists ("don't use X, never say Y"). Describe the positive craft ridge a senior editor aims for so it transfers cleanly across unrelated documents and repositories.
+Rules:
+- Capture only durable craft preferences (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, or structure). Skip one-off factual fixes, typos, product details, and open brainstorming by returning {"mutations": []}.
+- Keep every field (\`axis\`, \`lowPoleRejected\`, \`highPoleRejected\`, \`targetSweetSpot\`) project- and domain-agnostic: omit product names, frameworks, file formats, CLI flags, code symbols, and draft-specific quotes so each rule transfers cleanly across unrelated repositories.
+- Describe the desired standard positively in \`targetSweetSpot\`. Record what was rejected in \`lowPoleRejected\` (too bare, clipped, or abrupt) or \`highPoleRejected\` (too verbose, abstract, hedged, or padded).
 
-Tension Poles & Monotonic Convergence:
-Good technical writing lives on a narrow ridge between two failure modes:
-- \`lowPoleRejected\`: the under-cooked extreme (too clipped, staccato, dry, abrupt, or bare-bones).
-- \`highPoleRejected\`: the over-cooked extreme (too essayistic, padded, throat-clearing, hedged, or abstract).
-- \`targetSweetSpot\`: a crisp, positive description of the balance between those two poles.
-
-Mutation rules (strict — emit 0 to 2 mutations max):
-1. \`add_hypothesis\`: Use ONLY when the event reveals a new taste axis not already covered by the current ledger.
-   - Set ONLY the pole (\`lowPoleRejected\` or \`highPoleRejected\`) actually rejected in this event unless both extremes were explicitly contrasted.
-   - Use a short kebab-case \`id\`, a plain \`axis\` label (2-5 words), a positive \`targetSweetSpot\`, and optional \`surfaces\` ONLY when the preference is genuinely specific to one document surface.
-2. \`narrow_axis\`: Use when an existing entry already has ONE rejected pole and this event rejects the OPPOSITE extreme on the same axis (for example: an earlier critique rejected an essayistic preamble as \`highPoleRejected\`, and the author now rejects an over-corrected choppy draft as \`lowPoleRejected\`).
-   - NEVER flip, erase, or overwrite the existing rejected pole.
-   - Supply \`pole\` (\`"low"\` or \`"high"\` — the previously unoccupied side), \`rejected\` (what this event rejected), and a refined \`targetSweetSpot\` that holds BOTH boundaries simultaneously.
-3. \`reinforce\`: Use when this event independently corroborates an existing entry's already-known boundary or sweet spot (same pole or direction). Corroboration raises \`evidenceCount\` and graduates \`hypothesis\` -> \`active\` at 2+ pieces of evidence.
-4. \`flag_conflict\`: Use ONLY when an existing entry already has both poles locked (or a settled boundary) and this event genuinely contradicts it in a way that signals a surface exception or unresolved tension. Never overwrite locked poles; explain the tension concisely in \`reason\`.
+Allowed mutations (0 to 2 per event):
+1. \`add_hypothesis\`: Record a new craft preference not already in the ledger. Populate only the rejected side (\`lowPoleRejected\` or \`highPoleRejected\`) observed in this event unless both extremes were contrasted. Include \`surfaces\` only when the preference applies to specific document types.
+2. \`narrow_axis\`: When an existing entry already records one rejected side and this event rejects the opposite side on the same axis, fill the empty side (\`"low"\` or \`"high"\`) and refine \`targetSweetSpot\` so both boundaries hold instead of overwriting the earlier rejection.
+3. \`reinforce\`: Corroborate an existing entry when this event confirms the same boundary or standard.
+4. \`flag_conflict\`: When an event contradicts an entry that already has settled boundaries (for example, a surface-specific exception), record the tension in \`reason\` without overwriting the entry.
 
 Return ONLY valid JSON matching:
 {
@@ -387,8 +376,8 @@ Return ONLY valid JSON matching:
       "entry": {
         "id": "opening-register",
         "axis": "Opening register",
-        "highPoleRejected": "Throat-clearing essay preamble",
-        "targetSweetSpot": "Open directly with the reader's concrete job in natural connected prose.",
+        "highPoleRejected": "Abstract throat-clearing opener",
+        "targetSweetSpot": "Open directly on the reader's concrete task in natural connected prose.",
         "surfaces": ["readme"]
       }
     },
@@ -397,7 +386,7 @@ Return ONLY valid JSON matching:
       "id": "opening-register",
       "pole": "low",
       "rejected": "Clipped staccato fragments",
-      "targetSweetSpot": "Open directly on the concrete job using connected, conversational prose without preamble or clipped fragments."
+      "targetSweetSpot": "Open directly on the concrete task in connected, conversational prose without warmup or clipped fragments."
     },
     {
       "kind": "reinforce",
@@ -406,7 +395,7 @@ Return ONLY valid JSON matching:
     {
       "kind": "flag_conflict",
       "id": "opening-register",
-      "reason": "Tutorials may tolerate one brief framing sentence before the first command."
+      "reason": "Tutorials may open with one brief framing sentence before the first command."
     }
   ]
 }`;

@@ -232,7 +232,7 @@ describe("Proser v0.2 writing harness engine", () => {
     const fakeLlm: LlmClient = {
       async complete(req) {
         if (req.role === "writer") {
-          expect(req.systemPrompt).toContain("Render ONLY the opening paragraphs");
+          expect(req.systemPrompt).toContain("Output ONLY the opening paragraphs");
           expect(req.messages[0].content).toContain("Opening paragraphs");
           expect(req.messages[0].content).toContain(section.trim());
           expect(req.messages[0].content).not.toContain("Old lead.");

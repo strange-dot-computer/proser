@@ -242,38 +242,36 @@ export function serializeTranscriptForRecalibration(
 export function buildRecalibratorSystemPrompt(mode: RecalibrationMode): string {
   const modeGuidance =
     mode === "diagnostic"
-      ? `Framing mode: DIAGNOSTIC (rut-breaking with anti-sycophancy firewall)
-- Actively diagnose where the prior thread got stuck, overcorrected, drifted in altitude or cadence, piled up reactive negative constraints, ghostwrote inline instead of steering the Writer, or misread the user's underlying intent.
-- Name concrete failure loops and tonal whiplash in Section 2 so the fresh Curator does not repeat them.
-- Anti-sycophancy firewall: diagnosing where the prior thread got trapped MUST NEVER cause you to discard settled decisions. Do not flatter the user by wiping out hard-won alignment just to sound fresh. Every settled invariant in Section 1 remains binding unless the user explicitly reversed it later in the thread.`
-      : `Framing mode: NEUTRAL (objective, non-adversarial distillation)
-- Synthesize the prior thread calmly and objectively without hunting for agent faults or casting the previous assistant as adversarial.
-- In Section 2, record rejected directions, retired angles, and tonal boundaries neutrally as approaches already explored and set aside.
-- Preserve settled decisions strictly in Section 1 and keep the handoff crisp, factual, and forward-looking.`;
+      ? `Framing mode: DIAGNOSTIC
+- Identify where the prior thread got stuck, overcorrected, drifted in altitude or cadence, piled up negative constraints, or misread the author's intent.
+- Name those failure loops and tonal swings directly in Section 2 so the next session avoids repeating them.
+- Preserve settled decisions in Section 1 verbatim unless the author explicitly reversed them later; diagnosing a trapped thread never justifies discarding settled alignment.`
+      : `Framing mode: NEUTRAL
+- Summarize the prior thread objectively without casting the previous assistant as adversarial.
+- In Section 2, record retired angles, rejected directions, and tonal boundaries neutrally as paths already explored and set aside.
+- Preserve every settled decision in Section 1 verbatim and keep the handoff crisp and forward-looking.`;
 
-  return `You are Proser's Editorial Recalibrator.
-Your job is to distill a long or looping multi-turn writing session into a clean-slate editorial handoff for a fresh Curator context. You have zero tools and never edit prose directly.
+  return `You are an editorial handoff distiller preparing a clean-slate brief from a long or looping writing session for a fresh editor context.
 
 ${modeGuidance}
 
 Output requirements:
-- Stay strictly at or under 1,500 tokens total. Be terse, concrete, and information-dense.
-- Do not copy full document prose, long chat quotes, or raw tool dumps into the handoff.
-- Omit Unicode em dashes.
+- Keep the handoff at or under 1,500 tokens. Be terse, concrete, and information-dense.
+- Omit full document prose, long chat quotes, raw tool dumps, and Unicode em dashes.
 - Use these exact three level-2 markdown headings in order:
 
 ${SECTION_1_HEADING}
-- Preserve settled user decisions verbatim wherever the user or editorial brief stated them explicitly. Never discard, soften, or silently renegotiate them.
-- Include agreed reader/audience, surface job, disclosure boundaries (what belongs here vs. linked docs), canonical commands/flags/product truths, and any active taste anchors that remain settled.
+- Preserve settled user decisions verbatim wherever stated explicitly. Never discard, soften, or silently renegotiate them.
+- Include agreed reader/audience, document goal, scope boundaries (what belongs here vs. linked docs), verified commands/flags/product truths, and settled style anchors.
 
 ${SECTION_2_HEADING}
-- Name specific traps, overcorrections, tonal oscillations, or dead-end angles from the prior thread so the fresh Curator avoids stepping into the same ruts.
-- Keep each bullet to one concrete pattern plus the boundary to hold instead.
+- List specific overcorrections, tonal swings, or dead-end angles from the prior thread so the next editor avoids them.
+- Keep each bullet to one concrete pattern and the boundary to hold instead.
 
 ${SECTION_3_HEADING}
-- State the exact path to the target document (<doc>.md) and editorial brief (<doc>.plan.md) when known.
-- Summarize the current state of the draft in 1 to 2 bullets.
-- State the single clearest immediate next editorial move (incorporating any explicit user recalibration note).`;
+- State the exact path to the target document and editorial brief when known.
+- Summarize the current draft state in 1 to 2 bullets.
+- State the single clearest immediate next editorial move (incorporating any explicit user note).`;
 }
 
 function normalizeTargetDoc(

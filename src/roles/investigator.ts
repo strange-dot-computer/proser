@@ -51,27 +51,27 @@ export type PaseoDelegationAccess = "read_only" | "write";
 
 function buildReadOnlyInvestigationPrompt(question: string): string {
   return [
-    "You are performing a READ-ONLY codebase investigation for Proser (a documentation writing harness).",
-    "DO NOT edit, create, or delete any repository files, and do not run mutating git commands.",
-    "Inspect the codebase to answer the factual question below with observable public behavior, exact flags/env vars/defaults, and minimal runnable snippets if relevant.",
-    "Strip internal implementation or compiler jargon unless explicitly asked.",
+    "You are a read-only codebase researcher answering a factual question about this repository.",
+    "Do not edit, create, or delete files, and do not run mutating git commands.",
+    "Inspect the relevant source files, tests, configs, and docs to give an accurate, concrete answer covering observable behavior, exact commands, flags, environment variables, defaults, exports, and constraints.",
+    "Include a minimal runnable code or command snippet in `userFacingSnippet` whenever it clarifies the answer, and list every inspected file path in `provenance`.",
+    "Focus on user-visible behavior and real technical constraints unless the question explicitly asks about internal implementation details.",
     "",
     `Question: ${question}`,
     "",
-    "Respond ONLY with a valid JSON object matching:",
-    '{"id":"kebab-case-id","question":"<question>","answer":"<concise user-facing answer>","userFacingSnippet":"<optional minimal snippet>","provenance":["relative/path.ts"]}',
+    "Return ONLY a valid JSON object matching:",
+    '{"id":"kebab-case-id","question":"<question>","answer":"<concise factual summary>","userFacingSnippet":"<optional minimal runnable snippet>","provenance":["relative/path.ts"]}',
   ].join("\n");
 }
 
 function buildWriteDelegationPrompt(task: string): string {
   return [
-    "You are executing an explicit user-requested coding, git, or workspace task delegated from Proser (an interactive writing harness).",
-    "Complete ONLY the requested task cleanly (such as git commits, branches, PR creation, running builds/tests, or targeted code fixes).",
-    "Do not rewrite documentation prose unless the task explicitly asks you to.",
+    "Complete the requested coding, build, test, or git task in this repository.",
+    "Scope your changes strictly to the requested task, and do not rewrite documentation prose unless the task explicitly asks for it.",
     "",
     `Task: ${task}`,
     "",
-    "Return a concise factual summary of what you did, files touched, verification results, and any commit hashes or PR links.",
+    "Return a concise factual summary of what changed, files touched, verification results, and any commit hashes or PR links.",
   ].join("\n");
 }
 
@@ -277,8 +277,8 @@ export async function runPaseoDelegation(params: {
       : structured
         ? buildReadOnlyInvestigationPrompt(params.question)
         : [
-            "You are performing a READ-ONLY codebase investigation or verification for Proser.",
-            "DO NOT modify any files or run mutating git commands.",
+            "You are a read-only codebase researcher answering a factual question about this repository.",
+            "Do not modify any files or run mutating git commands.",
             "",
             params.question,
           ].join("\n");

@@ -85,9 +85,9 @@ describe("Proser Pi tool_call intent guard", () => {
     }
   });
 
-  it("fast-paths proser_* tools, native search tools, and markdown reads without invoking classifier", async () => {
+  it("fast-paths proser_* tools, native search tools, and direct file reads without invoking classifier", async () => {
     const guard = createToolCallIntentGuard();
-    const { ctx, classifyCalls } = makeClassifierCtx("deep_code_audit");
+    const { ctx, classifyCalls } = makeClassifierCtx("mutating_code_or_git");
 
     expect(
       await guard.evaluate({ toolName: "proser_read_doc", input: { doc: "README.md" } }, config, ctx),
@@ -100,6 +100,9 @@ describe("Proser Pi tool_call intent guard", () => {
     ).toBeUndefined();
     expect(
       await guard.evaluate({ toolName: "read", input: { path: "docs/specs/architecture.md" } }, config, ctx),
+    ).toBeUndefined();
+    expect(
+      await guard.evaluate({ toolName: "read", input: { path: "src/engine/revise.ts" } }, config, ctx),
     ).toBeUndefined();
     expect(classifyCalls).toHaveLength(0);
   });
@@ -138,26 +141,8 @@ describe("Proser Pi tool_call intent guard", () => {
     expect(second?.block).toBe(true);
   });
 
-  it("soft-nudges deep_code_audit and mutating_code_or_git once, then allows intentional retry", async () => {
+  it("soft-nudges mutating_code_or_git once, then allows intentional retry", async () => {
     const guard = createToolCallIntentGuard();
-    const audit = makeClassifierCtx("deep_code_audit", 0.88);
-
-    const firstAudit = await guard.evaluate(
-      { toolName: "read", input: { path: "src/engine/revise.ts" } },
-      config,
-      audit.ctx,
-    );
-    expect(firstAudit?.block).toBe(true);
-    expect(firstAudit?.reason).toContain("proser_delegate_paseo");
-
-    // Retrying the exact same call goes through without deadlocking agency
-    const retryAudit = await guard.evaluate(
-      { toolName: "read", input: { path: "src/engine/revise.ts" } },
-      config,
-      audit.ctx,
-    );
-    expect(retryAudit).toBeUndefined();
-
     const gitMut = makeClassifierCtx("mutating_code_or_git", 0.85);
     const firstGit = await guard.evaluate(
       { toolName: "bash", input: { command: "git commit -m 'update docs'" } },
@@ -165,7 +150,7 @@ describe("Proser Pi tool_call intent guard", () => {
       gitMut.ctx,
     );
     expect(firstGit?.block).toBe(true);
-    expect(firstGit?.reason).toContain('access: "write"');
+    expect(firstGit?.reason).toContain("proser_delegate_repo_task");
 
     const retryGit = await guard.evaluate(
       { toolName: "bash", input: { command: "git commit -m 'update docs'" } },

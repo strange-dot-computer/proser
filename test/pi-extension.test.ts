@@ -179,7 +179,8 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("proser_set_workspace");
     expect(h.getActiveTools()).toContain("proser_dispatch_writer");
     expect(h.getActiveTools()).toContain("proser_critique_doc");
-    expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
+    expect(h.getActiveTools()).not.toContain("proser_delegate_repo_task");
+    expect(h.tools.has("proser_delegate_paseo")).toBe(false);
 
     // tool_call hook intercepts direct markdown shell writes
     const toolCallHandlers = h.handlers.get("tool_call") ?? [];
@@ -200,7 +201,7 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).not.toContain("CODING AGENT PROMPT");
 
     await h.commands.get("proser-paseo").handler("on", ctx);
-    expect(h.getActiveTools()).toContain("proser_delegate_paseo");
+    expect(h.getActiveTools()).toContain("proser_delegate_repo_task");
 
     const writerTool = h.tools.get("proser_dispatch_writer");
     const writeRes = await writerTool.execute(
@@ -542,7 +543,8 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(beforeOut.systemPrompt).toContain("proser_git_diff");
-    expect(beforeOut.systemPrompt).toContain('access: "write"');
+    expect(beforeOut.systemPrompt).toContain("proser_delegate_repo_task");
+    expect(beforeOut.systemPrompt).not.toContain("proser_delegate_paseo");
 
     // Read-only git diff scopes to markdown docs
     const diffRes = await h.tools.get("proser_git_diff").execute(
@@ -567,10 +569,10 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(nonMdDiff.content[0].text).toContain("markdown");
 
-    // Paseo read_only delegation (default) uses --output-schema and read-only prompt
-    const roRes = await h.tools.get("proser_delegate_paseo").execute(
+    // Built-in codebase investigation routes through Paseo automatically when enabled
+    const roRes = await h.tools.get("proser_investigate_code").execute(
       "tc-ro",
-      { task: "Check default port" },
+      { question: "Check default port" },
       undefined,
       undefined,
       ctx,
@@ -578,12 +580,12 @@ describe("Proser interactive Pi extension", () => {
     expect(roRes.content[0].text).toContain("Listens on 8080.");
     const roCall = calls.find((c) => c.command === "paseo" && c.args[0] === "run");
     expect(roCall?.args).toContain("--output-schema");
-    expect(roCall?.args.at(-1)).toContain("DO NOT edit");
+    expect(roCall?.args.at(-1)).toContain("Do not edit, create, or delete files");
 
-    // Paseo write delegation omits --output-schema and instructs coding/git task execution
-    const writeRes = await h.tools.get("proser_delegate_paseo").execute(
+    // Repository task delegation omits --output-schema and runs write/git tasks without exposing Paseo params
+    const writeRes = await h.tools.get("proser_delegate_repo_task").execute(
       "tc-write",
-      { task: "Commit README.md on the current branch", access: "write" },
+      { task: "Commit README.md on the current branch" },
       undefined,
       undefined,
       ctx,
@@ -592,7 +594,7 @@ describe("Proser interactive Pi extension", () => {
     const writeCall = calls.filter((c) => c.command === "paseo").at(-1);
     expect(writeCall?.args).not.toContain("--output-schema");
     expect(writeCall?.args.at(-1)).toContain("Commit README.md on the current branch");
-    expect(writeCall?.args.at(-1)).not.toContain("DO NOT edit");
+    expect(writeCall?.args.at(-1)).not.toContain("Do not edit, create, or delete files");
   });
 
   it("respects scan.include/exclude and .mdx files in proser_list_docs, before_agent_start, and proser_git_diff", async () => {
@@ -746,7 +748,9 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).toContain("proser_set_workspace");
     expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-hydrogen");
     expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-neon");
-    expect(beforeOut.systemPrompt).toContain("AGENTS.md");
+    expect(beforeOut.systemPrompt).toContain("proser_investigate_code");
+    expect(beforeOut.systemPrompt).not.toContain("AGENTS.md");
+    expect(beforeOut.systemPrompt).not.toMatch(/\bSTE\b/);
 
     // Rejects nonexistent workspace path
     const badSwitch = await h.tools.get("proser_set_workspace").execute(
@@ -774,7 +778,7 @@ describe("Proser interactive Pi extension", () => {
       message: { role: "toolResult", toolName: "proser_set_workspace", details: okSwitch.details },
     });
     await h.handlers.get("session_start")![0]({}, ctx);
-    expect(h.getActiveTools()).not.toContain("proser_delegate_paseo");
+    expect(h.getActiveTools()).not.toContain("proser_delegate_repo_task");
 
     await h.commands.get("proser-doc").handler("README.md", ctx);
     const reloaded = createHarness();
@@ -785,7 +789,7 @@ describe("Proser interactive Pi extension", () => {
       execOverride: fakeExec,
     });
     await reloaded.handlers.get("session_start")![0]({}, ctx);
-    expect(reloaded.getActiveTools()).not.toContain("proser_delegate_paseo");
+    expect(reloaded.getActiveTools()).not.toContain("proser_delegate_repo_task");
     const prompt = await reloaded.handlers.get("before_agent_start")![0]({}, ctx);
     expect(prompt.systemPrompt).toContain(`Native Pi tools run from ${rootRepo}`);
     const brief = await reloaded.tools.get("proser_write_plan").execute(
@@ -837,24 +841,24 @@ describe("Proser interactive Pi extension", () => {
     expect(criticReq?.model).toBe("gemini-4-neon");
     expect(criticReq?.reasoning).toBe("high");
 
-    // Paseo delegation forwards model + thinking and refuses self-delegation to proser
-    const selfDelegate = await h.tools.get("proser_delegate_paseo").execute(
+    // Repository task delegation reads configured Paseo settings and refuses self-delegation to proser
+    const cfgSelf = await loadConfig(worktreeDir);
+    cfgSelf.paseo = { enabled: true, provider: "proser" };
+    await saveConfig(worktreeDir, cfgSelf);
+    const selfDelegate = await h.tools.get("proser_delegate_repo_task").execute(
       "tc-self",
-      { task: "Orient workspace", provider: "proser" },
+      { task: "Check git status" },
       undefined,
       undefined,
       ctx,
     );
     expect(selfDelegate.content[0].text).toContain("coding provider");
 
-    await h.tools.get("proser_delegate_paseo").execute(
+    cfgSelf.paseo = { enabled: true, provider: "codex", model: "gpt-5.4", thinking: "high" };
+    await saveConfig(worktreeDir, cfgSelf);
+    await h.tools.get("proser_delegate_repo_task").execute(
       "tc-paseo-model",
-      {
-        task: "Check repo conventions",
-        provider: "codex",
-        model: "gpt-5.4",
-        thinking: "high",
-      },
+      { task: "Commit docs" },
       undefined,
       undefined,
       ctx,
