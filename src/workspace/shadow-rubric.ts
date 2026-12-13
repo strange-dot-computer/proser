@@ -78,6 +78,10 @@ export function applyShadowMutations(
         }
         break;
       }
+      case "drop": {
+        next.delete(entry.id);
+        break;
+      }
     }
   }
   return [...next.values()];
@@ -100,6 +104,38 @@ function tokenizeForOverlap(text: string): Set<string> {
   );
 }
 
+const MAX_TENTATIVE_REVIEWER_CHECKS = 4;
+
+export function selectReviewerShadowChecks(
+  entries: readonly ShadowRubricEntry[],
+  maxEntries = DEFAULT_REVIEWER_RUBRIC_LIMIT,
+): ShadowRubricEntry[] {
+  const limit = Math.max(MIN_REVIEWER_RUBRIC_LIMIT, Math.min(DEFAULT_REVIEWER_RUBRIC_LIMIT, maxEntries));
+  const active = entries
+    .filter((entry) => entry.status === "active")
+    .sort((a, b) =>
+      b.evidenceCount - a.evidenceCount ||
+      b.confidence - a.confidence ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      a.id.localeCompare(b.id),
+    );
+  const tentative = entries
+    .filter((entry) => entry.status === "hypothesis")
+    .sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.confidence - a.confidence ||
+      a.id.localeCompare(b.id),
+    )
+    .slice(0, MAX_TENTATIVE_REVIEWER_CHECKS);
+
+  const selected = active.slice(0, limit);
+  const remaining = limit - selected.length;
+  if (remaining > 0) {
+    selected.push(...tentative.slice(0, remaining));
+  }
+  return selected;
+}
+
 export function selectRelevantShadowChecks(
   entries: readonly ShadowRubricEntry[],
   options: {
@@ -117,9 +153,14 @@ export function selectRelevantShadowChecks(
     .filter((entry) => entry.status === "active")
     .sort((a, b) => b.evidenceCount - a.evidenceCount ||
       b.confidence - a.confidence || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+  const tentative = entries
+    .filter((entry) => entry.status === "hypothesis")
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.confidence - a.confidence || a.id.localeCompare(b.id))
+    .slice(0, MAX_TENTATIVE_REVIEWER_CHECKS);
+  const pool = [...active, ...tentative];
 
-  if (active.length <= limit) {
-    return active;
+  if (pool.length <= limit) {
+    return pool;
   }
 
   const normalizedSurface = normalize(options.surface);
@@ -134,6 +175,7 @@ export function selectRelevantShadowChecks(
         : surfaces.includes(normalizedSurface)
           ? 3
           : 0;
+    const statusBonus = entry.status === "active" ? 1 : 0;
 
     let overlapBonus = 0;
     if (openingTokens.size > 0) {
@@ -148,13 +190,13 @@ export function selectRelevantShadowChecks(
     }
 
     if (classifierScore !== undefined && Number.isFinite(classifierScore)) {
-      return classifierScore * 4 + surfaceBonus * 0.5 + entry.confidence * 0.5;
+      return classifierScore * 4 + surfaceBonus * 0.5 + entry.confidence * 0.5 + statusBonus * 0.5;
     }
 
-    return surfaceBonus * 2 + Math.min(entry.evidenceCount, 10) * 0.5 + entry.confidence + overlapBonus;
+    return surfaceBonus * 2 + Math.min(entry.evidenceCount, 10) * 0.5 + entry.confidence + statusBonus + overlapBonus;
   };
 
-  return [...active]
+  return [...pool]
     .sort((a, b) =>
       scoreEntry(b) - scoreEntry(a) ||
       b.evidenceCount - a.evidenceCount ||
@@ -168,10 +210,13 @@ export function selectRelevantShadowChecks(
 export function renderShadowRubricForReviewer(entries: readonly ShadowRubricEntry[]): string {
   if (entries.length === 0) return "";
   return entries
-    .flatMap((entry) => [
-      `- **${entry.title}:** ${entry.rule}`,
-      ...(entry.notes ?? []).map((note) => `  - Context note: ${note}`),
-    ])
+    .flatMap((entry) => {
+      const tag = entry.status === "hypothesis" ? " (tentative)" : "";
+      return [
+        `- [${entry.id}]${tag} **${entry.title}:** ${entry.rule}`,
+        ...(entry.notes ?? []).map((note) => `  - Context note: ${note}`),
+      ];
+    })
     .join("\n");
 }
 

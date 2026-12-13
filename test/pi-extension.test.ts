@@ -1518,7 +1518,7 @@ describe("Proser interactive Pi extension", () => {
     const criticReq = llmRequests.find((r) => r.role === "critic");
     expect(criticReq?.systemPrompt).toContain("## Author preferences");
     expect(criticReq?.systemPrompt).not.toContain("SHADOW RUBRIC");
-    expect(criticReq?.systemPrompt.match(/^- \*\*Active Check /gm)).toHaveLength(8);
+    expect(criticReq?.systemPrompt.match(/^- \[[^\]]+\] \*\*Active Check /gm)).toHaveLength(8);
   });
 
   it("keeps Fork Drafting active after custom alignment whispers and persists run artifacts and coach logs", async () => {
@@ -1855,5 +1855,157 @@ describe("Proser interactive Pi extension", () => {
         failingCtx,
       ),
     ).rejects.toThrow(/draft_doc.*fresh 403 error/);
+  });
+
+  it("closes the taste loop: records preferenceAttribution in review.json, feeds it to Coach on next turn, and commits/dismisses via manage_taste", async () => {
+    const repo = await makeTempRepo();
+    await saveShadowRubric(repo, [
+      {
+        id: "grounded-headings",
+        title: "Grounded headings",
+        rule: "Use plain engineering headings instead of snappy slogans.",
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 0.75,
+        updatedAt: "2026-12-13T00:00:00.000Z",
+      },
+      {
+        id: "drop-me",
+        title: "Temporary test rule",
+        rule: "Avoid tables entirely.",
+        status: "hypothesis",
+        source: "chat_critique",
+        evidenceCount: 1,
+        confidence: 0.5,
+        updatedAt: "2026-12-13T00:01:00.000Z",
+      },
+    ]);
+
+    const coachPrompts: string[] = [];
+    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          if (req.role === "critic") {
+            const prompt = req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+            const aIsPlain = prompt.indexOf("Plain technical headings") < prompt.indexOf("Cold candidate");
+            const winnerSlot = aIsPlain ? "A" : "B";
+            return {
+              text: "",
+              toolCalls: [{
+                id: "pw-attr",
+                name: "submit_pairwise_review",
+                arguments: {
+                  winner: winnerSlot,
+                  scoresA: aIsPlain
+                    ? { altitude: 4, voice_anti_slop: 5, grounding: 4, concision: 4 }
+                    : { altitude: 3, voice_anti_slop: 3, grounding: 4, concision: 4 },
+                  scoresB: aIsPlain
+                    ? { altitude: 3, voice_anti_slop: 3, grounding: 4, concision: 4 }
+                    : { altitude: 4, voice_anti_slop: 5, grounding: 4, concision: 4 },
+                  rationale: "Selected draft uses plain technical headings.",
+                  remainingDefects: [],
+                  preferenceAttribution: [
+                    { id: "grounded-headings", favored: winnerSlot, note: "Plain headings beat slogans" },
+                  ],
+                },
+              }],
+              stopReason: "toolUse",
+            };
+          }
+          if (req.role === "tasteObserver") {
+            coachPrompts.push(req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n"));
+            return {
+              text: "",
+              toolCalls: [{
+                id: "coach-1",
+                name: "submit_alignment",
+                arguments: {
+                  whisper: "The author confirmed plain headings work well; consider proposing grounded-headings for TASTE.md via manage_taste.",
+                  mutations: [{ kind: "reinforce", id: "grounded-headings" }],
+                },
+              }],
+              stopReason: "toolUse",
+            };
+          }
+          return { text: "# Demo\n\nCold candidate draft.\n", toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+
+    const ctx = {
+      ...h.makeCtx(repo),
+      model,
+      getSystemPrompt: () => "Editorial agent",
+      modelRegistry: {
+        find: () => undefined,
+        streamSimple: () => ({
+          result: async () => ({
+            stopReason: "stop" as const,
+            content: [{ type: "text" as const, text: "# Demo\n\nPlain technical headings draft." }],
+          }),
+        }),
+      },
+    };
+    await h.handlers.get("context_with_system")![0](
+      {
+        messages: [
+          { role: "system", content: "Editorial agent", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Draft README." }], timestamp: 2 },
+        ],
+      },
+      ctx,
+    );
+
+    const draftRes = await h.tools.get("draft_doc").execute(
+      "tc-attr",
+      { doc: "README.md", direction: "Write README with clear headings." },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const reviewJson = JSON.parse(await readFile(path.join(repo, draftRes.details.runDir, "review.json"), "utf8"));
+    expect(reviewJson.pairwise.preferenceAttribution).toEqual([
+      { id: "grounded-headings", favored: "Candidate 1", note: "Plain headings beat slogans" },
+    ]);
+
+    // Next user turn feeds latestRunContext (including preferenceAttribution) to Coach
+    const beforeOut = await h.handlers.get("before_agent_start")![0](
+      { prompt: "Yes, those plain headings feel much more grounded and calm." },
+      ctx,
+    );
+    expect(coachPrompts).toHaveLength(1);
+    expect(coachPrompts[0]).toContain("[grounded-headings] favored Candidate 1");
+    expect(beforeOut.message?.content).toContain("grounded-headings");
+
+    // manage_taste lists, promotes grounded-headings into .proser/TASTE.md, and dismisses drop-me
+    const listed = await h.tools.get("manage_taste").execute("mt-1", { action: "list" }, undefined, undefined, ctx);
+    expect(listed.content[0].text).toContain("grounded-headings");
+    expect(listed.content[0].text).toContain("[ready to propose]");
+
+    const promoted = await h.tools.get("manage_taste").execute(
+      "mt-2",
+      { action: "promote", id: "grounded-headings" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promoted.details.status).toBe("promoted");
+    const tasteMd = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
+    expect(tasteMd).toContain("**Grounded headings:** Use plain engineering headings instead of snappy slogans.");
+
+    const dismissed = await h.tools.get("manage_taste").execute(
+      "mt-3",
+      { action: "dismiss", id: "drop-me" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(dismissed.details.status).toBe("dismissed");
+    expect((await loadShadowRubric(repo)).some((e) => e.id === "drop-me")).toBe(false);
   });
 });

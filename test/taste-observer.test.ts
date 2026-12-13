@@ -470,7 +470,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
     for (const req of reviewerRequests) {
       expect(req.systemPrompt).toContain("Balanced prose target 1");
-      expect(req.systemPrompt.match(/^- \*\*Axis /gm)).toHaveLength(6);
+      expect(req.systemPrompt.match(/^- \[[^\]]+\] \*\*Axis /gm)).toHaveLength(6);
     }
 
     const writerRequests: LlmRequest[] = [];
@@ -490,5 +490,77 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     });
     expect(JSON.stringify(writerRequests[0])).not.toContain("Balanced prose target");
     expect(JSON.stringify(writerRequests[0])).not.toContain("SHADOW RUBRIC");
+  });
+
+  it("engages proactively on editorial_intent and course_correction, feeds latestRunContext, supports drop, and passes tentative hypotheses to Reviewer", async () => {
+    const config = makeConfig();
+    await saveShadowRubric(repoRoot, [
+      {
+        id: "too-blunt-rule",
+        title: "Ultra-terse headings",
+        rule: "Use one-word headings everywhere.",
+        status: "hypothesis",
+        source: "chat_critique",
+        evidenceCount: 1,
+        confidence: 0.5,
+        updatedAt: "2026-12-13T00:00:00.000Z",
+      },
+    ]);
+
+    const filtered = await filterShadowRubricForReviewer({
+      entries: await loadShadowRubric(repoRoot),
+      surface: "readme",
+      opening: "# Demo",
+      config,
+    });
+    expect(filtered.entries).toHaveLength(1);
+    expect(filtered.rendered).toContain("[too-blunt-rule] (tentative)");
+
+    const coachRequests: LlmRequest[] = [];
+    const { ctx: intentCtx } = makeClassifierCtx(() => ({
+      taste_signal: {
+        type: "choice",
+        choice: "course_correction",
+        probabilities: { course_correction: 0.9 },
+        confidence: 0.9,
+      },
+    }));
+
+    const res = await observeUserCritique({
+      repoRoot,
+      userMessage: "Those one-word headings feel way too cryptic; bring back descriptive headings.",
+      surface: "readme",
+      docPath: "README.md",
+      latestRunContext:
+        "Preference attribution (pairwise): [too-blunt-rule] favored Candidate 1 (shorter headings)",
+      config,
+      ctx: intentCtx,
+      llm: {
+        async complete(req): Promise<LlmResponse> {
+          coachRequests.push(req);
+          return {
+            text: "",
+            toolCalls: [{
+              id: "align-drop",
+              name: "submit_alignment",
+              arguments: {
+                whisper: "The author wants clear descriptive headings, not cryptic one-word labels.",
+                mutations: [{ kind: "drop", id: "too-blunt-rule", reason: "Falsified by author pushback" }],
+              },
+            }],
+            stopReason: "toolUse",
+          };
+        },
+      },
+    });
+
+    expect(res.skipped).toBe(false);
+    expect(res.classification.choice).toBe("course_correction");
+    expect(coachRequests).toHaveLength(1);
+    expect(coachRequests[0].messages[0].content).toContain("## Latest draft run & preference attribution");
+    expect(coachRequests[0].messages[0].content).toContain("[too-blunt-rule] favored Candidate 1");
+    expect(res.whisper).toContain("descriptive headings");
+    expect(res.entries).toHaveLength(0);
+    expect(await loadShadowRubric(repoRoot)).toHaveLength(0);
   });
 });

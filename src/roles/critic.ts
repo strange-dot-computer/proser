@@ -6,6 +6,8 @@ import type {
   EditorialCritiqueFinding,
   LlmClient,
   PairwiseReviewResult,
+  PreferenceAttribution,
+  PreferenceSignal,
   ProserConfig,
   ProseTelemetryReport,
   ReviewerPillar,
@@ -16,7 +18,11 @@ import type {
 } from "../types.js";
 import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import type { DraftClassifier } from "./fork-drafter.js";
-import { loadShadowRubric, renderShadowRubric, selectActiveShadowChecks } from "../workspace/shadow-rubric.js";
+import {
+  loadShadowRubric,
+  renderShadowRubricForReviewer as formatShadowRubricForReviewer,
+  selectReviewerShadowChecks,
+} from "../workspace/shadow-rubric.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import {
   buildEditorialCriticPrompt,
@@ -81,6 +87,7 @@ interface RawCriticResponse {
   pillars?: Partial<Record<ReviewerPillar, unknown>>;
   summary?: unknown;
   findings?: unknown;
+  preferenceSignals?: unknown;
 }
 
 interface RawPairwisePassResponse {
@@ -89,6 +96,7 @@ interface RawPairwisePassResponse {
   scoresB?: Partial<Record<ReviewerPillar, unknown>>;
   rationale?: unknown;
   remainingDefects?: unknown;
+  preferenceAttribution?: unknown;
 }
 
 function normalizeForQuoteMatch(text: string): string {
@@ -411,6 +419,81 @@ function reconcilePillarScores(
   return { scores, average: Number(exactAverage.toFixed(1)) };
 }
 
+function normalizePreferenceSignals(raw: unknown): PreferenceSignal[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: PreferenceSignal[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const status = rec.status === "met" || rec.status === "violated" ? rec.status : null;
+    if (!id || !status || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, status });
+  }
+  return out;
+}
+
+function normalizePreferenceAttribution(
+  raw: unknown,
+  invertSlots = false,
+): PreferenceAttribution[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: PreferenceAttribution[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    let favored: "A" | "B" | "neither" | null =
+      rec.favored === "A" || rec.favored === "B" || rec.favored === "neither"
+        ? rec.favored
+        : null;
+    if (!id || !favored || seen.has(id)) continue;
+    if (invertSlots) {
+      favored = favored === "A" ? "B" : favored === "B" ? "A" : "neither";
+    }
+    seen.add(id);
+    const note = typeof rec.note === "string" && rec.note.trim() ? rec.note.trim() : undefined;
+    out.push({ id, favored, ...(note ? { note } : {}) });
+  }
+  return out;
+}
+
+function mergePreferenceAttribution(
+  forward: readonly PreferenceAttribution[],
+  swappedCanonical: readonly PreferenceAttribution[],
+): PreferenceAttribution[] {
+  const byId = new Map<string, { f?: PreferenceAttribution; s?: PreferenceAttribution }>();
+  for (const item of forward) {
+    byId.set(item.id, { ...(byId.get(item.id) ?? {}), f: item });
+  }
+  for (const item of swappedCanonical) {
+    byId.set(item.id, { ...(byId.get(item.id) ?? {}), s: item });
+  }
+  const merged: PreferenceAttribution[] = [];
+  for (const [id, pair] of byId.entries()) {
+    const fFav = pair.f?.favored;
+    const sFav = pair.s?.favored;
+    let favored: "A" | "B" | "neither";
+    if (fFav && sFav) {
+      if ((fFav === "A" && sFav === "B") || (fFav === "B" && sFav === "A")) {
+        favored = "neither";
+      } else if (fFav === sFav) {
+        favored = fFav;
+      } else {
+        favored = fFav !== "neither" ? fFav : sFav;
+      }
+    } else {
+      favored = fFav ?? sFav ?? "neither";
+    }
+    const note = pair.f?.note ?? pair.s?.note;
+    merged.push({ id, favored, ...(note ? { note } : {}) });
+  }
+  return merged;
+}
+
 function deduplicateFindings(findings: EditorialCritiqueFinding[]): EditorialCritiqueFinding[] {
   const seen = new Set<string>();
   const unique: EditorialCritiqueFinding[] = [];
@@ -502,6 +585,8 @@ export async function runEditorialCritic(
   const status: "pass" | "critique" = hasLowPillar ? "critique" : "pass";
   const findings = status === "pass" ? [] : groundedFindings;
 
+  const preferenceSignals = normalizePreferenceSignals(parsed.preferenceSignals);
+
   return {
     status,
     pillars,
@@ -512,6 +597,7 @@ export async function runEditorialCritic(
           ? "Draft holds up cleanly on anchored editorial review."
           : "Editorial Reviewer flagged high-leverage rubric failures.",
     findings,
+    ...(preferenceSignals.length > 0 ? { preferenceSignals } : {}),
   };
 }
 
@@ -664,6 +750,11 @@ export async function runPairwiseReviewer(
         : "The selected draft outperformed the alternative on blind pairwise review.";
   }
 
+  const preferenceAttribution = mergePreferenceAttribution(
+    normalizePreferenceAttribution(forwardParsed.preferenceAttribution, false),
+    normalizePreferenceAttribution(swappedParsed.preferenceAttribution, true),
+  );
+
   return {
     winner,
     positionSwappedAgreement: overall.agreed,
@@ -673,12 +764,13 @@ export async function runPairwiseReviewer(
     averageB: reconciledB.average,
     rationale,
     remainingDefects,
+    ...(preferenceAttribution.length > 0 ? { preferenceAttribution } : {}),
   };
 }
 
 export async function renderShadowRubricForReviewer(repoRoot: string): Promise<string | null> {
-  const entries = selectActiveShadowChecks(await loadShadowRubric(repoRoot));
-  return entries.length ? renderShadowRubric(entries) : null;
+  const entries = selectReviewerShadowChecks(await loadShadowRubric(repoRoot));
+  return entries.length ? formatShadowRubricForReviewer(entries) : null;
 }
 
 export const SLOP_CRITERIA = {

@@ -311,7 +311,8 @@ Evidence and output rules:
 - For every pillar scored <= 2, include a matching entry in "findings" with an exact verbatim "quote" from the draft and a concrete positive "suggestion" (what to say or restructure instead).
 - Report at most 3 highest-leverage findings, ordered from most severe to least severe.
 - Return \`status: "pass"\` and empty \`findings\` when all 4 pillars are >= 3; otherwise return \`status: "critique"\`.
-- Call \`submit_review\` with your pillar scores, summary, and findings.`;
+- When \`## Author preferences\` entries carry \`[id]\` tags, optionally report which IDs were clearly \`met\` or \`violated\` in \`preferenceSignals\` (treat \`(tentative)\` entries as softer tie-breaking signals rather than hard blockers).
+- Call \`submit_review\` with your pillar scores, summary, findings, and optional preference signals.`;
 }
 
 export function buildPairwiseReviewerPrompt(
@@ -333,7 +334,8 @@ Rules:
 - Score both Draft A (\`scoresA\`) and Draft B (\`scoresB\`) on all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers from 1 to 5.
 - Set \`winner\` to \`"A"\`, \`"B"\`, or \`"tie"\` based on which draft serves a first-time reader better overall (use \`"tie"\` only for a genuine coin-flip).
 - In \`remainingDefects\`, list at most 3 concrete, verbatim-quoted defects still present in the winning draft (or an empty array when clean or a tie with no standout defect). Include an exact verbatim \`quote\` from the winning draft and a concrete positive \`suggestion\`.
-- Call \`submit_pairwise_review\` with \`winner\`, \`scoresA\`, \`scoresB\`, \`rationale\`, and \`remainingDefects\`.`;
+- When \`## Author preferences\` entries carry \`[id]\` tags, optionally note in \`preferenceAttribution\` which IDs noticeably favored Draft A or Draft B (treat \`(tentative)\` entries as softer signals).
+- Call \`submit_pairwise_review\` with \`winner\`, \`scoresA\`, \`scoresB\`, \`rationale\`, \`remainingDefects\`, and optional \`preferenceAttribution\`.`;
 }
 
 export function buildInteractiveCuratorPrompt(options?: {
@@ -385,7 +387,7 @@ Core workflow:
   - **Read directly when targeted inspection is faster:** Use \`list_docs\`, \`read_doc\`, \`doc_diff\`, \`read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` freely whenever checking a specific doc, config, or source file directly gives you what you need.
 - **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
 ${repoTaskNote}
-- **Editorial guides:** Use native \`edit\` (to patch in place) or \`update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides.
+- **Editorial guides and learned preferences:** Use native \`edit\` (to patch in place) or \`update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides. When an alignment note flags a validated preference as ready to commit, briefly propose the rule to the author and use \`manage_taste\` to promote it into \`.proser/TASTE.md\` (or dismiss it) on their reply.
 - **Using ranked options (\`draft_doc\` and \`select_draft\`):**
   - Pass concise editorial intent in \`direction\` (plus \`section\` for one H2 or \`__lead__\`, and \`background\` for verified facts). Pass \`explore: true\` only when you want wider, more divergent angles on a high-stakes opening or major rewrite.
   - \`draft_doc\` applies Candidate 1 and shows you the top ranked options with 1-5 scores and previews (truncated if long - use \`read\` on the candidate file to inspect the full text).

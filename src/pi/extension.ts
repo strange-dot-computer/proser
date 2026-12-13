@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -284,6 +284,7 @@ const CORE_PROSER_TOOLS = [
   "draft_doc",
   "select_draft",
   "critique_doc",
+  "manage_taste",
 ];
 
 const PROSER_GUIDANCE_ROOT_FILES = new Set([
@@ -576,6 +577,84 @@ export function registerProserPiExtension(
       }
     }
     return lines.length > 0 ? lines.slice(-limit).join("\n\n") : undefined;
+  };
+
+  const loadLatestRunContext = async (
+    repoRoot: string,
+    targetDoc?: string,
+  ): Promise<string | undefined> => {
+    if (!targetDoc) return undefined;
+    try {
+      const runsDir = path.join(repoRoot, ".proser", "runs", slugifyDoc(targetDoc));
+      const entries = await readdir(runsDir);
+      if (entries.length === 0) return undefined;
+      entries.sort();
+      const latest = entries[entries.length - 1]!;
+      const raw = await readTextIfExists(path.join(runsDir, latest, "review.json"));
+      if (!raw) return undefined;
+      const parsed = JSON.parse(raw) as {
+        timestamp?: string;
+        target?: string;
+        ranked?: Array<{
+          rank: number;
+          applied?: boolean;
+          angle?: string;
+          average?: number | null;
+          preferenceSignals?: Array<{ id: string; status: string }>;
+        }>;
+        pairwise?: {
+          winner?: string;
+          rationale?: string;
+          preferenceAttribution?: Array<{ id: string; favored: string; note?: string }>;
+        } | null;
+        preFlight?: {
+          summary?: string;
+          preferenceSignals?: Array<{ id: string; status: string }>;
+        } | null;
+        selectedOverride?: {
+          candidate?: number;
+          reason?: string | null;
+        };
+      };
+      const lines: string[] = [
+        `Target: ${parsed.target ?? targetDoc} (${parsed.timestamp ?? latest})`,
+      ];
+      if (Array.isArray(parsed.ranked) && parsed.ranked.length > 0) {
+        lines.push(
+          "Ranked candidates: " +
+            parsed.ranked
+              .slice(0, 3)
+              .map((c) => `#${c.rank}${c.applied ? " [applied]" : ""} (${c.average ?? "?"}/5, ${c.angle ?? "draft"})`)
+              .join("; "),
+        );
+      }
+      if (parsed.pairwise?.rationale) {
+        lines.push(`Pairwise rationale: ${parsed.pairwise.rationale}`);
+      }
+      if (Array.isArray(parsed.pairwise?.preferenceAttribution) && parsed.pairwise.preferenceAttribution.length > 0) {
+        lines.push(
+          "Preference attribution (pairwise): " +
+            parsed.pairwise.preferenceAttribution
+              .map((a) => `[${a.id}] favored ${a.favored}${a.note ? ` (${a.note})` : ""}`)
+              .join("; "),
+        );
+      }
+      const signals = parsed.preFlight?.preferenceSignals ?? parsed.ranked?.[0]?.preferenceSignals;
+      if (Array.isArray(signals) && signals.length > 0) {
+        lines.push(
+          "Preference signals on Candidate 1: " +
+            signals.map((s) => `[${s.id}] ${s.status}`).join("; "),
+        );
+      }
+      if (parsed.selectedOverride?.candidate) {
+        lines.push(
+          `Candidate override: Author/agent switched to Candidate ${parsed.selectedOverride.candidate}${parsed.selectedOverride.reason ? ` (reason: ${parsed.selectedOverride.reason})` : ""}`,
+        );
+      }
+      return lines.join("\n");
+    } catch {
+      return undefined;
+    }
   };
 
   const getRepoRoot = (ctx: PiExtensionContextLike): string =>
@@ -1021,13 +1100,14 @@ export function registerProserPiExtension(
         const observedPlanRel = focusedResolved
           ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
           : undefined;
-        const [priorDraftExcerpt, brief] = await Promise.all([
+        const [priorDraftExcerpt, brief, latestRunContext] = await Promise.all([
           observedTarget
             ? readTextIfExists(path.resolve(repoRoot, observedTarget)).then((t) => t?.slice(0, 2_400))
             : Promise.resolve(undefined),
           observedPlanRel
             ? readTextIfExists(path.resolve(repoRoot, observedPlanRel)).then((t) => t ?? undefined)
             : Promise.resolve(undefined),
+          loadLatestRunContext(repoRoot, observedTarget),
         ]);
         const res = await runCoachSafely(
           () =>
@@ -1037,6 +1117,7 @@ export function registerProserPiExtension(
               priorDraftExcerpt,
               brief,
               recentTurns,
+              latestRunContext,
               surface: observedSurface,
               docPath: observedTarget,
               config,
@@ -1072,7 +1153,10 @@ export function registerProserPiExtension(
           if (observedDiffHashes.get(diffKey) !== diffHash) {
             observedDiffHashes.set(diffKey, diffHash);
             const editedPlanPath = path.resolve(repoRoot, `.proser/plans/${editedDoc.slug}.plan.md`);
-            const brief = (await readTextIfExists(editedPlanPath)) ?? undefined;
+            const [brief, latestRunContext] = await Promise.all([
+              readTextIfExists(editedPlanPath).then((t) => t ?? undefined),
+              loadLatestRunContext(repoRoot, editedDoc.path),
+            ]);
             const res = await runCoachSafely(
               () =>
                 observeManualIdeDiff({
@@ -1080,6 +1164,7 @@ export function registerProserPiExtension(
                   unifiedDiff: diff,
                   brief,
                   recentTurns,
+                  latestRunContext,
                   surface: editedDoc.surface,
                   docPath: editedDoc.path,
                   config,
@@ -1805,6 +1890,7 @@ export function registerProserPiExtension(
           pillars?: ReviewerPillarScores;
           summary?: string;
           findings?: EditorialCritiqueFinding[];
+          preferenceSignals?: Array<{ id: string; status: "met" | "violated" }>;
           eliminated?: boolean;
         }
 
@@ -2012,6 +2098,9 @@ export function registerProserPiExtension(
           cand.average = computeAvg(review.pillars);
           cand.summary = review.summary;
           cand.findings = review.findings;
+          if (review.preferenceSignals?.length) {
+            cand.preferenceSignals = review.preferenceSignals;
+          }
           return review;
         };
 
@@ -2064,6 +2153,20 @@ export function registerProserPiExtension(
             runnerUpScores: ranked[1]!.pillars,
             rationale: review.rationale,
             remainingDefects: review.remainingDefects,
+            ...(review.preferenceAttribution?.length
+              ? {
+                  preferenceAttribution: review.preferenceAttribution.map((item) => ({
+                    id: item.id,
+                    favored:
+                      item.favored === "neither"
+                        ? "neither"
+                        : (review.winner === "B"
+                            ? item.favored === "B" ? "Candidate 1" : "Candidate 2"
+                            : item.favored === "A" ? "Candidate 1" : "Candidate 2"),
+                    ...(item.note ? { note: item.note } : {}),
+                  })),
+                }
+              : {}),
             reviewerModel: reviewerModelLabel,
           };
         } else if (ranked.length === 2) {
@@ -2098,6 +2201,20 @@ export function registerProserPiExtension(
             runnerUpScores: ranked[1]!.pillars,
             rationale: review.rationale,
             remainingDefects: review.remainingDefects,
+            ...(review.preferenceAttribution?.length
+              ? {
+                  preferenceAttribution: review.preferenceAttribution.map((item) => ({
+                    id: item.id,
+                    favored:
+                      item.favored === "neither"
+                        ? "neither"
+                        : (aSelected
+                            ? item.favored === "A" ? "Candidate 1" : "Candidate 2"
+                            : item.favored === "B" ? "Candidate 1" : "Candidate 2"),
+                    ...(item.note ? { note: item.note } : {}),
+                  })),
+                }
+              : {}),
             reviewerModel: reviewerModelLabel,
           };
         } else {
@@ -2109,6 +2226,7 @@ export function registerProserPiExtension(
             pillars: review.pillars,
             summary: review.summary,
             findings: review.findings,
+            ...(review.preferenceSignals?.length ? { preferenceSignals: review.preferenceSignals } : {}),
             reviewerModel: reviewerModelLabel,
           };
           if (review.status === "critique") {
@@ -2220,6 +2338,7 @@ export function registerProserPiExtension(
               average: cand.average ?? null,
               pillars: cand.pillars ?? null,
               summary: cand.summary ?? null,
+              ...(cand.preferenceSignals?.length ? { preferenceSignals: cand.preferenceSignals } : {}),
               wordCount: analyzeProse(cand.after, scanOptions).wordCount,
             })),
             eliminated: eliminated.map((cand) => ({
@@ -2229,6 +2348,7 @@ export function registerProserPiExtension(
               average: cand.average ?? null,
               pillars: cand.pillars ?? null,
               summary: cand.summary ?? null,
+              ...(cand.preferenceSignals?.length ? { preferenceSignals: cand.preferenceSignals } : {}),
               wordCount: analyzeProse(cand.after, scanOptions).wordCount,
             })),
             generationErrors,
@@ -2487,12 +2607,14 @@ export function registerProserPiExtension(
         const coachEnabled =
           alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
         if (coachEnabled && reason) {
+          const latestRunContext = await loadLatestRunContext(repoRoot, entry.target);
           trackBackgroundObservation(
             observeUserCritique({
               repoRoot,
               userMessage: `Preferred Candidate ${candidateNum} over Candidate 1: ${reason}`,
               priorDraftExcerpt: markdown.slice(0, 2_400),
               brief: planContent ?? undefined,
+              latestRunContext,
               surface: entry.surface,
               docPath: entry.target,
               config,
@@ -2528,6 +2650,176 @@ export function registerProserPiExtension(
           },
         };
       });
+    },
+  });
+
+  pi.registerTool({
+    name: "manage_taste",
+    label: "Manage Learned Taste",
+    description:
+      "List candidate editorial preferences discovered during collaboration, promote an author-approved preference into .proser/TASTE.md (or an exemplar guide), or dismiss a preference the author rejects.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "promote", "dismiss"],
+          description: "Inspect candidate preferences, promote an approved one, or dismiss a rejected one.",
+        },
+        id: {
+          type: "string",
+          description: "Preference ID (required for promote and dismiss).",
+        },
+        target: {
+          type: "string",
+          enum: ["taste", "exemplar"],
+          description: "Where to commit a promoted preference (default: taste -> .proser/TASTE.md).",
+        },
+        surface: {
+          type: "string",
+          description: "Optional document surface when target is exemplar.",
+        },
+        force: {
+          type: "boolean",
+          description: "Allow promoting an author-approved preference even if evidenceCount < 2.",
+        },
+      },
+      required: ["action"],
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const action = String(params.action ?? "list").toLowerCase();
+
+      if (action === "list") {
+        const entries = await loadShadowRubric(repoRoot);
+        const ranked = listShadowRubricEntries(entries);
+        if (ranked.length === 0) {
+          return {
+            content: [{ type: "text", text: "No candidate editorial preferences recorded yet." }],
+            details: { entries: [] },
+          };
+        }
+        const lines = ranked.map(({ entry, readyForPromotion }) => {
+          const badge = readyForPromotion ? " [ready to propose]" : "";
+          const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
+          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount})${badge}: ${entry.title} - ${entry.rule}${notes}`;
+        });
+        return {
+          content: [{ type: "text", text: `Candidate preferences (${ranked.length}):\n${lines.join("\n")}` }],
+          details: { entries: ranked },
+        };
+      }
+
+      const id = typeof params.id === "string" ? params.id.trim() : "";
+      if (!id) {
+        return {
+          content: [{ type: "text", text: `action="${action}" requires a preference id.` }],
+          details: { error: "missing_id" },
+        };
+      }
+
+      if (action === "dismiss") {
+        const entries = await loadShadowRubric(repoRoot);
+        const { entries: next, removed } = dismissShadowEntry(entries, id);
+        if (!removed) {
+          return {
+            content: [{ type: "text", text: `Preference not found: ${id}` }],
+            details: { error: "not_found", id },
+          };
+        }
+        await saveShadowRubric(repoRoot, next);
+        return {
+          content: [{ type: "text", text: `Dismissed preference "${removed.id}" (${removed.title}).` }],
+          details: { status: "dismissed", id: removed.id, title: removed.title },
+        };
+      }
+
+      if (action === "promote") {
+        const entries = await loadShadowRubric(repoRoot);
+        const targetEntry = entries.find((entry) => entry.id === id);
+        if (!targetEntry) {
+          return {
+            content: [{ type: "text", text: `Preference not found: ${id}` }],
+            details: { error: "not_found", id },
+          };
+        }
+        if (targetEntry.status === "promoted") {
+          return {
+            content: [{ type: "text", text: `Preference "${id}" is already committed.` }],
+            details: { status: "already_promoted", id },
+          };
+        }
+        if (targetEntry.evidenceCount < 2 && params.force !== true) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Preference "${id}" only has ${targetEntry.evidenceCount} evidence (needs >= 2, or pass force: true after explicit author approval).`,
+              },
+            ],
+            details: { error: "insufficient_evidence", id, evidenceCount: targetEntry.evidenceCount },
+          };
+        }
+
+        const promoteAsExemplar = params.target === "exemplar";
+        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
+        const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
+        const surface = (explicitSurface || targetEntry.surfaces?.[0] || focusedSurface || "guide").trim();
+
+        let relativeFile: string;
+        let nextContent: string;
+        if (promoteAsExemplar) {
+          if (!SAFE_EXEMPLAR_SURFACE.test(surface)) {
+            return {
+              content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
+              details: { error: "invalid_surface", surface },
+            };
+          }
+          relativeFile = `exemplars/${surface}.md`;
+          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+          const snippet = `## ${targetEntry.title}\n\n${targetEntry.rule}`;
+          nextContent = existing?.trim()
+            ? `${existing.trimEnd()}\n\n${snippet}`
+            : `# ${surface} voice exemplars\n\n${snippet}`;
+        } else {
+          relativeFile = "TASTE.md";
+          const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+          const principleLine = `- **${targetEntry.title}:** ${targetEntry.rule}`;
+          nextContent = existing?.trim()
+            ? `${existing.trimEnd()}\n${principleLine}`
+            : `# Taste\n\n${principleLine}`;
+        }
+
+        const writeResult = await validateAndWriteProserGuide({
+          repoRoot,
+          config,
+          relativeFile,
+          content: nextContent,
+        });
+        if (!writeResult.ok) {
+          return {
+            content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${writeResult.error}` }],
+            details: { error: "hygiene_blocked", reason: writeResult.error },
+          };
+        }
+
+        const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
+        await saveShadowRubric(repoRoot, nextEntries);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Committed "${targetEntry.id}" (${targetEntry.title}) to ${writeResult.absolutePath}.`,
+            },
+          ],
+          details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath },
+        };
+      }
+
+      return {
+        content: [{ type: "text", text: `Unsupported action: ${action}` }],
+        details: { error: "invalid_action", action },
+      };
     },
   });
 

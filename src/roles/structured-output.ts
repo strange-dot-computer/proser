@@ -154,6 +154,18 @@ export const SUBMIT_EDITORIAL_REVIEW_TOOL: LlmToolDefinition = {
       pillars: PILLAR_SCORE_SCHEMA,
       summary: { type: "string", description: "1-2 sentence candid editorial verdict." },
       findings: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+      preferenceSignals: {
+        type: "array",
+        description: "Optional list of [id]-tagged author preferences clearly met or violated by this draft.",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            status: { type: "string", enum: ["met", "violated"] },
+          },
+          required: ["id", "status"],
+        },
+      },
     },
     required: ["status", "pillars", "summary", "findings"],
   },
@@ -170,6 +182,19 @@ export const SUBMIT_PAIRWISE_REVIEW_TOOL: LlmToolDefinition = {
       scoresB: PILLAR_SCORE_SCHEMA,
       rationale: { type: "string", description: "2-3 sentences explaining the decisive difference for a first-time reader." },
       remainingDefects: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+      preferenceAttribution: {
+        type: "array",
+        description: "Optional list of [id]-tagged author preferences that noticeably favored Draft A or Draft B.",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            favored: { type: "string", enum: ["A", "B", "neither"] },
+            note: { type: "string" },
+          },
+          required: ["id", "favored"],
+        },
+      },
     },
     required: ["winner", "scoresA", "scoresB", "rationale"],
   },
@@ -250,14 +275,14 @@ export const SUBMIT_DRAFT_OPTIONS_TOOL: LlmToolDefinition = {
 export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
   name: "submit_alignment",
   description:
-    "Submit an optional short alignment whisper for the Curator and 0 to 2 plain-text editorial preference updates.",
+    "Submit an optional short coaching whisper for the editorial agent and 0 to 2 candidate taste hypothesis updates.",
   parameters: {
     type: "object",
     properties: {
       whisper: {
         type: "string",
         description:
-          "Optional 1-3 plain sentences whispered to the Curator for this turn (omit when no non-obvious strategic or tonal guidance is needed).",
+          "Optional 1-3 plain sentences of intent coaching, drift/overcorrection guidance, or a promotion suggestion for the editorial agent on this turn.",
       },
       mutations: {
         type: "array",
@@ -267,12 +292,13 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
           properties: {
             kind: {
               type: "string",
-              enum: ["add", "refine", "reinforce", "note"],
+              enum: ["add", "refine", "reinforce", "note", "drop"],
             },
-            id: { type: "string", description: "Existing preference id for refine, reinforce, or note." },
+            id: { type: "string", description: "Existing preference id for refine, reinforce, note, or drop." },
             title: { type: "string", description: "Optional updated short title for refine." },
             rule: { type: "string", description: "Refined plain-text craft rule for refine." },
             note: { type: "string", description: "Surface exception or context note for note." },
+            reason: { type: "string", description: "Brief reason why this hypothesis was falsified or unhelpful (for drop)." },
             entry: {
               type: "object",
               description: "New preference entry for add.",

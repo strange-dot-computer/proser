@@ -321,11 +321,23 @@ export interface EditorialCritiqueFinding {
   suggestion: string;
 }
 
+export interface PreferenceSignal {
+  id: string;
+  status: "met" | "violated";
+}
+
+export interface PreferenceAttribution {
+  id: string;
+  favored: "A" | "B" | "neither";
+  note?: string;
+}
+
 export interface EditorialCritique {
   status: "pass" | "critique";
   pillars: ReviewerPillarScores;
   summary: string;
   findings: EditorialCritiqueFinding[];
+  preferenceSignals?: PreferenceSignal[];
 }
 
 export interface PairwiseReviewResult {
@@ -337,6 +349,7 @@ export interface PairwiseReviewResult {
   averageB: number;
   rationale: string;
   remainingDefects: EditorialCritiqueFinding[];
+  preferenceAttribution?: PreferenceAttribution[];
 }
 
 export interface VerdictRecord {
@@ -494,6 +507,8 @@ export interface ShadowRubricEntry {
 
 export type TasteSignalClass =
   | "durable_taste"
+  | "editorial_intent"
+  | "course_correction"
   | "one_off_fact"
   | "brainstorm"
   | "logistics";
@@ -505,4 +520,5 @@ export type ShadowRubricMutation =
     }
   | { kind: "refine"; id: string; rule: string; title?: string }
   | { kind: "reinforce"; id: string }
-  | { kind: "note"; id: string; note: string };
+  | { kind: "note"; id: string; note: string }
+  | { kind: "drop"; id: string; reason?: string };

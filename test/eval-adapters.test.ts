@@ -106,7 +106,7 @@ it("carries induced checks across Track B and exposes them to the Fresh Writer o
   expect(observations).toBe(4);
   expect(prompts.writer.map((prompt) => prompt.includes(shift))).toEqual([false, false, false, true]);
   expect(prompts.planner.every((prompt) => !prompt.includes(shift))).toBe(true);
-  expect(prompts.critic.filter((prompt) => prompt.includes(shift))).toHaveLength(4);
+  expect(prompts.critic.filter((prompt) => prompt.includes(shift))).toHaveLength(8);
 });
 
 it("rejects Ultra for extraction before dispatching a transcript", async () => {
