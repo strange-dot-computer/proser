@@ -72,6 +72,8 @@ export const COMPARE_DECISION_COPY = {
   applyToDiskOn: "[x] Apply selected option to disk",
   applyToDiskOff: "[ ] Apply selected option to disk",
   submitLabel: "Save decision",
+  savingLabel: "Saving decision...",
+  newLineHint: "New line",
   cancelLabel: "Cancel",
 } as const;
 

@@ -390,7 +390,7 @@ async function isExplicitSurgicalDocEdit(
               explicit_surgical_edit:
                 "The user explicitly requested a concrete, localized change to this document (exact wording swap, typo or punctuation fix, link/symbol fix, or deleting/tweaking a specific line or bullet), and the proposed edit strictly matches that narrow request.",
               editorial_drafting:
-                "The user asked for drafting, rewriting, restructuring, tightening, tone or framing adjustments, or anything open-ended rather than an explicit localized edit — OR did not ask to edit this document directly.",
+                "The user asked for drafting, rewriting, restructuring, tightening, tone or framing adjustments, or anything open-ended rather than an explicit localized edit, or did not ask to edit this document directly.",
             },
           },
         },

@@ -1069,7 +1069,7 @@ export function registerProserPiExtension(
       const winner = /^[ABC]$/.test(review.winner) ? `Option ${review.winner}` : review.winner;
       const note = [
         `${review.target}${review.section ? ` / ${review.section}` : ""}: ${winner} (${review.appliedToDoc ? "applied to disk" : "current draft kept on disk"}).`,
-        ...(review.feedback ? ["Author feedback (verbatim)", review.feedback] : []),
+        ...(review.feedback ? ["Author feedback (verbatim):", review.feedback] : []),
       ].join("\n");
       try {
         const ingested = await markHumanReviewIngested(repoRoot, review.runDir, async (current) => {
@@ -2862,15 +2862,32 @@ export function registerProserPiExtension(
   pi.registerTool({
     name: "consult_coach",
     label: "Consult Coach",
-    description: "Get a second editorial opinion on framing, reader expectations, or candidate tradeoffs.",
+    description:
+      "Ask the fresh-eyes editorial Coach (blind to source code) for a second opinion on reader altitude, unexamined assumptions, framing tradeoffs, overcorrection risk, or close candidate picks.",
     parameters: {
       type: "object",
       properties: {
-        question: { type: "string" },
-        proposedPlan: { type: "string" },
-        candidateSummaries: { type: "array", items: { type: "string" } },
-        docPath: { type: "string" },
-        surface: { type: "string" },
+        question: {
+          type: "string",
+          description: "The specific editorial question or tradeoff you want a fresh-eyes opinion on.",
+        },
+        proposedPlan: {
+          type: "string",
+          description: "Optional proposed structure, takeaways, or angle to sanity-check before editing.",
+        },
+        candidateSummaries: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional short summaries of candidate angles when weighing a close draft choice.",
+        },
+        docPath: {
+          type: "string",
+          description: "Optional repo-relative document path (defaults to the focused document).",
+        },
+        surface: {
+          type: "string",
+          description: "Optional document surface (e.g. readme, guide, quickstart).",
+        },
       },
       required: ["question"],
     },
@@ -2907,8 +2924,14 @@ export function registerProserPiExtension(
     parameters: {
       type: "object",
       properties: {
-        dryRun: { type: "boolean" },
-        overwrite: { type: "boolean" },
+        dryRun: {
+          type: "boolean",
+          description: "Preview discovered documents and synthesized guides without writing files.",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "Regenerate existing .proser/ guides instead of preserving them.",
+        },
       },
     },
     async execute(_id, params, _sig, _upd, ctx) {

@@ -92,7 +92,7 @@ function DecisionDrawer({ state, choices, target, columns, lines, saving, error 
     editing ? key === "Esc" : key !== "Space" || state.canApply);
   const hints = formatKeybindingLegend(hintBindings, columns < 90);
   const hintLines = wrapWords(editing
-    ? `${hints}  Tab ${COMPARE_DRAWER_KEYBINDINGS[0].label}  Enter New line`
+    ? `${hints}  Tab ${COMPARE_DRAWER_KEYBINDINGS[0].label}  Enter ${COMPARE_DECISION_COPY.newLineHint}`
     : `${hints}  Tab ${COMPARE_DECISION_COPY.feedbackLabel}`, columns);
   const noticeLines = error ? wrapWords(error, columns) : [];
   const choiceHeight = Math.max(1, Math.min(choices.length, lines - 9 - hintLines.length - noticeLines.length));
@@ -113,7 +113,7 @@ function DecisionDrawer({ state, choices, target, columns, lines, saving, error 
       </Text>}
       <Text bold>{COMPARE_DECISION_COPY.feedbackLabel}</Text>
       <Feedback state={state} width={columns} height={feedbackHeight} />
-      {saving && <Text>{COMPARE_DECISION_COPY.submitLabel}…</Text>}
+      {saving && <Text>{COMPARE_DECISION_COPY.savingLabel}</Text>}
       {noticeLines.map((line, index) => <Text key={index} color="yellow">{line}</Text>)}
       {hintLines.map((line, index) => <Text key={index} dimColor>{line}</Text>)}
     </Box>
