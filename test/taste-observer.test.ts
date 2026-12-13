@@ -143,7 +143,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
-    expect(llmCalls[0].tools).toEqual([]);
+    expect((llmCalls[0].tools ?? []).map((t) => t.name)).toEqual(["submit_taste_updates"]);
     expect(critiqueRes.entries).toHaveLength(1);
     expect(critiqueRes.entries[0]).toMatchObject({
       id: "caveat-restraint",

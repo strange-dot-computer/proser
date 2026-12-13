@@ -331,7 +331,7 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
 
     expect(capturedReq).not.toBeNull();
     expect(capturedReq!.role).toBe("critic");
-    expect(capturedReq!.tools ?? []).toHaveLength(0);
+    expect((capturedReq!.tools ?? []).map((t) => t.name)).toEqual(["submit_review"]);
     expect(capturedReq!.messages).toHaveLength(1);
     expect(capturedReq!.systemPrompt).toContain("TASTE_SIGNAL");
     expect(capturedReq!.systemPrompt).toContain("REVIEW_SIGNAL");
@@ -355,6 +355,63 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
     expect(result.findings[0].quote).toBe(
       "In today's fast-paced world, Demo leverages modern abstractions.",
     );
+  });
+
+  it("accepts submit_review tool calls and nudges once when a single-shot reviewer answers in plain prose", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, "README.md"),
+      "# Demo\n\nDemo syncs schemas to S3 in one command.\n",
+      "utf8",
+    );
+    const cfg = await loadConfig(repo);
+    const docConfig = cfg.docs.readme;
+    const calls: LlmRequest[] = [];
+    const fakeLlm: LlmClient = {
+      async complete(req: LlmRequest): Promise<LlmResponse> {
+        calls.push(req);
+        if (calls.length === 1) {
+          return {
+            text: "Looks solid overall, no major issues.",
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        }
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "tc-submit",
+              name: "submit_review",
+              arguments: {
+                status: "pass",
+                pillars: { altitude: 3, voice_anti_slop: 4, grounding: 3, concision: 4 },
+                summary: "Clear and grounded.",
+                findings: [],
+              },
+            },
+          ],
+          stopReason: "toolUse",
+        };
+      },
+    };
+
+    const result = await runEditorialCritic({
+      repoRoot: repo,
+      docConfig,
+      config: cfg,
+      llm: fakeLlm,
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1].messages.at(-1)?.content).toContain("submit_review");
+    expect(result.status).toBe("pass");
+    expect(result.pillars).toEqual({
+      altitude: 3,
+      voice_anti_slop: 4,
+      grounding: 3,
+      concision: 4,
+    });
   });
 
   it("enforces quoted evidence for any pillar score <= 2 by rejecting unsubstantiated low scores", async () => {

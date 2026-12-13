@@ -22,6 +22,7 @@ import {
   selectRelevantShadowChecks,
 } from "../workspace/shadow-rubric.js";
 import { extractJsonBlock } from "./prompts.js";
+import { completeWithTerminalTool, SUBMIT_TASTE_UPDATES_TOOL } from "./structured-output.js";
 
 const MAX_MUTATIONS_PER_EVENT = 2;
 const MAX_DRAFT_EXCERPT_CHARS = 2_400;
@@ -358,7 +359,7 @@ export function buildTasteObserverPrompt(): string {
   return `You are an editorial taste observer distilling reusable writing preferences from one author critique or manual document diff into 0 to 2 updates on the style rubric ledger.
 
 Rules:
-- Capture only durable craft preferences (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, or structure). Skip one-off factual fixes, typos, product details, and open brainstorming by returning {"mutations": []}.
+- Capture only durable craft preferences (voice, opening posture, rhythm, altitude, concreteness, jargon pacing, caveat restraint, or structure). Skip one-off factual fixes, typos, product details, and open brainstorming by passing an empty \`mutations\` array.
 - Keep every field (\`axis\`, \`lowPoleRejected\`, \`highPoleRejected\`, \`targetSweetSpot\`) project- and domain-agnostic: omit product names, frameworks, file formats, CLI flags, code symbols, and draft-specific quotes so each rule transfers cleanly across unrelated repositories.
 - Describe the desired standard positively in \`targetSweetSpot\`. Record what was rejected in \`lowPoleRejected\` (too bare, clipped, or abrupt) or \`highPoleRejected\` (too verbose, abstract, hedged, or padded).
 
@@ -368,37 +369,7 @@ Allowed mutations (0 to 2 per event):
 3. \`reinforce\`: Corroborate an existing entry when this event confirms the same boundary or standard.
 4. \`flag_conflict\`: When an event contradicts an entry that already has settled boundaries (for example, a surface-specific exception), record the tension in \`reason\` without overwriting the entry.
 
-Return ONLY valid JSON matching:
-{
-  "mutations": [
-    {
-      "kind": "add_hypothesis",
-      "entry": {
-        "id": "opening-register",
-        "axis": "Opening register",
-        "highPoleRejected": "Abstract throat-clearing opener",
-        "targetSweetSpot": "Open directly on the reader's concrete task in natural connected prose.",
-        "surfaces": ["readme"]
-      }
-    },
-    {
-      "kind": "narrow_axis",
-      "id": "opening-register",
-      "pole": "low",
-      "rejected": "Clipped staccato fragments",
-      "targetSweetSpot": "Open directly on the concrete task in connected, conversational prose without warmup or clipped fragments."
-    },
-    {
-      "kind": "reinforce",
-      "id": "opening-register"
-    },
-    {
-      "kind": "flag_conflict",
-      "id": "opening-register",
-      "reason": "Tutorials may open with one brief framing sentence before the first command."
-    }
-  ]
-}`;
+Call \`submit_taste_updates\` with your mutations.`;
 }
 
 function formatLedgerForObserver(entries: readonly ShadowRubricEntry[]): string {
@@ -699,17 +670,19 @@ async function runStatelessObserver(params: {
     eventLines.join("\n"),
   ].join("\n");
 
-  const response = await params.llm.complete({
-    role: "tasteObserver",
-    provider: roleCfg.provider,
-    model: roleCfg.model,
-    reasoning: roleCfg.reasoning,
-    systemPrompt: buildTasteObserverPrompt(),
-    messages: [{ role: "user", content: userContent }],
-    tools: [],
+  const parsed = await completeWithTerminalTool<unknown>({
+    llm: params.llm,
+    tool: SUBMIT_TASTE_UPDATES_TOOL,
+    request: {
+      role: "tasteObserver",
+      provider: roleCfg.provider,
+      model: roleCfg.model,
+      reasoning: roleCfg.reasoning,
+      systemPrompt: buildTasteObserverPrompt(),
+      messages: [{ role: "user", content: userContent }],
+    },
   });
 
-  const parsed = extractJsonBlock<unknown>(response.text);
   const rawMutations = normalizeMutations(parsed, params.source);
   const mutations = await filterTransferableMutations(rawMutations, params.config, params.ctx);
   let updated: ShadowRubricEntry[];

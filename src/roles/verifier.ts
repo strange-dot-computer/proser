@@ -10,8 +10,13 @@ import type {
 import { resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import { loadFactCards } from "../workspace/state.js";
-import { buildVerifierPrompt, extractJsonBlock } from "./prompts.js";
+import { buildVerifierPrompt } from "./prompts.js";
 import { executeReadOnlyRepoTool, READ_ONLY_REPO_TOOLS } from "./repo-tools.js";
+import {
+  findTerminalToolCall,
+  SUBMIT_VERDICTS_TOOL,
+  tryExtractJsonBlock,
+} from "./structured-output.js";
 
 const MAX_VERIFIER_STEPS = 8;
 
@@ -73,6 +78,16 @@ export async function runFactualVerifier(params: {
     },
   ];
 
+  const extractVerdicts = (raw: unknown): FactualVerdict[] => {
+    if (Array.isArray(raw)) return raw as FactualVerdict[];
+    if (raw && typeof raw === "object" && Array.isArray((raw as { verdicts?: unknown }).verdicts)) {
+      return (raw as { verdicts: FactualVerdict[] }).verdicts;
+    }
+    return [];
+  };
+
+  const verifierTools = [...READ_ONLY_REPO_TOOLS, SUBMIT_VERDICTS_TOOL];
+
   for (let step = 0; step < MAX_VERIFIER_STEPS; step++) {
     const response = await params.llm.complete({
       role: "verifier",
@@ -81,12 +96,24 @@ export async function runFactualVerifier(params: {
       reasoning: roleCfg.reasoning,
       systemPrompt: buildVerifierPrompt(),
       messages,
-      tools: READ_ONLY_REPO_TOOLS,
+      tools: verifierTools,
     });
 
+    const submitted = findTerminalToolCall(response.toolCalls, SUBMIT_VERDICTS_TOOL.name);
+    if (submitted) {
+      return [...deterministicVerdicts, ...extractVerdicts(submitted.arguments)];
+    }
+
     if (response.toolCalls.length === 0) {
-      const llmVerdicts = extractJsonBlock<FactualVerdict[]>(response.text);
-      return [...deterministicVerdicts, ...(Array.isArray(llmVerdicts) ? llmVerdicts : [])];
+      const parsed = tryExtractJsonBlock<unknown>(response.text);
+      if (parsed.ok) {
+        return [...deterministicVerdicts, ...extractVerdicts(parsed.value)];
+      }
+      messages.push(
+        { role: "assistant", content: response.text },
+        { role: "user", content: `Call \`${SUBMIT_VERDICTS_TOOL.name}\` with your verification results.` },
+      );
+      continue;
     }
 
     messages.push({
@@ -114,11 +141,10 @@ export async function runFactualVerifier(params: {
     }
   }
 
-  // Step budget exhausted: force a final no-tools synthesis turn from gathered evidence.
+  // Step budget exhausted: force a final synthesis turn using only the terminal submit tool.
   messages.push({
     role: "user",
-    content:
-      "Tool-call budget reached. Return ONLY the final JSON array of factual verdicts now based on the evidence you already inspected.",
+    content: `Tool-call budget reached. Call \`${SUBMIT_VERDICTS_TOOL.name}\` now based on the evidence you already inspected.`,
   });
   const finalResponse = await params.llm.complete({
     role: "verifier",
@@ -127,8 +153,13 @@ export async function runFactualVerifier(params: {
     reasoning: roleCfg.reasoning,
     systemPrompt: buildVerifierPrompt(),
     messages,
-    tools: [],
+    tools: [SUBMIT_VERDICTS_TOOL],
   });
-  const finalVerdicts = extractJsonBlock<FactualVerdict[]>(finalResponse.text);
-  return [...deterministicVerdicts, ...(Array.isArray(finalVerdicts) ? finalVerdicts : [])];
+  const finalSubmitted = findTerminalToolCall(finalResponse.toolCalls, SUBMIT_VERDICTS_TOOL.name);
+  if (finalSubmitted) {
+    return [...deterministicVerdicts, ...extractVerdicts(finalSubmitted.arguments)];
+  }
+  const finalParsed = tryExtractJsonBlock<unknown>(finalResponse.text);
+  if (!finalParsed.ok) throw finalParsed.error;
+  return [...deterministicVerdicts, ...extractVerdicts(finalParsed.value)];
 }

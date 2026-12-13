@@ -7,7 +7,8 @@ import type {
 } from "../types.js";
 import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
 import { readTextIfExists } from "../workspace/fs.js";
-import { buildColdReaderPrompt, extractJsonBlock } from "./prompts.js";
+import { buildColdReaderPrompt } from "./prompts.js";
+import { completeWithTerminalTool, SUBMIT_COLD_READ_TOOL } from "./structured-output.js";
 
 export async function runBlindColdReader(params: {
   repoRoot: string;
@@ -28,24 +29,28 @@ export async function runBlindColdReader(params: {
     params.docConfig.surface,
   );
 
-  // Strictly blind: receives ONLY the rendered document, zero tools, zero plan/code context.
-  const response = await params.llm.complete({
-    role: "coldReader",
-    provider: roleCfg.provider,
-    model: roleCfg.model,
-    reasoning: roleCfg.reasoning,
-    systemPrompt: buildColdReaderPrompt(params.docConfig.surface, {
-      reviewGuide: guides.review,
-    }),
-    messages: [
-      {
-        role: "user",
-        content: docContent,
-      },
-    ],
-    tools: [],
+  const parsed = await completeWithTerminalTool<
+    ColdReadVerdict[] | { findings?: ColdReadVerdict[] }
+  >({
+    llm: params.llm,
+    tool: SUBMIT_COLD_READ_TOOL,
+    request: {
+      role: "coldReader",
+      provider: roleCfg.provider,
+      model: roleCfg.model,
+      reasoning: roleCfg.reasoning,
+      systemPrompt: buildColdReaderPrompt(params.docConfig.surface, {
+        reviewGuide: guides.review,
+      }),
+      messages: [
+        {
+          role: "user",
+          content: docContent,
+        },
+      ],
+    },
   });
 
-  const parsed = extractJsonBlock<ColdReadVerdict[]>(response.text);
-  return Array.isArray(parsed) ? parsed : [];
+  if (Array.isArray(parsed)) return parsed;
+  return Array.isArray(parsed?.findings) ? parsed.findings : [];
 }

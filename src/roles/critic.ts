@@ -22,8 +22,12 @@ import { readTextIfExists } from "../workspace/fs.js";
 import {
   buildEditorialCriticPrompt,
   buildPairwiseReviewerPrompt,
-  extractJsonBlock,
 } from "./prompts.js";
+import {
+  completeWithTerminalTool,
+  SUBMIT_EDITORIAL_REVIEW_TOOL,
+  SUBMIT_PAIRWISE_REVIEW_TOOL,
+} from "./structured-output.js";
 
 const MAX_CRITIC_FINDINGS = 3;
 
@@ -450,33 +454,33 @@ export async function runEditorialCritic(
     resolveOptionalPlan(params),
   ]);
 
-  // Strictly blind to drafting chat history and steer_prompt; zero repo tools.
-  const response = await params.llm.complete({
-    role: "critic",
-    provider: roleCfg.provider,
-    model: roleCfg.model,
-    reasoning: roleCfg.reasoning,
-    systemPrompt: buildEditorialCriticPrompt(params.docConfig.surface, {
-      surfaceGuide: guides.surface,
-      tasteGuide: guides.taste,
-      reviewGuide: guides.review,
-      shadowRubric: params.shadowRubric ?? null,
-    }),
-    messages: [
-      {
-        role: "user",
-        content: buildSingleDraftUserMessage({
-          docContent,
-          plan,
-          telemetry: params.telemetry,
-          slopTriage: params.slopTriage,
-        }),
-      },
-    ],
-    tools: [],
+  const parsed = await completeWithTerminalTool<RawCriticResponse>({
+    llm: params.llm,
+    tool: SUBMIT_EDITORIAL_REVIEW_TOOL,
+    request: {
+      role: "critic",
+      provider: roleCfg.provider,
+      model: roleCfg.model,
+      reasoning: roleCfg.reasoning,
+      systemPrompt: buildEditorialCriticPrompt(params.docConfig.surface, {
+        surfaceGuide: guides.surface,
+        tasteGuide: guides.taste,
+        reviewGuide: guides.review,
+        shadowRubric: params.shadowRubric ?? null,
+      }),
+      messages: [
+        {
+          role: "user",
+          content: buildSingleDraftUserMessage({
+            docContent,
+            plan,
+            telemetry: params.telemetry,
+            slopTriage: params.slopTriage,
+          }),
+        },
+      ],
+    },
   });
-
-  const parsed = extractJsonBlock<RawCriticResponse>(response.text);
   const allFindings = normalizeFindings(parsed.findings, docContent);
 
   const pillars: ReviewerPillarScores = {
@@ -568,29 +572,32 @@ export async function runPairwiseReviewer(
   });
 
   // Run (A, B) and (B, A) orderings in parallel with identical systemPrompt for KV cache reuse.
-  const [forwardResp, swappedResp] = await Promise.all([
-    params.llm.complete({
-      role: "critic",
-      provider: roleCfg.provider,
-      model: roleCfg.model,
-      reasoning: roleCfg.reasoning,
-      systemPrompt,
-      messages: [{ role: "user", content: forwardMessage }],
-      tools: [],
+  const [forwardParsed, swappedParsed] = await Promise.all([
+    completeWithTerminalTool<RawPairwisePassResponse>({
+      llm: params.llm,
+      tool: SUBMIT_PAIRWISE_REVIEW_TOOL,
+      request: {
+        role: "critic",
+        provider: roleCfg.provider,
+        model: roleCfg.model,
+        reasoning: roleCfg.reasoning,
+        systemPrompt,
+        messages: [{ role: "user", content: forwardMessage }],
+      },
     }),
-    params.llm.complete({
-      role: "critic",
-      provider: roleCfg.provider,
-      model: roleCfg.model,
-      reasoning: roleCfg.reasoning,
-      systemPrompt,
-      messages: [{ role: "user", content: swappedMessage }],
-      tools: [],
+    completeWithTerminalTool<RawPairwisePassResponse>({
+      llm: params.llm,
+      tool: SUBMIT_PAIRWISE_REVIEW_TOOL,
+      request: {
+        role: "critic",
+        provider: roleCfg.provider,
+        model: roleCfg.model,
+        reasoning: roleCfg.reasoning,
+        systemPrompt,
+        messages: [{ role: "user", content: swappedMessage }],
+      },
     }),
   ]);
-
-  const forwardParsed = extractJsonBlock<RawPairwisePassResponse>(forwardResp.text);
-  const swappedParsed = extractJsonBlock<RawPairwisePassResponse>(swappedResp.text);
 
   const forwardMargin = normalizeMargin(forwardParsed.margin);
   const swappedCanonicalMargin = invertMargin(normalizeMargin(swappedParsed.margin));

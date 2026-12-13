@@ -1,0 +1,294 @@
+import type {
+  LlmClient,
+  LlmMessage,
+  LlmRequest,
+  LlmToolCall,
+  LlmToolDefinition,
+} from "../types.js";
+import { extractJsonBlock } from "./prompts.js";
+
+const PILLAR_ENUM = ["altitude", "voice_anti_slop", "grounding", "concision"];
+const CATEGORY_ENUM = ["structure", "framing", "caveat", "altitude", "jargon", "voice"];
+const MARGIN_ENUM = ["A++", "A+", "tie", "B+", "B++"];
+
+const FINDING_SCHEMA = {
+  type: "object",
+  properties: {
+    pillar: { type: "string", enum: PILLAR_ENUM },
+    category: { type: "string", enum: CATEGORY_ENUM },
+    section: { type: "string", description: "Optional H2 heading or __lead__." },
+    quote: { type: "string", description: "Exact verbatim substring from the draft." },
+    detail: { type: "string", description: "Why this passage weakens clarity, conviction, or structure." },
+    suggestion: { type: "string", description: "Concrete positive reframe." },
+  },
+  required: ["pillar", "category", "quote", "detail", "suggestion"],
+};
+
+export const SUBMIT_FACT_CARD_TOOL: LlmToolDefinition = {
+  name: "submit_fact_card",
+  description: "Submit the verified factual answer and end the research turn.",
+  parameters: {
+    type: "object",
+    properties: {
+      id: { type: "string", description: "Short kebab-case identifier." },
+      question: { type: "string", description: "Original question." },
+      answer: { type: "string", description: "Concise factual summary grounded in inspected files." },
+      userFacingSnippet: { type: "string", description: "Optional minimal runnable snippet or command." },
+      provenance: {
+        type: "array",
+        items: { type: "string" },
+        description: "Repo-relative file paths inspected to support this answer.",
+      },
+    },
+    required: ["id", "question", "answer", "provenance"],
+  },
+};
+
+export const SUBMIT_VERDICTS_TOOL: LlmToolDefinition = {
+  name: "submit_verdicts",
+  description: "Submit all factual verification verdicts and end the verification turn.",
+  parameters: {
+    type: "object",
+    properties: {
+      verdicts: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            claim: { type: "string", description: "Specific command, flag, default, or factual statement." },
+            status: {
+              type: "string",
+              enum: ["verified", "stale", "unshipped", "broken-link", "uncertain"],
+            },
+            detail: { type: "string", description: "Exact discrepancy or confirmation." },
+            sourceAnchor: { type: "string", description: "Optional repo-relative source file path." },
+          },
+          required: ["claim", "status", "detail"],
+        },
+      },
+    },
+    required: ["verdicts"],
+  },
+};
+
+export const SUBMIT_COMPILE_DIRECTIVE_TOOL: LlmToolDefinition = {
+  name: "submit_compile_directive",
+  description: "Submit the editorial compile directive and end the planning turn.",
+  parameters: {
+    type: "object",
+    properties: {
+      mode: {
+        type: "string",
+        enum: ["continue", "fresh_doc", "fresh_section", "needs_research", "none"],
+      },
+      anchored: { type: "boolean" },
+      targetSection: { type: "string", description: "H2 heading or __lead__ when mode is fresh_section." },
+      steerPrompt: { type: "string", description: "Concise editorial intent and structural direction for the Writer." },
+      background: { type: "string", description: "Optional verified facts, snippets, or context for the Writer." },
+      peerDocs: { type: "array", items: { type: "string" } },
+      tonalCorrection: { type: "boolean" },
+      researchQuestions: { type: "array", items: { type: "string" } },
+      questions: { type: "array", items: { type: "string" } },
+      suggestedGuidance: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            target: { type: "string" },
+            principle: { type: "string" },
+            rationale: { type: "string" },
+          },
+          required: ["target", "principle", "rationale"],
+        },
+      },
+      summary: { type: "string", description: "1-2 sentence summary of the editorial decision." },
+    },
+    required: ["mode", "summary"],
+  },
+};
+
+export const SUBMIT_COLD_READ_TOOL: LlmToolDefinition = {
+  name: "submit_cold_read",
+  description: "Submit first-time reader findings and end the review.",
+  parameters: {
+    type: "object",
+    properties: {
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            status: {
+              type: "string",
+              enum: ["blocking-friction", "unearned-jargon", "cadence-drop", "dead-weight", "ok"],
+            },
+            section: { type: "string" },
+            detail: { type: "string" },
+          },
+          required: ["status", "detail"],
+        },
+      },
+    },
+    required: ["findings"],
+  },
+};
+
+export const SUBMIT_EDITORIAL_REVIEW_TOOL: LlmToolDefinition = {
+  name: "submit_review",
+  description: "Submit the 4-pillar editorial review and end the review.",
+  parameters: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["pass", "critique"] },
+      pillars: {
+        type: "object",
+        properties: {
+          altitude: { type: "integer", minimum: 1, maximum: 4 },
+          voice_anti_slop: { type: "integer", minimum: 1, maximum: 4 },
+          grounding: { type: "integer", minimum: 1, maximum: 4 },
+          concision: { type: "integer", minimum: 1, maximum: 4 },
+        },
+        required: PILLAR_ENUM,
+      },
+      summary: { type: "string", description: "1-2 sentence candid editorial verdict." },
+      findings: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+    },
+    required: ["status", "pillars", "summary", "findings"],
+  },
+};
+
+export const SUBMIT_PAIRWISE_REVIEW_TOOL: LlmToolDefinition = {
+  name: "submit_pairwise_review",
+  description: "Submit the pairwise comparison verdict and end the review.",
+  parameters: {
+    type: "object",
+    properties: {
+      margin: { type: "string", enum: MARGIN_ENUM },
+      pillars: {
+        type: "object",
+        properties: {
+          altitude: { type: "string", enum: MARGIN_ENUM },
+          voice_anti_slop: { type: "string", enum: MARGIN_ENUM },
+          grounding: { type: "string", enum: MARGIN_ENUM },
+          concision: { type: "string", enum: MARGIN_ENUM },
+        },
+        required: PILLAR_ENUM,
+      },
+      criteria: {
+        type: "object",
+        description: "Optional map of dynamic criterion IDs to pairwise margins when criteria are supplied.",
+        additionalProperties: { type: "string", enum: MARGIN_ENUM },
+      },
+      rationale: { type: "string", description: "2-3 sentences explaining the decisive difference for a first-time reader." },
+      remainingDefects: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+    },
+    required: ["margin", "pillars", "rationale"],
+  },
+};
+
+export const SUBMIT_TASTE_UPDATES_TOOL: LlmToolDefinition = {
+  name: "submit_taste_updates",
+  description: "Submit 0 to 2 style rubric ledger updates (or an empty array when no durable preference is present) and end the observation.",
+  parameters: {
+    type: "object",
+    properties: {
+      mutations: {
+        type: "array",
+        maxItems: 2,
+        items: {
+          type: "object",
+          properties: {
+            kind: {
+              type: "string",
+              enum: ["add_hypothesis", "narrow_axis", "reinforce", "flag_conflict"],
+            },
+            id: { type: "string", description: "Existing entry id for narrow_axis, reinforce, or flag_conflict." },
+            pole: { type: "string", enum: ["low", "high"], description: "Unoccupied pole for narrow_axis." },
+            rejected: { type: "string", description: "Rejected extreme for narrow_axis." },
+            targetSweetSpot: { type: "string", description: "Refined positive standard for narrow_axis." },
+            reason: { type: "string", description: "Concise tension note for flag_conflict." },
+            entry: {
+              type: "object",
+              description: "New rubric entry for add_hypothesis.",
+              properties: {
+                id: { type: "string" },
+                axis: { type: "string" },
+                lowPoleRejected: { type: "string" },
+                highPoleRejected: { type: "string" },
+                targetSweetSpot: { type: "string" },
+                surfaces: { type: "array", items: { type: "string" } },
+              },
+              required: ["id", "axis", "targetSweetSpot"],
+            },
+          },
+          required: ["kind"],
+        },
+      },
+    },
+    required: ["mutations"],
+  },
+};
+
+export function findTerminalToolCall(
+  toolCalls: readonly LlmToolCall[],
+  toolName: string,
+): LlmToolCall | undefined {
+  return toolCalls.find((tc) => tc.name === toolName);
+}
+
+export function tryExtractJsonBlock<T>(text: string): { ok: true; value: T } | { ok: false; error: unknown } {
+  try {
+    return { ok: true, value: extractJsonBlock<T>(text) };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+/**
+ * Run a single-shot structured subagent with a schema-backed terminal tool.
+ * Accepts the terminal tool call directly; falls back to JSON text extraction if the provider
+ * replied in JSON without calling the tool, or nudges once when the model replied in plain prose.
+ */
+export async function completeWithTerminalTool<T>(params: {
+  llm: LlmClient;
+  request: Omit<LlmRequest, "tools">;
+  tool: LlmToolDefinition;
+}): Promise<T> {
+  const messages: LlmMessage[] = [...params.request.messages];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await params.llm.complete({
+      ...params.request,
+      messages,
+      tools: [params.tool],
+    });
+
+    const toolCall = findTerminalToolCall(response.toolCalls, params.tool.name);
+    if (toolCall) {
+      return toolCall.arguments as T;
+    }
+
+    const parsed = tryExtractJsonBlock<T>(response.text);
+    if (parsed.ok) {
+      return parsed.value;
+    }
+
+    if (attempt === 1) {
+      throw parsed.error;
+    }
+
+    messages.push(
+      {
+        role: "assistant",
+        content: response.text,
+        ...(response.toolCalls.length ? { toolCalls: response.toolCalls } : {}),
+      },
+      {
+        role: "user",
+        content: `Submit your final structured result now by calling \`${params.tool.name}\`.`,
+      },
+    );
+  }
+
+  throw new Error(`Model did not call ${params.tool.name}.`);
+}

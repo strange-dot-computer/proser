@@ -19,7 +19,12 @@ import { readTextIfExists, writeFileAtomic } from "../workspace/fs.js";
 import { appendSessionMessages, loadSessionMessages } from "../workspace/session.js";
 import { loadFactCards, loadVerdicts } from "../workspace/state.js";
 import { runInvestigator } from "./investigator.js";
-import { buildPlannerPrompt, extractJsonBlock } from "./prompts.js";
+import { buildPlannerPrompt } from "./prompts.js";
+import {
+  findTerminalToolCall,
+  SUBMIT_COMPILE_DIRECTIVE_TOOL,
+  tryExtractJsonBlock,
+} from "./structured-output.js";
 
 const MAX_PLANNER_STEPS = 12;
 
@@ -88,6 +93,7 @@ function buildPlannerTools(researchMode: ResearchMode): LlmToolDefinition[] {
     });
   }
 
+  tools.push(SUBMIT_COMPILE_DIRECTIVE_TOOL);
   return tools;
 }
 
@@ -155,17 +161,33 @@ export async function runEditorialPlanner(params: {
     });
 
     if (response.toolCalls.length === 0) {
+      const parsed = tryExtractJsonBlock<CompileDirective>(response.text);
+      if (parsed.ok) {
+        const assistantMsg: LlmMessage = {
+          role: "assistant",
+          content: response.text,
+          timestamp: Date.now(),
+        };
+        turnMessages.push(assistantMsg);
+        await appendSessionMessages(params.repoRoot, params.docSlug, turnMessages, leafId);
+
+        const planAfter = (await readTextIfExists(planPath)) ?? "";
+        return { directive: parsed.value, planBefore, planAfter };
+      }
+
       const assistantMsg: LlmMessage = {
         role: "assistant",
         content: response.text,
         timestamp: Date.now(),
       };
-      turnMessages.push(assistantMsg);
-      await appendSessionMessages(params.repoRoot, params.docSlug, turnMessages, leafId);
-
-      const directive = extractJsonBlock<CompileDirective>(response.text);
-      const planAfter = (await readTextIfExists(planPath)) ?? "";
-      return { directive, planBefore, planAfter };
+      const nudgeMsg: LlmMessage = {
+        role: "user",
+        content: `Call \`${SUBMIT_COMPILE_DIRECTIVE_TOOL.name}\` with your editorial decision.`,
+        timestamp: Date.now(),
+      };
+      allMessages.push(assistantMsg, nudgeMsg);
+      turnMessages.push(assistantMsg, nudgeMsg);
+      continue;
     }
 
     const assistantMsg: LlmMessage = {
@@ -177,12 +199,16 @@ export async function runEditorialPlanner(params: {
     allMessages.push(assistantMsg);
     turnMessages.push(assistantMsg);
 
+    const submitted = findTerminalToolCall(response.toolCalls, SUBMIT_COMPILE_DIRECTIVE_TOOL.name);
+
     for (const tc of response.toolCalls) {
       let output: string;
       let isError = false;
 
       try {
-        if (tc.name === "read_plan") {
+        if (tc.name === SUBMIT_COMPILE_DIRECTIVE_TOOL.name) {
+          output = "Compile directive accepted.";
+        } else if (tc.name === "read_plan") {
           output = (await readTextIfExists(planPath)) ?? "(no plan file written yet)";
         } else if (tc.name === "write_plan") {
           const content = String(tc.arguments.content ?? "");
@@ -250,6 +276,16 @@ export async function runEditorialPlanner(params: {
       };
       allMessages.push(toolMsg);
       turnMessages.push(toolMsg);
+    }
+
+    if (submitted) {
+      await appendSessionMessages(params.repoRoot, params.docSlug, turnMessages, leafId);
+      const planAfter = (await readTextIfExists(planPath)) ?? "";
+      return {
+        directive: submitted.arguments as unknown as CompileDirective,
+        planBefore,
+        planAfter,
+      };
     }
   }
 

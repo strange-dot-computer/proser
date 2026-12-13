@@ -34,14 +34,7 @@ Rules:
 - Explain behavior in clear engineering terms unless the question asks about internal implementation structure.
 - Cite every inspected file in \`provenance\`, and never invent behavior you did not verify.
 
-Return ONLY a valid JSON object matching:
-{
-  "id": "kebab-case-short-id",
-  "question": "<original question>",
-  "answer": "<concise factual summary>",
-  "userFacingSnippet": "<optional minimal runnable snippet or command>",
-  "provenance": ["relative/file/path.ts"]
-}`;
+When finished, call \`submit_fact_card\` with your verified findings.`;
 }
 
 const DEFAULT_PLAN_GUIDE = `Optional editorial brief (\`write_plan\`):
@@ -95,22 +88,7 @@ Writer lifecycle modes:
 - \`"needs_research"\` (with \`researchQuestions\`): repository facts must be verified before drafting.
 - \`"none"\` (with \`questions\`): a strategic tradeoff requires a user decision before drafting.
 
-Respond with ONLY a JSON compile directive:
-{
-  "mode": "continue" | "fresh_doc" | "fresh_section" | "needs_research" | "none",
-  "anchored": true,
-  "targetSection": "<H2 heading when mode is fresh_section>",
-  "steerPrompt": "<concise editorial intent and structural direction for the Writer>",
-  "background": "<optional verified facts, snippets, or context for the Writer>",
-  "peerDocs": ["<optional repo-relative peer doc paths to include as neighbor context>"],
-  "tonalCorrection": false,
-  "researchQuestions": ["<codebase question when mode is needs_research>"],
-  "questions": ["<concise tradeoff question when mode is none>"],
-  "suggestedGuidance": [
-    { "target": "taste | curator | writer | review | surface:<name>", "principle": "<reusable craft principle>", "rationale": "<why it generalizes>" }
-  ],
-  "summary": "<1-2 sentence summary of editorial decision>"
-}`;
+When ready, call \`submit_compile_directive\` with your editorial decision.`;
 }
 
 const SURFACE_PACING: Record<string, string> = {
@@ -212,15 +190,7 @@ export function buildVerifierPrompt(): string {
 Rules:
 - Use read-only tools (\`read_file\`, \`glob_files\`, \`grep_files\`) whenever a claim is not already settled by supplied facts.
 - Judge truthfulness only. Leave style, tone, pacing, and intentional scope cuts alone.
-- Return ONLY a JSON array of verdict objects:
-[
-  {
-    "claim": "<specific command, flag, default, or factual statement>",
-    "status": "verified" | "stale" | "unshipped" | "broken-link" | "uncertain",
-    "detail": "<exact discrepancy or confirmation>",
-    "sourceAnchor": "<optional relative file path>"
-  }
-]`;
+- When finished, call \`submit_verdicts\` with your verification results.`;
 }
 
 export function buildColdReaderPrompt(
@@ -241,14 +211,7 @@ Report only real reader friction:
 - "ok": Reads cleanly from start to finish.${customGuide}
 
 Respect the document's scope; do not ask for exhaustive reference details.
-Return ONLY a compact JSON array of findings:
-[
-  {
-    "status": "blocking-friction" | "unearned-jargon" | "cadence-drop" | "dead-weight" | "ok",
-    "section": "<optional H2 heading>",
-    "detail": "<1-2 concise sentences>"
-  }
-]`;
+Call \`submit_cold_read\` with your findings.`;
 }
 
 export interface ReviewerPromptOptions {
@@ -343,28 +306,8 @@ Evidence and output rules:
 - Score all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") as integers 1, 2, 3, or 4.
 - For every pillar scored <= 2, include a matching entry in "findings" with an exact verbatim "quote" from the draft and a concrete positive "suggestion" (what to say or restructure instead).
 - Report at most 3 highest-leverage findings, ordered from most severe to least severe.
-- Return "status": "pass" and "findings": [] when all 4 pillars are >= 3; otherwise return "status": "critique".
-- Return ONLY a JSON object:
-{
-  "status": "pass" | "critique",
-  "pillars": {
-    "altitude": 1 | 2 | 3 | 4,
-    "voice_anti_slop": 1 | 2 | 3 | 4,
-    "grounding": 1 | 2 | 3 | 4,
-    "concision": 1 | 2 | 3 | 4
-  },
-  "summary": "<1-2 sentence candid editorial verdict>",
-  "findings": [
-    {
-      "pillar": "altitude" | "voice_anti_slop" | "grounding" | "concision",
-      "category": "structure" | "framing" | "caveat" | "altitude" | "jargon" | "voice",
-      "section": "<optional H2 heading or __lead__>",
-      "quote": "<exact verbatim substring from the draft>",
-      "detail": "<why this specific passage weakens clarity, conviction, or structure>",
-      "suggestion": "<concrete positive reframe>"
-    }
-  ]
-}`;
+- Return \`status: "pass"\` and empty \`findings\` when all 4 pillars are >= 3; otherwise return \`status: "critique"\`.
+- Call \`submit_review\` with your pillar scores, summary, and findings.`;
 }
 
 export function buildPairwiseReviewerPrompt(
@@ -389,28 +332,8 @@ ${guideSections}
 
 Rules:
 - Grade all 4 pillars ("altitude", "voice_anti_slop", "grounding", "concision") and overall "margin" on "A++" | "A+" | "tie" | "B+" | "B++".
-- In "remainingDefects", list at most 3 concrete, verbatim-quoted defects still present in the winning draft (or [] when clean or a tie with no standout defect). Include an exact verbatim "quote" from the winning draft and a concrete positive "suggestion".
-- Return ONLY a JSON object:
-{
-  "margin": "A++" | "A+" | "tie" | "B+" | "B++",
-  "pillars": {
-    "altitude": "A++" | "A+" | "tie" | "B+" | "B++",
-    "voice_anti_slop": "A++" | "A+" | "tie" | "B+" | "B++",
-    "grounding": "A++" | "A+" | "tie" | "B+" | "B++",
-    "concision": "A++" | "A+" | "tie" | "B+" | "B++"
-  },
-  "rationale": "<2-3 sentences explaining the decisive difference for a first-time reader>",
-  "remainingDefects": [
-    {
-      "pillar": "altitude" | "voice_anti_slop" | "grounding" | "concision",
-      "category": "structure" | "framing" | "caveat" | "altitude" | "jargon" | "voice",
-      "section": "<optional H2 heading or __lead__>",
-      "quote": "<exact verbatim substring from the winning draft>",
-      "detail": "<what still weakens the winning draft>",
-      "suggestion": "<concrete positive reframe>"
-    }
-  ]
-}`;
+- In \`remainingDefects\`, list at most 3 concrete, verbatim-quoted defects still present in the winning draft (or an empty array when clean or a tie with no standout defect). Include an exact verbatim \`quote\` from the winning draft and a concrete positive \`suggestion\`.
+- Call \`submit_pairwise_review\` with your overall margin, pillar grades, rationale, and remaining defects.`;
 }
 
 export function buildInteractiveCuratorPrompt(options?: {

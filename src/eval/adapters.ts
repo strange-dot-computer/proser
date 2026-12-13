@@ -76,7 +76,12 @@ function requireFinished(llm: LlmClient): LlmClient {
   return {
     async complete(request) {
       const response = await llm.complete(request);
-      if (response.stopReason !== "stop" || response.toolCalls.length) {
+      const allowedToolNames = new Set((request.tools ?? []).map((tool) => tool.name));
+      const finishedWithAllowedTool =
+        response.stopReason === "toolUse" &&
+        response.toolCalls.length > 0 &&
+        response.toolCalls.every((tc) => allowedToolNames.has(tc.name));
+      if (!finishedWithAllowedTool && (response.stopReason !== "stop" || response.toolCalls.length)) {
         throw new Error(`Eval ${request.role} did not finish its response (stopReason=${response.stopReason}, toolCalls=${response.toolCalls.length}).`);
       }
       return response;
