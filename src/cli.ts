@@ -109,9 +109,10 @@ Eval defaults to V0–V2 on both tracks. Select V3, V4, or the Writer ablation w
 Use the same --judges and --generators for calibration
 and matrix runs. Repeat a run with the same --run-id to reuse its checkpoints.
 
-Compare accepts a run directory, doc-slug directory, or repo/worktree root
-(defaulting to the latest run). Pass --flow for native scrollback (auto on
-narrow terminals) or --viewport for the split-pane TUI.
+Compare opens a 1:1 blind review and annotation workspace (saving verdicts
+and feedback without modifying target files) for a run directory, doc-slug
+directory, or repo/worktree root (defaulting to the latest run). Pass --flow
+for native scrollback (auto on narrow terminals) or --viewport for the split-pane TUI.
 
 Global options:
   --cwd <dir>   Target repository root (defaults to current working directory)

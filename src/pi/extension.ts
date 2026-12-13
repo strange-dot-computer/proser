@@ -1097,7 +1097,9 @@ export function registerProserPiExtension(
     for (const review of pendingReviews) {
       const reviewNote = (record: typeof review) => [
         record.target + (record.section ? ` / ${record.section}` : ""),
-        ...(record.appliedToDoc ? ["The legacy review applied its pick to disk."] : []),
+        record.appliedToDoc
+          ? "The legacy review applied its pick to disk."
+          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft or draft_doc.",
         ...pendingReviewRounds(record).map(({ round, index }) => `Round ${index + 1}\n${describeReviewRound(round)}`),
       ].join("\n\n");
       let note = reviewNote(review);

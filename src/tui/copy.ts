@@ -38,9 +38,9 @@ export const COMPARE_REVIEW_COPY = {
   verdictRequired: "Choose A, B, or Tie.",
   saving: "Saving review…",
   ideHints: "Tab Controls · Ctrl+Enter Save · Esc Shortcuts · Click/drag lines to annotate",
-  flowHints: "1/2 Option · S Stack · D Diff · F View · I Edit · ↵ Vote · Q",
-  compactFlowHints: "1/2 S Stack D Diff F View I Edit ↵ Vote Q",
-  shortcutHints: "1/2 Option · S Stack · D Diff · I Feedback · Enter Verdict · Q Quit",
+  flowHints: "1/2 Option · S Stack · D Diff · F Viewport · I Feedback · ↵ Verdict · Q Quit",
+  compactFlowHints: "1/2 · S Stack · D Diff · F Pane · I Note · ↵ Vote · Q",
+  shortcutHints: "1/2 Option · S Stack · D Diff · F Flow · I Feedback · Enter Verdict · Q Quit",
   nextRound: "Compare winner vs next candidate",
   nextRoundAfterTie: "Compare finalist vs next candidate",
 } as const;
@@ -54,7 +54,9 @@ export const COMPARE_REVEAL_COPY = {
   },
   winnerTag: "Your pick",
   judgePickTag: "Judge #1",
-  savedPrefix: "Decision saved",
+  savedPrefix: "Review saved",
+  savedNoDiskSuffix: " (no files modified).",
+  legacyAppliedSuffix: " (legacy review applied to disk).",
   exitHint: "Press q or Enter to exit",
 } as const;
 

@@ -37,7 +37,9 @@ function comparisonReveal(round: HumanReviewRecord | HumanReviewRound, followUp?
           decisionKind: picked < 0 ? "tie" : "option",
           pickedOptionIndex: picked < 0 ? undefined : picked, judgeWinnerIndex: judge < 0 ? undefined : judge,
         }),
-    confirmation: COMPARE_REVEAL_COPY.savedPrefix + ("appliedToDoc" in round && round.appliedToDoc ? " (legacy review applied to disk)." : "."),
+    confirmation: COMPARE_REVEAL_COPY.savedPrefix + ("appliedToDoc" in round && round.appliedToDoc
+      ? COMPARE_REVEAL_COPY.legacyAppliedSuffix
+      : COMPARE_REVEAL_COPY.savedNoDiskSuffix),
     followUp,
   };
 }
