@@ -14,21 +14,6 @@ function normalize(value: string | undefined): string {
   return value?.trim().replace(/\s+/g, " ").toLowerCase() ?? "";
 }
 
-const SHADOW_CONTAMINATION_PATTERNS: readonly RegExp[] = [
-  /`[^`]+`/,
-  /(?:^|[\s(])--[a-z0-9][a-z0-9-]*/i,
-  /https?:\/\//i,
-  /(?:^|[\s("'])\.{0,2}\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*/i,
-  /(?:^|[\s("'])\.[a-z][a-z0-9]{1,8}\b/i,
-  /[\w-]\.(?:md|mdx|ts|tsx|js|jsx|mjs|cjs|json|ya?ml|toml|sql|proto|astro|vd|puddle|env|sh|go|rs|py|txt|cfg|conf|ini|lock|log)\b/i,
-  /"[^"\n]*\s+[^"\n]*"/,
-];
-
-export function isDomainContaminatedShadowText(value: string | undefined): boolean {
-  if (!value) return false;
-  return SHADOW_CONTAMINATION_PATTERNS.some((pattern) => pattern.test(value));
-}
-
 export function applyShadowMutations(
   entries: readonly ShadowRubricEntry[],
   mutations: readonly ShadowRubricMutation[],
@@ -56,9 +41,6 @@ export function applyShadowMutations(
       const low = normalize(entry.lowPoleRejected);
       const high = normalize(entry.highPoleRejected);
       if (!entry.id.trim() || !axis || !entry.targetSweetSpot.trim() || (!low && !high)) continue;
-      if ([entry.axis, entry.lowPoleRejected, entry.highPoleRejected, entry.targetSweetSpot].some(isDomainContaminatedShadowText)) {
-        continue;
-      }
       const duplicate = [...next.values()].some((existing) =>
         normalize(existing.axis) === axis ||
         (low && high && normalize(existing.lowPoleRejected) === low &&
@@ -91,17 +73,14 @@ export function applyShadowMutations(
         const rejected = mutation.rejected.trim();
         const targetSweetSpot = mutation.targetSweetSpot.trim();
         if (entry[pole] || !entry[opposite] || !rejected || !targetSweetSpot ||
-            normalize(rejected) === normalize(entry[opposite]) ||
-            isDomainContaminatedShadowText(rejected) ||
-            isDomainContaminatedShadowText(targetSweetSpot)) break;
+            normalize(rejected) === normalize(entry[opposite])) break;
         recordEvidence({ ...entry, [pole]: rejected, targetSweetSpot });
         break;
       }
       case "flag_conflict": {
         const reason = mutation.reason.trim();
         const conflicts = entry.conflicts ?? [];
-        if (reason && !isDomainContaminatedShadowText(reason) &&
-            !conflicts.some((conflict) => normalize(conflict) === normalize(reason))) {
+        if (reason && !conflicts.some((conflict) => normalize(conflict) === normalize(reason))) {
           next.set(entry.id, { ...entry, conflicts: [...conflicts, reason], updatedAt });
         }
         break;

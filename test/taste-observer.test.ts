@@ -139,7 +139,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       ctx: durableCtx,
     });
     expect(critiqueRes.skipped).toBe(false);
-    expect(classifyCalls).toHaveLength(1);
+    expect(classifyCalls).toHaveLength(2);
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0].role).toBe("tasteObserver");
     expect(llmCalls[0].messages).toHaveLength(1);
@@ -152,7 +152,71 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
       evidenceCount: 1,
     });
 
-    // Style-changing manual IDE diff fires and reinforces
+    // Post-extraction decision-model generality gate drops project-contaminated mutations
+    // while keeping transferable craft rules (including quoted universal patterns) and skipping reinforce.
+    const { ctx: generalityCtx, classifyCalls: generalityCalls } = makeClassifierCtx((context) => {
+      if ("taste_signal" in context.questions) {
+        return { taste_signal: { type: "choice", choice: "durable_taste", probabilities: { durable_taste: 0.94 }, confidence: 0.94 } };
+      }
+      const mutations = (context.state.mutations as Array<{ key: string; text: string }>) ?? [];
+      return Object.fromEntries(
+        mutations.map((item) => [
+          item.key,
+          {
+            type: "choice" as const,
+            choice: /hono|sqlite/i.test(item.text) ? "project_contaminated" : "transferable_craft",
+            probabilities: { project_contaminated: /hono|sqlite/i.test(item.text) ? 0.95 : 0.05, transferable_craft: /hono|sqlite/i.test(item.text) ? 0.05 : 0.95 },
+            confidence: 0.95,
+          },
+        ]),
+      );
+    });
+    const mixedObserverLlm: LlmClient = {
+      async complete(): Promise<LlmResponse> {
+        return {
+          text: JSON.stringify({
+            mutations: [
+              {
+                kind: "add_hypothesis",
+                entry: {
+                  id: "hono-routing",
+                  axis: "Framework routing",
+                  highPoleRejected: "Generic fetch wrappers instead of Hono and SQLite helpers",
+                  targetSweetSpot: "Always lead with Hono router examples over raw fetch handlers.",
+                },
+              },
+              {
+                kind: "add_hypothesis",
+                entry: {
+                  id: "false-binary-rhetoric",
+                  axis: "False binary framing",
+                  highPoleRejected: 'Synthetic antithesis templates like "not just X, it is Y"',
+                  targetSweetSpot: "Explain the concrete mechanism directly instead of rhetorical contrasts.",
+                },
+              },
+            ],
+          }),
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+    const filteredRes = await observeUserCritique({
+      repoRoot,
+      userMessage: "Use Hono instead of raw fetch, and stop using 'not just X, it is Y' phrasing.",
+      surface: "readme",
+      config,
+      llm: mixedObserverLlm,
+      ctx: generalityCtx,
+    });
+    expect(filteredRes.mutations.map((m) => (m.kind === "add_hypothesis" ? m.entry.id : m.id))).toEqual([
+      "false-binary-rhetoric",
+    ]);
+    expect(filteredRes.entries.some((e) => e.id === "hono-routing")).toBe(false);
+    expect(filteredRes.entries.some((e) => e.id === "false-binary-rhetoric")).toBe(true);
+    expect(generalityCalls).toHaveLength(2);
+
+    // Style-changing manual IDE diff fires and reinforces (reinforce bypasses generality check)
     const reinforceLlm: LlmClient = {
       async complete(req): Promise<LlmResponse> {
         llmCalls.push(req);
