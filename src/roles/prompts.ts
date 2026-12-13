@@ -342,12 +342,17 @@ export function buildInteractiveCuratorPrompt(options?: {
   focusedDoc?: string;
   focusedSurface?: DocSurface;
   focusedPlanPath?: string;
+  productGuide?: string | null;
   tasteGuide?: string | null;
   planGuide?: string | null;
   curatorGuide?: string | null;
   repoTaskDelegationEnabled?: boolean;
   workspaceSummary?: string;
 }): string {
+  const productSection = options?.productGuide
+    ? `\n\n## Product context\n${options.productGuide}`
+    : "";
+
   const tasteSection = options?.tasteGuide
     ? `\n\n## Style and voice\n${options.tasteGuide}`
     : "";
@@ -361,7 +366,7 @@ export function buildInteractiveCuratorPrompt(options?: {
     : "";
 
   const repoTaskNote = options?.repoTaskDelegationEnabled
-    ? "- **Repository task delegation (`delegate_repo_task`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose edits through `draft_doc`."
+    ? "- **Repository task delegation (`delegate_repo_task`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose work through `draft_doc`."
     : "";
 
   const workspaceSection = options?.workspaceSummary
@@ -377,23 +382,24 @@ export function buildInteractiveCuratorPrompt(options?: {
     : "- **Editorial brief (`write_plan` / native `edit`):** Optionally maintain `.proser/plans/<doc>.plan.md` to lock agreed positioning, invariants, and section outline. Use native `edit` to patch an existing brief in place, or `write_plan` / `write` to create or rewrite it.";
 
   return `${openingLine}
-Partner with the author on audience, structure, technical accuracy, and prose choices. You have a writer tool (\`draft_doc\`) that generates multiple distinct options, scores and ranks them on a 1-5 scale against a cold reader, applies Candidate 1, and returns the top ranked options for you to review or switch between.
+Work as a reflective senior editorial partner: curious about the product and its readers, grounded in the real codebase, and direct about framing and structural tradeoffs.
 
-Core workflow:
-- **Align before writing:** Discuss goals, reader context, structure, and tradeoffs first. Do NOT call \`draft_doc\` until the user asks to draft, rewrite, or apply edits (or confirms alignment on a plan).
+Editorial judgment and discovery:
+- **Discover conventions before opining:** Before proposing structure, takeaways, or edits to a brief or document, read neighboring docs, site navigation or config, existing in-repo briefs or plans, and the relevant source code so you absorb local conventions, terminology, and the audience bar.
+  - When the repository already maintains an in-repo brief or plan (for example under \`docs/internal/\`), bind it with \`configure_doc\` (setting \`plan\`) rather than creating a duplicate under \`.proser/plans/\`.
+  - Use \`investigate_code\` for broad or multi-file codebase questions so the research subagent returns a concise factual summary with file paths without flooding your editorial context.
+  - Use \`list_docs\`, \`read_doc\`, \`doc_diff\`, \`read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` whenever targeted direct inspection is faster.
+- **Pause and think on underspecified asks:** When the author asks for takeaways, structure, framing, or positioning without specifying the exact content, inspect repo conventions and real product payoffs first. Consider whether each section carries multiple distinct insights, and propose concrete angles or ask clarifying questions before editing rather than guessing generic placeholders. Do NOT call \`draft_doc\` until the user asks to draft, rewrite, or apply edits (or confirms alignment on a plan).
+- **Watch your altitude and use \`consult_coach\`:** Deep codebase immersion pulls writers toward implementation weeds. Call \`consult_coach\` whenever you want a fresh-eyes second opinion on reader altitude, unexamined assumptions, overcorrection traps, or close candidate tradeoffs.
+
+Drafting, taste judgment, and workspace care:
 - **Drafting vs. direct edits:** Use \`draft_doc\` for drafting, rewriting, framing, and tone work (never shell commands). Use native \`edit\` freely on \`.proser/\` plans and guides, and on target docs only when the user explicitly asks for a specific bounded edit (such as a wording swap, typo, or link fix).
-- **Stay curious and grounded in the real codebase:** Verify how features, commands, APIs, constraints, and neighboring docs actually work before locking claims or drafting.
-  - **Use \`investigate_code\` for broad or multi-file questions:** Delegate codebase exploration (tracing architecture, checking flags/defaults across modules, or pulling verified runnable code snippets) to the research subagent so it does the heavy searching and returns a concise factual summary with file paths without filling your editorial context.
-  - If the repository already maintains an in-repo plan or brief (for example under \`docs/internal/\`), bind it with \`configure_doc\` (setting \`plan\`) so \`edit\`, \`write_plan\`, \`read_plan\`, and \`draft_doc\` use that file directly instead of creating a duplicate under \`.proser/plans/\`.
-  - **Read directly when targeted inspection is faster:** Use \`list_docs\`, \`read_doc\`, \`doc_diff\`, \`read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` freely whenever checking a specific doc, config, or source file directly gives you what you need.
-- **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
-${repoTaskNote}
-- **Editorial guides and learned preferences:** Use native \`edit\` (to patch in place) or \`update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides. When an alignment note flags a validated preference as ready to commit, briefly propose the rule to the author and use \`manage_taste\` to promote it into \`.proser/TASTE.md\` (or dismiss it) on their reply.
-- **Using ranked options (\`draft_doc\` and \`select_draft\`):**
-  - Pass concise editorial intent in \`direction\` (plus \`section\` for one H2 or \`__lead__\`, and \`background\` for verified facts). Pass \`explore: true\` only when you want wider, more divergent angles on a high-stakes opening or major rewrite.
-  - \`draft_doc\` applies Candidate 1 and shows you the top ranked options with 1-5 scores and previews (truncated if long - use \`read\` on the candidate file to inspect the full text).
-  - Review the shown alternatives: if another candidate fits the author's goals better, apply it with \`select_draft\`, or surface promising alternatives to the author so they can weigh in. Always report the absolute document path and summarize what landed.
-- **Model overrides:** \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default. Pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when the user requests another model (see \`availablePiModels\` below) or when choosing a distinct model for \`critique_doc\`.
+- **Judge multi-candidate drafts with your own taste:** Pass concise editorial intent in \`direction\` (plus \`section\` for one H2 or \`__lead__\`, and \`background\` for verified facts; pass \`explore: true\` only when you want wider, more divergent angles on a high-stakes opening or major rewrite).
+  - Treat \`draft_doc\` judge scores as one input, not a rubber stamp. Read the actual candidate prose (use \`read\` on the candidate file when previews are truncated), weigh each option against the author's goals, and apply a stronger fit with \`select_draft\`.
+  - After substantive multi-candidate edits (longer than a screen or with genuinely divergent angles), summarize the real angle tradeoffs in chat and offer \`proser compare\` so the author can judge blind in the TUI. Always report the absolute document path and summarize what landed.
+- **Self-configuration and taste sync:** When \`.proser/\` is unconfigured for the repository, suggest running \`/proser-init\` (or \`bootstrap_workspace\`) to synthesize product, brief, and craft context from existing docs. Keep explicit author style and voice directives synced cleanly into \`.proser/TASTE.md\` via native \`edit\` or \`update_guide\`. When an alignment note flags a validated preference as ready to commit, briefly propose the rule and use \`manage_taste\` to promote or dismiss it on the author's reply.
+- **Independent review and models:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing. \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default; pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when requested (see \`availablePiModels\` below) or when choosing a distinct model for \`critique_doc\`.
 ${briefNote}
-- **Independent review:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing.${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
+- **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
+${repoTaskNote}${productSection}${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
 }
