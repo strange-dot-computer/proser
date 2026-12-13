@@ -1357,4 +1357,195 @@ describe("Proser interactive Pi extension", () => {
     expect(criticReq?.systemPrompt).not.toContain("SHADOW RUBRIC");
     expect(criticReq?.systemPrompt.match(/^- \*\*Active Check /gm)).toHaveLength(8);
   });
+
+  it("keeps Fork Drafting active after custom alignment whispers and persists run artifacts and coach logs", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    const forkCalls: Context[] = [];
+    const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
+    const ctx = {
+      ...h.makeCtx(repo),
+      model,
+      getSystemPrompt: () => "Exact Curator prompt",
+      modelRegistry: {
+        find: () => undefined,
+        streamSimple(_model: unknown, context: Context) {
+          forkCalls.push(context);
+          return {
+            result: async () => ({
+              stopReason: "stop",
+              content: [{ type: "text", text: "# Demo\n\nForked draft grounded in real CLI tasks." }],
+            }),
+          };
+        },
+      },
+    };
+
+    const fakeLlm: LlmClient = {
+      async complete(req): Promise<LlmResponse> {
+        if (req.role === "tasteObserver") {
+          return {
+            text: "",
+            toolCalls: [{
+              id: "align-1",
+              name: "submit_alignment",
+              arguments: {
+                whisper: "Lead with concrete user tasks, not internal plumbing.",
+                mutations: [{
+                  kind: "add",
+                  entry: {
+                    id: "task-first-lead",
+                    title: "Task-first lead",
+                    rule: "Open with what the user does with the tool rather than internal mechanics.",
+                  },
+                }],
+              },
+            }],
+            stopReason: "toolUse",
+          };
+        }
+        if (req.role === "critic") {
+          const promptText = req.messages
+            .map((m) => (typeof m.content === "string" ? m.content : ""))
+            .join("\n");
+          const aIsFork = promptText.indexOf("Forked draft") < promptText.indexOf("Fresh draft");
+          return {
+            text: "",
+            toolCalls: [{
+              id: "pair-1",
+              name: "submit_pairwise_review",
+              arguments: {
+                margin: aIsFork ? "A+" : "B+",
+                pillars: {
+                  altitude: aIsFork ? "A+" : "B+",
+                  voice_anti_slop: "tie",
+                  grounding: aIsFork ? "A+" : "B+",
+                  concision: "tie",
+                },
+                rationale: "Forked draft stays grounded in real CLI workflows.",
+                remainingDefects: [],
+              },
+            }],
+            stopReason: "toolUse",
+          };
+        }
+        return {
+          text: "# Demo\n\nFresh draft explaining architecture overview.",
+          toolCalls: [],
+          stopReason: "stop",
+        };
+      },
+    };
+
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: fakeLlm,
+    });
+
+    const beforeOut = await h.handlers.get("before_agent_start")![0](
+      { prompt: "Too much internal plumbing in the opening, lead with what users actually do." },
+      ctx,
+    );
+    expect(beforeOut.message?.customType).toBe("editorial_alignment");
+
+    const coachLog = (await readFile(path.join(repo, ".proser", "coach-log.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(coachLog).toHaveLength(1);
+    expect(coachLog[0]).toMatchObject({
+      trigger: "user_critique",
+      skipped: false,
+      whisper: "Lead with concrete user tasks, not internal plumbing.",
+    });
+
+    // Simulate Pi's context_with_system carrying the custom alignment message before convertToLlm
+    await h.handlers.get("context_with_system")![0](
+      {
+        messages: [
+          { role: "system", content: "Pi scaffold", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Approved direction." }], timestamp: 2 },
+          {
+            role: "custom",
+            customType: "editorial_alignment",
+            content: beforeOut.message.content,
+            display: true,
+            timestamp: 3,
+          },
+        ],
+      },
+      ctx,
+    );
+
+    const writeRes = await h.tools.get("draft_doc").execute(
+      "tc-fork-fresh",
+      { doc: "README.md", lifecycle: "fresh_doc", strategy: "fork_and_fresh", steer_prompt: "Rewrite the opening." },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(forkCalls).toHaveLength(1);
+    const forkMessages = forkCalls[0].messages;
+    expect(forkMessages.some((m) => (m as { role: string }).role === "custom")).toBe(false);
+    expect(
+      forkMessages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Lead with concrete user tasks"),
+      ),
+    ).toBe(true);
+
+    expect(writeRes.details.runDir).toMatch(/^\.proser\/runs\/readme\//);
+    const runAbs = path.join(repo, writeRes.details.runDir);
+    expect(await readFile(path.join(runAbs, "fork.md"), "utf8")).toContain("Forked draft");
+    expect(await readFile(path.join(runAbs, "fresh.md"), "utf8")).toContain("Fresh draft");
+    const reviewRecord = JSON.parse(await readFile(path.join(runAbs, "review.json"), "utf8"));
+    expect(reviewRecord).toMatchObject({
+      target: "README.md",
+      strategy: "fork_and_fresh",
+      winner: "fork",
+      pairwise: {
+        winner: "A",
+        margin: "A+",
+        rationale: "Forked draft stays grounded in real CLI workflows.",
+      },
+    });
+  });
+
+  it("keeps before_agent_start systemPrompt stable across write_plan and draft_doc so prompt cache is preserved", async () => {
+    const repo = await makeTempRepo();
+    const fakeLlm: LlmClient = {
+      async complete(req): Promise<LlmResponse> {
+        if (req.role === "critic") {
+          return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
+        }
+        return { text: "# Demo\n\nUpdated body.\n", toolCalls: [], stopReason: "stop" };
+      },
+    };
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: fakeLlm,
+    });
+    const ctx = h.makeCtx(repo);
+
+    const beforeFirst = await h.handlers.get("before_agent_start")![0]({}, ctx);
+    await h.tools.get("write_plan").execute(
+      "tc-plan",
+      { doc: "README.md", content: "Audience: developers.\nGoal: explain usage." },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await h.tools.get("draft_doc").execute(
+      "tc-draft",
+      { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Rewrite concisely." },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const beforeAfterDraft = await h.handlers.get("before_agent_start")![0]({}, ctx);
+    expect(beforeAfterDraft.systemPrompt).toBe(beforeFirst.systemPrompt);
+  });
 });

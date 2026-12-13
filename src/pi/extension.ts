@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, stat } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -866,21 +866,37 @@ export function registerProserPiExtension(
 
   let curatorPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
   let latestUserTurn = "";
-  pi.on("context_with_system", (event: { messages: Array<{ role: string }> }, ctx) => {
-    const messages = event.messages as Message[];
-    latestUserTurn = latestUserText(messages);
+  pi.on("context_with_system", (event: { messages: Array<{ role: string; content?: unknown; timestamp?: number }> }, ctx) => {
+    const messages = event.messages;
+    latestUserTurn = latestUserText(messages as Message[]);
     curatorPrefix = undefined;
     const systemPrompt = ctx.getSystemPrompt?.();
     if (!ctx.model || !systemPrompt || messages.some(
-      (message) => !["system", "user", "assistant", "toolResult"].includes(message.role),
+      (message) => !["system", "user", "assistant", "toolResult", "custom"].includes(message.role),
     )) return;
 
     // Pi projects the forced Curator prompt after the context event, retaining the tool declarations.
-    const system = getCurrentSystemMessage(messages);
+    // Convert Pi `custom` messages (such as Alignment Coach whispers) to `user` messages to match Pi's convertToLlm.
+    const system = getCurrentSystemMessage(messages as Message[]);
     const head: Message = { role: "system", content: systemPrompt, timestamp: system?.timestamp ?? 0,
       ...(system?.toolsAdded ? { toolsAdded: system.toolsAdded } : {}) };
+    const normalized: Message[] = [];
+    for (const message of messages) {
+      if (message.role === "system") continue;
+      if (message.role === "custom") {
+        normalized.push({
+          role: "user",
+          content: typeof message.content === "string"
+            ? message.content
+            : structuredClone(message.content),
+          timestamp: typeof message.timestamp === "number" ? message.timestamp : 0,
+        } as Message);
+      } else {
+        normalized.push(structuredClone(message) as Message);
+      }
+    }
     curatorPrefix = {
-      context: { messages: structuredClone([head, ...messages.filter((message) => message.role !== "system")]) },
+      context: { messages: [head, ...normalized] },
       model: ctx.model,
       sessionId: ctx.sessionManager?.getSessionId?.(),
     };
@@ -941,6 +957,20 @@ export function registerProserPiExtension(
         }
       };
 
+      const appendCoachLog = async (record: Record<string, unknown>): Promise<void> => {
+        try {
+          const proserDir = path.join(repoRoot, ".proser");
+          await mkdir(proserDir, { recursive: true });
+          await appendFile(
+            path.join(proserDir, "coach-log.jsonl"),
+            `${JSON.stringify({ timestamp: new Date().toISOString(), ...record })}\n`,
+            "utf8",
+          );
+        } catch {
+          // Best-effort observability log; never block a turn.
+        }
+      };
+
       if (userPrompt) {
         const observedDoc = focusedResolved?.entry ?? docs.find((d) => d.writerTurnCount > 0);
         const observedTarget = focusedResolved?.entry.target ?? (observedDoc && "path" in observedDoc ? observedDoc.path : undefined);
@@ -972,6 +1002,18 @@ export function registerProserPiExtension(
             }),
           "alignment coach (user critique)",
         );
+        if (res) {
+          await appendCoachLog({
+            trigger: "user_critique",
+            doc: observedTarget ?? null,
+            surface: observedSurface,
+            userMessageExcerpt: userPrompt.slice(0, 300),
+            skipped: res.skipped,
+            classification: res.classification,
+            whisper: res.whisper ?? null,
+            mutations: res.mutations,
+          });
+        }
         if (res?.whisper) whispers.push(res.whisper);
       }
 
@@ -1003,6 +1045,18 @@ export function registerProserPiExtension(
                 }),
               "alignment coach (manual IDE diff)",
             );
+            if (res) {
+              await appendCoachLog({
+                trigger: "manual_ide_diff",
+                doc: editedDoc.path,
+                surface: editedDoc.surface,
+                diffChars: diff.length,
+                skipped: res.skipped,
+                classification: res.classification,
+                whisper: res.whisper ?? null,
+                mutations: res.mutations,
+              });
+            }
             if (res?.whisper) whispers.push(res.whisper);
           }
         }
@@ -1030,14 +1084,7 @@ export function registerProserPiExtension(
     } else {
       summaryLines.push(`workspaceDocs (${docs.length} total):`);
       for (const d of docs.slice(0, 25)) {
-        const flags = [
-          `surface=${d.surface}`,
-          d.planExists ? "brief=yes" : "brief=no",
-          `writerTurns=${d.writerTurnCount}`,
-          ...(d.manualEditSinceLastWrite ? ["manualEdit=yes"] : []),
-          ...(d.lastReviewFlags.length > 0 ? [`flags=${d.lastReviewFlags.join(",")}`] : []),
-        ].join(", ");
-        summaryLines.push(`- ${d.path} (${flags})`);
+        summaryLines.push(`- ${d.path} (surface=${d.surface})`);
       }
       if (docs.length > 25) {
         summaryLines.push(`- ... (${docs.length - 25} more; call list_docs to inspect)`);
@@ -1769,9 +1816,20 @@ export function registerProserPiExtension(
           verdicts.push(forkResult.status === "rejected" ? "Curator fork failed." : "Fresh Writer failed.");
         }
         const scanOptions = resolveStaticScanOptions(config);
+        let collapsed = false;
+        let winnerLabel: "fork" | "fresh" | "tie_fresh" | "single_fork" | "single_fresh" =
+          b?.status === "ok" ? "single_fresh" : "single_fork";
+        let reviewerModelLabel: string | null = null;
+        let pairwiseRecord: Record<string, unknown> | null = null;
+        let preFlightRecord: Record<string, unknown> | null = null;
+        let repairApplied = false;
+        let repairDraftMarkdown: string | undefined;
+        let repairAppliedFindings: Array<{ quote?: string; detail: string; suggestion: string }> = [];
+
         if (compiled.status === "ok") {
           const bothDrafted = a?.status === "ok" && b?.status === "ok";
-          const pairwise = bothDrafted && !await draftsCollapsed(a.after, b.after, classify);
+          collapsed = bothDrafted ? await draftsCollapsed(a.after, b.after, classify) : false;
+          const pairwise = bothDrafted && !collapsed;
           const gate = (config.review?.preFlightGate ?? (
             lifecycle === "fresh_doc" || compiled.lifecycle === "fresh_doc" ||
             isLeadSection(section ?? "") || bothDrafted || config.review?.classifierTriage === true
@@ -1782,6 +1840,9 @@ export function registerProserPiExtension(
                 ...(a?.status === "ok" && (pairwise || compiled === a) && fork ? [fork.provider] : []),
                 ...(b?.status === "ok" && (pairwise || compiled === b) ? [config.roles.writer!.provider!] : []),
               ], entry.surface);
+            reviewerModelLabel = reviewerConfig.roles.critic?.model
+              ? `${reviewerConfig.roles.critic.provider ?? ""}/${reviewerConfig.roles.critic.model}`.replace(/^\//, "")
+              : null;
             const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
             const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
             const triage = (draft: string) =>
@@ -1796,6 +1857,16 @@ export function registerProserPiExtension(
                 telemetryA: analyzeProse(a.after, scanOptions), telemetryB: analyzeProse(b.after, scanOptions),
               });
               compiled = review.winner === "A" ? a : b;
+              winnerLabel = review.winner === "A" ? "fork" : review.winner === "B" ? "fresh" : "tie_fresh";
+              pairwiseRecord = {
+                winner: review.winner,
+                margin: review.margin,
+                positionSwappedAgreement: review.positionSwappedAgreement,
+                pillars: review.pillars,
+                rationale: review.rationale,
+                remainingDefects: review.remainingDefects,
+                reviewerModel: reviewerModelLabel,
+              };
               verdicts.push(`Pairwise review: ${review.winner === "tie" ? "tie, fresh draft selected" : review.margin}.`);
               repairFindings = review.remainingDefects;
             } else if (gate) {
@@ -1808,6 +1879,13 @@ export function registerProserPiExtension(
               const review = await runEditorialCritic({
                 ...reviewInputs, draft: compiled.after, telemetry, slopTriage,
               });
+              preFlightRecord = {
+                status: review.status,
+                pillars: review.pillars,
+                summary: review.summary,
+                findings: review.findings,
+                reviewerModel: reviewerModelLabel,
+              };
               verdicts.push(`Pre-flight review: ${review.status}.`);
               if (review.status === "critique") {
                 repairFindings = review.findings;
@@ -1829,6 +1907,9 @@ export function registerProserPiExtension(
               });
               if (repaired.status === "ok") {
                 compiled = repaired;
+                repairApplied = true;
+                repairDraftMarkdown = repaired.after;
+                repairAppliedFindings = findings;
                 verdicts.push("Applied one targeted repair.");
               } else {
                 verdicts.push("Repair needs information.");
@@ -1869,6 +1950,68 @@ export function registerProserPiExtension(
           await saveState(repoRoot, latestState);
         }
 
+        let runDirRel: string | undefined;
+        try {
+          const runsParent = path.join(repoRoot, ".proser", "runs", slugifyDoc(entry.target));
+          await mkdir(runsParent, { recursive: true });
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+          const runAbs = await mkdtemp(path.join(runsParent, `${stamp}-`));
+          runDirRel = path.relative(repoRoot, runAbs).split(path.sep).join("/");
+          const writes: Array<Promise<void>> = [];
+          if (a?.status === "ok") {
+            writes.push(writeFileAtomic(path.join(runAbs, "fork.md"), a.after));
+          }
+          if (b?.status === "ok") {
+            writes.push(writeFileAtomic(path.join(runAbs, "fresh.md"), b.after));
+          }
+          if (repairApplied && repairDraftMarkdown !== undefined) {
+            writes.push(writeFileAtomic(path.join(runAbs, "repaired.md"), repairDraftMarkdown));
+          }
+          const writerModelLabel = config.roles.writer?.model
+            ? `${config.roles.writer.provider ?? ""}/${config.roles.writer.model}`.replace(/^\//, "")
+            : null;
+          const forkModelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
+          const reviewPayload = {
+            timestamp: new Date().toISOString(),
+            target: entry.target,
+            strategy,
+            lifecycle: compiled.lifecycle,
+            section: section ?? null,
+            winner: winnerLabel,
+            collapsed,
+            fork: a
+              ? {
+                  status: a.status,
+                  model: forkModelLabel,
+                  file: a.status === "ok" ? "fork.md" : null,
+                  wordCount: a.status === "ok" ? analyzeProse(a.after, scanOptions).wordCount : 0,
+                }
+              : null,
+            fresh: b
+              ? {
+                  status: b.status,
+                  model: writerModelLabel,
+                  file: b.status === "ok" ? "fresh.md" : null,
+                  wordCount: b.status === "ok" ? analyzeProse(b.after, scanOptions).wordCount : 0,
+                }
+              : null,
+            pairwise: pairwiseRecord,
+            preFlight: preFlightRecord,
+            repair: {
+              applied: repairApplied,
+              file: repairApplied ? "repaired.md" : null,
+              findingsApplied: repairAppliedFindings,
+            },
+            postScan: {
+              lintIssues: postScan.lintIssues,
+            },
+          };
+          writes.push(writeFileAtomic(path.join(runAbs, "review.json"), `${JSON.stringify(reviewPayload, null, 2)}\n`));
+          await Promise.all(writes);
+        } catch {
+          runDirRel = undefined;
+        }
+
         const verdict = verdicts.join(" ");
         const summary = [
           [workspace, verdict].filter(Boolean).join(" "),
@@ -1876,6 +2019,7 @@ export function registerProserPiExtension(
           postScan.lintIssues.length > 0
             ? `Static scan: ${postScan.lintIssues.length} issue(s).`
             : "Static scan: 0 issues.",
+          ...(runDirRel ? [`Run artifacts: ${runDirRel}`] : []),
         ]
           .filter(Boolean)
           .join("\n");
@@ -1892,6 +2036,7 @@ export function registerProserPiExtension(
             turnCount: compiled.turnCount,
             lintIssues: postScan.lintIssues,
             gaps: compiled.gaps,
+            ...(runDirRel ? { runDir: runDirRel } : {}),
           },
         };
       });
