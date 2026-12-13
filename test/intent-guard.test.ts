@@ -48,7 +48,7 @@ describe("Proser Pi tool_call intent guard", () => {
     const guard = createToolCallIntentGuard();
     const { ctx, classifyCalls } = makeClassifierCtx("verbatim_ghostwriting");
     const dispatch = {
-      toolName: "proser_dispatch_writer",
+      toolName: "draft_doc",
       input: { steer_prompt: "Deploy in minutes. Your first service is ready.\n\nStart with an API key." },
     };
     expect(await guard.evaluate(dispatch, config, ctx)).toMatchObject({ block: true });
@@ -67,7 +67,7 @@ describe("Proser Pi tool_call intent guard", () => {
         "## Locked invariants\n- Reader: API integrators\n\n## Active angle\n- Lead with setup\n");
       const guard = createToolCallIntentGuard();
       const { ctx, classifyCalls } = makeClassifierCtx("contradicts_locked_invariants");
-      const update = (content: string) => ({ toolName: "proser_write_plan", input: { content } });
+      const update = (content: string) => ({ toolName: "write_plan", input: { content } });
       const unchanged = update("## Locked invariants\n- Reader: API integrators\n\n## Active angle\n- Lead with setup");
       const changed = update("## Locked invariants\n- Reader: sales managers\n\n## Active angle\n- Lead with latency");
       const target = { repoRoot, focusedDoc: "README.md" };
@@ -90,7 +90,7 @@ describe("Proser Pi tool_call intent guard", () => {
     const { ctx, classifyCalls } = makeClassifierCtx("mutating_code_or_git");
 
     expect(
-      await guard.evaluate({ toolName: "proser_read_doc", input: { doc: "README.md" } }, config, ctx),
+      await guard.evaluate({ toolName: "read_doc", input: { doc: "README.md" } }, config, ctx),
     ).toBeUndefined();
     expect(
       await guard.evaluate({ toolName: "find", input: { pattern: "*.md" } }, config, ctx),
@@ -131,7 +131,7 @@ describe("Proser Pi tool_call intent guard", () => {
       ctx,
     );
     expect(first?.block).toBe(true);
-    expect(first?.reason).toContain("proser_dispatch_writer");
+    expect(first?.reason).toContain("draft_doc");
 
     const second = await guard.evaluate(
       { toolName: "bash", input: { command: "sed -i 's/old/new/' README.md" } },
@@ -150,7 +150,7 @@ describe("Proser Pi tool_call intent guard", () => {
       gitMut.ctx,
     );
     expect(firstGit?.block).toBe(true);
-    expect(firstGit?.reason).toContain("proser_delegate_repo_task");
+    expect(firstGit?.reason).toContain("delegate_repo_task");
 
     const retryGit = await guard.evaluate(
       { toolName: "bash", input: { command: "git commit -m 'update docs'" } },
@@ -215,7 +215,7 @@ describe("Proser Pi tool_call intent guard", () => {
     );
     expect(calledModelId).toBe("gemini-3.5-flash-lite");
     expect(res?.block).toBe(true);
-    expect(res?.reason).toContain("proser_dispatch_writer");
+    expect(res?.reason).toContain("draft_doc");
   });
 
   it("fails open when no classifier or fast model is available, while still blocking unmistakable shell prose redirects", async () => {
@@ -232,6 +232,6 @@ describe("Proser Pi tool_call intent guard", () => {
       emptyCtx,
     );
     expect(proseWrite?.block).toBe(true);
-    expect(proseWrite?.reason).toContain("proser_dispatch_writer");
+    expect(proseWrite?.reason).toContain("draft_doc");
   });
 });

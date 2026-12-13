@@ -182,7 +182,8 @@ function readWorkspaceSession(entries: readonly PiSessionEntryLike[]): Partial<W
         details?: { ok?: boolean; workspaceRoot?: string };
       } | undefined;
       const details = message?.details;
-      if (message?.role === "toolResult" && message.toolName === "proser_set_workspace" &&
+      if (message?.role === "toolResult" &&
+          (message.toolName === "set_workspace" || message.toolName === "proser_set_workspace") &&
           details?.ok && typeof details.workspaceRoot === "string" && path.isAbsolute(details.workspaceRoot)) {
         fallback = { repoRoot: details.workspaceRoot, focusedDoc: null };
       }
@@ -266,17 +267,17 @@ const defaultGitExec: CommandExecutor = async (command, args, options) => {
 const NATIVE_DISCOVERY_TOOLS = new Set(["read", "grep", "find", "ls", "bash"]);
 
 const CORE_PROSER_TOOLS = [
-  "proser_list_docs",
-  "proser_read_doc",
-  "proser_git_diff",
-  "proser_set_workspace",
-  "proser_read_plan",
-  "proser_write_plan",
-  "proser_update_guide",
-  "proser_investigate_code",
-  "proser_dispatch_writer",
-  "proser_draft_variants",
-  "proser_critique_doc",
+  "list_docs",
+  "read_doc",
+  "doc_diff",
+  "set_workspace",
+  "read_plan",
+  "write_plan",
+  "update_guide",
+  "investigate_code",
+  "draft_doc",
+  "draft_variants",
+  "critique_doc",
 ];
 
 const PROSER_GUIDANCE_ROOT_FILES = new Set([
@@ -759,7 +760,7 @@ export function registerProserPiExtension(
     const tools = [
       ...discoveredNativeTools,
       ...CORE_PROSER_TOOLS,
-      ...(paseoEnabled ? ["proser_delegate_repo_task"] : []),
+      ...(paseoEnabled ? ["delegate_repo_task"] : []),
     ];
     pi.setActiveTools(tools);
   };
@@ -975,7 +976,7 @@ export function registerProserPiExtension(
         summaryLines.push(`- ${d.path} (${flags})`);
       }
       if (docs.length > 25) {
-        summaryLines.push(`- ... (${docs.length - 25} more; call proser_list_docs to inspect)`);
+        summaryLines.push(`- ... (${docs.length - 25} more; call list_docs to inspect)`);
       }
     }
 
@@ -1016,7 +1017,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_list_docs",
+    name: "list_docs",
     label: "List Workspace Docs",
     description:
       "Discover markdown documentation files across the repository along with their inferred surfaces, optional editorial briefs, and Writer session telemetry.",
@@ -1064,7 +1065,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_read_doc",
+    name: "read_doc",
     label: "Read Document",
     description:
       "Read any markdown documentation file in the repository (target doc or peer doc). Pass `doc` explicitly when working across multiple documents or when no focus doc is pinned.",
@@ -1099,7 +1100,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_git_diff",
+    name: "doc_diff",
     label: "Git Status & Markdown Diff",
     description:
       "Read-only git visibility for interactive mode: returns current branch, compact git status, and unified diff scoped strictly to markdown documentation files (never dumps raw source code diffs).",
@@ -1132,7 +1133,7 @@ export function registerProserPiExtension(
             content: [
               {
                 type: "text",
-                text: `proser_git_diff only diffs markdown files (.md/.mdx), not "${relTarget}". Use proser_investigate_code or proser_delegate_paseo to inspect source code changes.`,
+                text: `doc_diff only diffs markdown files (.md/.mdx), not "${relTarget}". Use investigate_code or native read/bash to inspect source code changes.`,
               },
             ],
             details: { error: "non_markdown_path", path: relTarget },
@@ -1183,7 +1184,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_set_workspace",
+    name: "set_workspace",
     label: "Switch Workspace / Worktree",
     description:
       "Switch Proser's active repository root to another directory or git worktree (absolute path or relative to the current workspace root). Use when moving off a root checkout on main into a branch worktree.",
@@ -1253,7 +1254,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_read_plan",
+    name: "read_plan",
     label: "Read Editorial Brief",
     description: "Read the optional editorial brief/plan for a document.",
     parameters: {
@@ -1285,7 +1286,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_write_plan",
+    name: "write_plan",
     label: "Write Editorial Brief",
     description:
       "Write or update the optional editorial brief (.plan.md) for a document. Freeform and terse; rejects negative-constraint feedback graveyards.",
@@ -1348,7 +1349,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_update_guide",
+    name: "update_guide",
     label: "Update Editorial Guide",
     description: "Replace a repository editorial guide under .proser with the complete markdown content.",
     parameters: {
@@ -1395,7 +1396,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_investigate_code",
+    name: "investigate_code",
     label: "Investigate Codebase",
     description:
       "Ask a read-only codebase research subagent to explore source files, verify product behavior, and return a concise factual summary with exact commands, code snippets, and file paths.",
@@ -1440,7 +1441,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_delegate_repo_task",
+    name: "delegate_repo_task",
     label: "Delegate Coding or Git Task",
     description:
       "Delegate an explicit user-requested coding, build, test, or git task to a coding subagent in this repository. Never use this for documentation prose edits.",
@@ -1497,7 +1498,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_dispatch_writer",
+    name: "draft_doc",
     label: "Dispatch Writer",
     description:
       "Draft or revise a document from the agreed editorial direction. Automatic routing can use a Curator fork, a fresh Writer, or both.",
@@ -1797,7 +1798,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_draft_variants",
+    name: "draft_variants",
     label: "Draft Passage Variants",
     description: "Compare three short drafts of the opening or one H2. Saves the candidates for inspection.",
     parameters: {
@@ -1873,7 +1874,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "proser_critique_doc",
+    name: "critique_doc",
     label: "Critique Document",
     description:
       "Run an independent 3rd-party senior editorial critic (and/or blind cold-reader) against a document to catch mechanical compliance, bolted-on caveats, jargon, or structural blind spots.",
@@ -2089,8 +2090,8 @@ export function registerProserPiExtension(
       const docArg = args.trim();
       pi.sendUserMessage?.(
         docArg
-          ? `Run proser_critique_doc (mode: 'editorial', doc: '${docArg}') and share your candid reaction before making any edits.`
-          : "Run proser_critique_doc (mode: 'editorial') on the document we're discussing and share your candid reaction before making any edits.",
+          ? `Run critique_doc (mode: 'editorial', doc: '${docArg}') and share your candid reaction before making any edits.`
+          : "Run critique_doc (mode: 'editorial') on the document we're discussing and share your candid reaction before making any edits.",
       );
     },
   });

@@ -176,10 +176,10 @@ export function renderShadowRubricForReviewer(entries: readonly ShadowRubricEntr
   if (entries.length === 0) return "";
   return entries
     .flatMap((entry) => [
-      `- **${entry.axis}** (${entry.evidenceCount} evidence): ${entry.targetSweetSpot}`,
-      ...(entry.lowPoleRejected ? [`  - Low pole rejected: ${entry.lowPoleRejected}`] : []),
-      ...(entry.highPoleRejected ? [`  - High pole rejected: ${entry.highPoleRejected}`] : []),
-      ...(entry.conflicts ?? []).map((reason) => `  - Conflict: ${reason}`),
+      `- **${entry.axis}:** ${entry.targetSweetSpot}`,
+      ...(entry.lowPoleRejected ? [`  - Avoid: ${entry.lowPoleRejected}`] : []),
+      ...(entry.highPoleRejected ? [`  - Avoid: ${entry.highPoleRejected}`] : []),
+      ...(entry.conflicts ?? []).map((reason) => `  - Context note: ${reason}`),
     ])
     .join("\n");
 }

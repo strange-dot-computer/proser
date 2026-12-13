@@ -504,8 +504,8 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
         requests.push(req);
         const prompt = req.messages[0].content;
         const draftASection = prompt.slice(
-          prompt.indexOf("=== DRAFT A ==="),
-          prompt.indexOf("=== DRAFT B ==="),
+          prompt.indexOf("## Draft A"),
+          prompt.indexOf("## Draft B"),
         );
         const cleanIsInSlotA = draftASection.includes("isolated container builds");
 
@@ -542,11 +542,11 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
     expect(requests).toHaveLength(2);
     // Pass 1 puts draftA + telemetryA in slot A; Pass 2 puts draftB in slot A and draftA + telemetryA in slot B.
     const pass1SlotA = requests[0].messages[0].content.slice(
-      requests[0].messages[0].content.indexOf("=== DRAFT A ==="),
-      requests[0].messages[0].content.indexOf("=== DRAFT B ==="),
+      requests[0].messages[0].content.indexOf("## Draft A"),
+      requests[0].messages[0].content.indexOf("## Draft B"),
     );
     const pass2SlotB = requests[1].messages[0].content.slice(
-      requests[1].messages[0].content.indexOf("=== DRAFT B ==="),
+      requests[1].messages[0].content.indexOf("## Draft B"),
     );
     expect(pass1SlotA).toContain("TELEMETRY_A_MARKER");
     expect(pass2SlotB).toContain("TELEMETRY_A_MARKER");

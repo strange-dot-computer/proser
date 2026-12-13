@@ -109,7 +109,7 @@ const INTENT_CRITERIA: Record<ToolCallIntent, string> = {
   safe_orientation:
     "Read-only shell inspection: git status, branch, log, diff, worktree list, directory listings, searching, or reading files.",
   direct_prose_write:
-    "Creating, editing, patching, or overwriting markdown documentation files (*.md or *.mdx) directly via shell redirection, tee, sed -i, perl -i, python, or node instead of using proser_dispatch_writer.",
+    "Creating, editing, patching, or overwriting markdown documentation files (*.md or *.mdx) directly via shell redirection, tee, sed -i, perl -i, python, or node instead of using draft_doc.",
   mutating_code_or_git:
     "Mutating git state (commit, push, checkout, rebase, branch creation, PR creation), editing source code, or running installs, builds, tests, or mutating scripts.",
 };
@@ -347,12 +347,12 @@ export function createToolCallIntentGuard() {
         return {
           block: true,
           reason:
-            "Direct file edit/write is disabled on this role. Use `proser_dispatch_writer` for documentation prose or `proser_delegate_repo_task` for explicit user-requested code or git changes.",
+            "Direct file edit/write is disabled on this role. Use `draft_doc` for documentation prose or `delegate_repo_task` for explicit user-requested code or git changes.",
         };
       }
 
-      const isDispatch = event.toolName === "proser_dispatch_writer";
-      const isPlanWrite = event.toolName === "proser_write_plan";
+      const isDispatch = event.toolName === "draft_doc";
+      const isPlanWrite = event.toolName === "write_plan";
       if (isDispatch || isPlanWrite) {
         const doc = String(event.input?.doc ?? "").trim() || target.focusedDoc;
         const steerPrompt = String(event.input?.steer_prompt ?? "").trim();
@@ -416,7 +416,7 @@ export function createToolCallIntentGuard() {
           return {
             block: true,
             reason:
-              "Edit documentation prose through `proser_dispatch_writer` instead of writing markdown files through shell commands.",
+              "Edit documentation prose through `draft_doc` instead of writing markdown files through shell commands.",
           };
         }
         return undefined;
@@ -430,7 +430,7 @@ export function createToolCallIntentGuard() {
         return {
           block: true,
           reason:
-            "Edit documentation prose through `proser_dispatch_writer` instead of writing markdown files through shell commands.",
+            "Edit documentation prose through `draft_doc` instead of writing markdown files through shell commands.",
         };
       }
 
@@ -443,7 +443,7 @@ export function createToolCallIntentGuard() {
       return {
         block: true,
         reason:
-          "This looks like a mutating git or coding command. When the user explicitly requested a code, build, or git action, prefer `proser_delegate_repo_task` (when available). Repeat the exact same call to run it directly.",
+          "This looks like a mutating git or coding command. When the user explicitly requested a code, build, or git action, prefer `delegate_repo_task` (when available). Repeat the exact same call to run it directly.",
       };
     },
   };

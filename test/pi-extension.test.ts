@@ -100,7 +100,7 @@ describe("Proser interactive Pi extension", () => {
     const h = createHarness();
     registerProserPiExtension(h.fakePi);
     const list = (params: object) =>
-      h.tools.get("proser_list_docs").execute("list", params, undefined, undefined, h.makeCtx(repo));
+      h.tools.get("list_docs").execute("list", params, undefined, undefined, h.makeCtx(repo));
 
     const table = (await list({ directory: "docs" })).content[0].text;
     expect(Buffer.byteLength(table)).toBeLessThan(10_000);
@@ -117,7 +117,7 @@ describe("Proser interactive Pi extension", () => {
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: worktree });
     const ctx = h.makeCtx(root);
     const update = (file: string, content: string) =>
-      h.tools.get("proser_update_guide").execute("guide", { file, content }, undefined, undefined, ctx);
+      h.tools.get("update_guide").execute("guide", { file, content }, undefined, undefined, ctx);
 
     expect((await update("TASTE.md", "# Taste\n\nLead with the reader's task.")).details.ok).toBe(true);
     const guide = path.join(worktree, ".proser", "TASTE.md");
@@ -173,13 +173,13 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("bash");
     expect(h.getActiveTools()).not.toContain("edit");
     expect(h.getActiveTools()).not.toContain("write");
-    expect(h.getActiveTools()).toContain("proser_list_docs");
-    expect(h.getActiveTools()).toContain("proser_read_doc");
-    expect(h.getActiveTools()).toContain("proser_git_diff");
-    expect(h.getActiveTools()).toContain("proser_set_workspace");
-    expect(h.getActiveTools()).toContain("proser_dispatch_writer");
-    expect(h.getActiveTools()).toContain("proser_critique_doc");
-    expect(h.getActiveTools()).not.toContain("proser_delegate_repo_task");
+    expect(h.getActiveTools()).toContain("list_docs");
+    expect(h.getActiveTools()).toContain("read_doc");
+    expect(h.getActiveTools()).toContain("doc_diff");
+    expect(h.getActiveTools()).toContain("set_workspace");
+    expect(h.getActiveTools()).toContain("draft_doc");
+    expect(h.getActiveTools()).toContain("critique_doc");
+    expect(h.getActiveTools()).not.toContain("delegate_repo_task");
     expect(h.tools.has("proser_delegate_paseo")).toBe(false);
 
     // tool_call hook intercepts direct markdown shell writes
@@ -190,20 +190,20 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(blockedProse?.block).toBe(true);
-    expect(blockedProse?.reason).toContain("proser_dispatch_writer");
+    expect(blockedProse?.reason).toContain("draft_doc");
 
     const beforeHandlers = h.handlers.get("before_agent_start") ?? [];
     expect(beforeHandlers.length).toBeGreaterThan(0);
     const beforeOut = await beforeHandlers[0]({ systemPrompt: "CODING AGENT PROMPT" }, ctx);
     expect(beforeOut.systemPrompt).toContain("Editorial Curator");
     expect(beforeOut.systemPrompt).toContain("PI_TASTE_TOKEN");
-    expect(beforeOut.systemPrompt).toContain("Do NOT call `proser_dispatch_writer`");
+    expect(beforeOut.systemPrompt).toContain("Do NOT call `draft_doc`");
     expect(beforeOut.systemPrompt).not.toContain("CODING AGENT PROMPT");
 
     await h.commands.get("proser-paseo").handler("on", ctx);
-    expect(h.getActiveTools()).toContain("proser_delegate_repo_task");
+    expect(h.getActiveTools()).toContain("delegate_repo_task");
 
-    const writerTool = h.tools.get("proser_dispatch_writer");
+    const writerTool = h.tools.get("draft_doc");
     const writeRes = await writerTool.execute(
       "tc-1",
       { lifecycle: "fresh_doc", steer_prompt: "Rewrite intro cleanly." },
@@ -226,7 +226,7 @@ describe("Proser interactive Pi extension", () => {
     const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
     const prefix = [
       { role: "system", content: "Pi scaffold", timestamp: 1, toolsAdded: [
-        { name: "proser_dispatch_writer", description: "Dispatch", parameters: {} },
+        { name: "draft_doc", description: "Dispatch", parameters: {} },
       ] },
       { role: "user", content: [{ type: "text", text: "Approved direction." }], timestamp: 2 },
     ];
@@ -267,7 +267,7 @@ describe("Proser interactive Pi extension", () => {
       },
     });
     await h.handlers.get("context_with_system")![0]({ messages: prefix }, ctx);
-    await h.tools.get("proser_dispatch_writer").execute("dispatch", {
+    await h.tools.get("draft_doc").execute("dispatch", {
       lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN",
     }, undefined, undefined, ctx);
     expect(forkCalls).toHaveLength(1);
@@ -323,7 +323,7 @@ describe("Proser interactive Pi extension", () => {
     await h.handlers.get("context_with_system")![0]({
       messages: [{ role: "user", content: "Try three openings.", timestamp: 1 }],
     }, ctx);
-    const result = await h.tools.get("proser_draft_variants").execute("variants", {
+    const result = await h.tools.get("draft_variants").execute("variants", {
       target_section: "__lead__", steer_prompt: "Introduce the CLI.",
     }, undefined, undefined, ctx);
     expect(freshRequests).toHaveLength(2);
@@ -340,7 +340,7 @@ describe("Proser interactive Pi extension", () => {
     expect(await readdir(path.join(repo, ".proser", "sessions"))).toEqual([]);
   });
 
-  it("starts workspace-wide with no upfront doc, discovers all docs via proser_list_docs, and coordinates multi-doc Writer sessions independently", async () => {
+  it("starts workspace-wide with no upfront doc, discovers all docs via list_docs, and coordinates multi-doc Writer sessions independently", async () => {
     const repo = await makeTempRepo({ registerReadme: false });
     await mkdir(path.join(repo, "docs"), { recursive: true });
     await mkdir(path.join(repo, ".proser", "surfaces"), { recursive: true });
@@ -416,14 +416,14 @@ describe("Proser interactive Pi extension", () => {
       { systemPrompt: "CODING AGENT PROMPT" },
       ctx,
     );
-    expect(beforeOut.systemPrompt).toContain("proser_list_docs");
+    expect(beforeOut.systemPrompt).toContain("list_docs");
     expect(beforeOut.systemPrompt).toContain("README.md");
     expect(beforeOut.systemPrompt).toContain("docs/getting-started.md");
     expect(beforeOut.systemPrompt).toContain("docs/deployment.md");
     expect(beforeOut.systemPrompt).not.toContain('collaborating directly with the author on "README.md"');
 
-    // proser_list_docs returns all workspace markdown docs and excludes Proser guidance files like TASTE.md
-    const listRes = await h.tools.get("proser_list_docs").execute("tc-list", { format: "json" }, undefined, undefined, ctx);
+    // list_docs returns all workspace markdown docs and excludes Proser guidance files like TASTE.md
+    const listRes = await h.tools.get("list_docs").execute("tc-list", { format: "json" }, undefined, undefined, ctx);
     const listedDocs = listRes.details?.docs as Array<{ path: string; surface: string }>;
     expect(listedDocs.map((d) => d.path)).toEqual([
       "README.md",
@@ -434,12 +434,12 @@ describe("Proser interactive Pi extension", () => {
     expect(listedDocs.find((d) => d.path === "README.md")?.surface).toBe("readme");
 
     // Calling a doc-scoped tool without doc when unfocused returns guidance instead of silently hitting README.md
-    const unfocusedRead = await h.tools.get("proser_read_doc").execute("tc-no-doc", {}, undefined, undefined, ctx);
+    const unfocusedRead = await h.tools.get("read_doc").execute("tc-no-doc", {}, undefined, undefined, ctx);
     expect(unfocusedRead.content[0].text).toContain("Specify `doc`");
     expect(unfocusedRead.content[0].text).toContain("docs/getting-started.md");
 
     // Workspace-wide code investigation works without specifying a doc
-    const invRes = await h.tools.get("proser_investigate_code").execute(
+    const invRes = await h.tools.get("investigate_code").execute(
       "tc-inv",
       { question: "What ports does the server listen on?" },
       undefined,
@@ -449,7 +449,7 @@ describe("Proser interactive Pi extension", () => {
     expect(invRes.content[0].text).toContain("Port 8080");
 
     // Dispatch Writer for two different docs in the same conversation
-    await h.tools.get("proser_dispatch_writer").execute(
+    await h.tools.get("draft_doc").execute(
       "tc-w1",
       {
         doc: "docs/getting-started.md",
@@ -460,7 +460,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    await h.tools.get("proser_dispatch_writer").execute(
+    await h.tools.get("draft_doc").execute(
       "tc-w2",
       {
         doc: "README.md",
@@ -542,12 +542,12 @@ describe("Proser interactive Pi extension", () => {
       { systemPrompt: "" },
       ctx,
     );
-    expect(beforeOut.systemPrompt).toContain("proser_git_diff");
-    expect(beforeOut.systemPrompt).toContain("proser_delegate_repo_task");
+    expect(beforeOut.systemPrompt).toContain("doc_diff");
+    expect(beforeOut.systemPrompt).toContain("delegate_repo_task");
     expect(beforeOut.systemPrompt).not.toContain("proser_delegate_paseo");
 
     // Read-only git diff scopes to markdown docs
-    const diffRes = await h.tools.get("proser_git_diff").execute(
+    const diffRes = await h.tools.get("doc_diff").execute(
       "tc-diff",
       {},
       undefined,
@@ -560,7 +560,7 @@ describe("Proser interactive Pi extension", () => {
     expect(diffCall?.args).toContain("*.md");
 
     // Non-markdown path is rejected to keep raw source diffs out of Curator context
-    const nonMdDiff = await h.tools.get("proser_git_diff").execute(
+    const nonMdDiff = await h.tools.get("doc_diff").execute(
       "tc-diff-src",
       { doc: "src/index.ts" },
       undefined,
@@ -570,7 +570,7 @@ describe("Proser interactive Pi extension", () => {
     expect(nonMdDiff.content[0].text).toContain("markdown");
 
     // Built-in codebase investigation routes through Paseo automatically when enabled
-    const roRes = await h.tools.get("proser_investigate_code").execute(
+    const roRes = await h.tools.get("investigate_code").execute(
       "tc-ro",
       { question: "Check default port" },
       undefined,
@@ -583,7 +583,7 @@ describe("Proser interactive Pi extension", () => {
     expect(roCall?.args.at(-1)).toContain("Do not edit, create, or delete files");
 
     // Repository task delegation omits --output-schema and runs write/git tasks without exposing Paseo params
-    const writeRes = await h.tools.get("proser_delegate_repo_task").execute(
+    const writeRes = await h.tools.get("delegate_repo_task").execute(
       "tc-write",
       { task: "Commit README.md on the current branch" },
       undefined,
@@ -597,7 +597,7 @@ describe("Proser interactive Pi extension", () => {
     expect(writeCall?.args.at(-1)).not.toContain("Do not edit, create, or delete files");
   });
 
-  it("respects scan.include/exclude and .mdx files in proser_list_docs, before_agent_start, and proser_git_diff", async () => {
+  it("respects scan.include/exclude and .mdx files in list_docs, before_agent_start, and doc_diff", async () => {
     const repo = await makeTempRepo({ registerReadme: false });
     await mkdir(path.join(repo, "site", "docs"), { recursive: true });
     await mkdir(path.join(repo, "docs", "internal"), { recursive: true });
@@ -638,12 +638,12 @@ describe("Proser interactive Pi extension", () => {
     expect(beforeOut.systemPrompt).not.toContain("site/docs/AGENTS.md");
 
     const listRes = await h.tools
-      .get("proser_list_docs")
+      .get("list_docs")
       .execute("tc-list", { format: "json" }, undefined, undefined, ctx);
     const listedDocs = listRes.details?.docs as Array<{ path: string }>;
     expect(listedDocs.map((d) => d.path)).toEqual(["site/docs/intro.md", "site/docs/mapping.mdx"]);
 
-    await h.tools.get("proser_git_diff").execute("tc-diff", {}, undefined, undefined, ctx);
+    await h.tools.get("doc_diff").execute("tc-diff", {}, undefined, undefined, ctx);
     expect(diffCalls[0]).toContain("*.md");
     expect(diffCalls[0]).toContain("*.mdx");
   });
@@ -745,15 +745,15 @@ describe("Proser interactive Pi extension", () => {
       { systemPrompt: "" },
       ctx,
     );
-    expect(beforeOut.systemPrompt).toContain("proser_set_workspace");
+    expect(beforeOut.systemPrompt).toContain("set_workspace");
     expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-hydrogen");
     expect(beforeOut.systemPrompt).toContain("google-ai-ultra/gemini-4-neon");
-    expect(beforeOut.systemPrompt).toContain("proser_investigate_code");
+    expect(beforeOut.systemPrompt).toContain("investigate_code");
     expect(beforeOut.systemPrompt).not.toContain("AGENTS.md");
     expect(beforeOut.systemPrompt).not.toMatch(/\bSTE\b/);
 
     // Rejects nonexistent workspace path
-    const badSwitch = await h.tools.get("proser_set_workspace").execute(
+    const badSwitch = await h.tools.get("set_workspace").execute(
       "tc-ws-bad",
       { path: ".claude/worktrees/does-not-exist" },
       undefined,
@@ -764,7 +764,7 @@ describe("Proser interactive Pi extension", () => {
 
     // Switches into the worktree and writes there (not rootRepo)
     await h.commands.get("proser-paseo").handler("off", ctx);
-    const okSwitch = await h.tools.get("proser_set_workspace").execute(
+    const okSwitch = await h.tools.get("set_workspace").execute(
       "tc-ws-ok",
       { path: ".claude/worktrees/feat-docs" },
       undefined,
@@ -775,10 +775,10 @@ describe("Proser interactive Pi extension", () => {
 
     h.entries.push({
       type: "message",
-      message: { role: "toolResult", toolName: "proser_set_workspace", details: okSwitch.details },
+      message: { role: "toolResult", toolName: "set_workspace", details: okSwitch.details },
     });
     await h.handlers.get("session_start")![0]({}, ctx);
-    expect(h.getActiveTools()).not.toContain("proser_delegate_repo_task");
+    expect(h.getActiveTools()).not.toContain("delegate_repo_task");
 
     await h.commands.get("proser-doc").handler("README.md", ctx);
     const reloaded = createHarness();
@@ -789,16 +789,16 @@ describe("Proser interactive Pi extension", () => {
       execOverride: fakeExec,
     });
     await reloaded.handlers.get("session_start")![0]({}, ctx);
-    expect(reloaded.getActiveTools()).not.toContain("proser_delegate_repo_task");
+    expect(reloaded.getActiveTools()).not.toContain("delegate_repo_task");
     const prompt = await reloaded.handlers.get("before_agent_start")![0]({}, ctx);
     expect(prompt.systemPrompt).toContain(`Native Pi tools run from ${rootRepo}`);
-    const brief = await reloaded.tools.get("proser_write_plan").execute(
+    const brief = await reloaded.tools.get("write_plan").execute(
       "brief", { content: "Lead with the reader's task." }, undefined, undefined, ctx,
     );
     expect(brief.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
     await expect(readFile(path.join(rootRepo, ".proser", "plans", "readme.plan.md")))
       .rejects.toMatchObject({ code: "ENOENT" });
-    const writer = await reloaded.tools.get("proser_dispatch_writer").execute(
+    const writer = await reloaded.tools.get("draft_doc").execute(
       "tc-w-override",
       {
         lifecycle: "fresh_doc",
@@ -823,8 +823,8 @@ describe("Proser interactive Pi extension", () => {
     expect(writerReq?.model).toBe("gemini-4-neon");
     expect(writerReq?.reasoning).toBe("medium");
 
-    // Per-call override on proser_critique_doc
-    await h.tools.get("proser_critique_doc").execute(
+    // Per-call override on critique_doc
+    await h.tools.get("critique_doc").execute(
       "tc-c-override",
       {
         doc: "README.md",
@@ -845,7 +845,7 @@ describe("Proser interactive Pi extension", () => {
     const cfgSelf = await loadConfig(worktreeDir);
     cfgSelf.paseo = { enabled: true, provider: "proser" };
     await saveConfig(worktreeDir, cfgSelf);
-    const selfDelegate = await h.tools.get("proser_delegate_repo_task").execute(
+    const selfDelegate = await h.tools.get("delegate_repo_task").execute(
       "tc-self",
       { task: "Check git status" },
       undefined,
@@ -856,7 +856,7 @@ describe("Proser interactive Pi extension", () => {
 
     cfgSelf.paseo = { enabled: true, provider: "codex", model: "gpt-5.4", thinking: "high" };
     await saveConfig(worktreeDir, cfgSelf);
-    await h.tools.get("proser_delegate_repo_task").execute(
+    await h.tools.get("delegate_repo_task").execute(
       "tc-paseo-model",
       { task: "Commit docs" },
       undefined,
@@ -1151,7 +1151,7 @@ describe("Proser interactive Pi extension", () => {
     expect(finalEntries.find((e) => e.id === "single-sample")).toBeUndefined();
   });
 
-  it("runs async TasteObserver non-blockingly on before_agent_start and feeds filtered Shadow Rubric to proser_critique_doc", async () => {
+  it("runs async TasteObserver non-blockingly on before_agent_start and feeds filtered Shadow Rubric to critique_doc", async () => {
     const repo = await makeTempRepo();
     const llmRequests: LlmRequest[] = [];
 
@@ -1213,7 +1213,7 @@ describe("Proser interactive Pi extension", () => {
       });
     });
 
-    // Seed 10 active entries and confirm proser_critique_doc caps Shadow Rubric to 8 entries
+    // Seed 10 active entries and confirm critique_doc caps Shadow Rubric to 8 entries
     await saveShadowRubric(
       repo,
       Array.from({ length: 10 }, (_, idx) => ({
@@ -1229,9 +1229,10 @@ describe("Proser interactive Pi extension", () => {
       })),
     );
 
-    await h.tools.get("proser_critique_doc").execute("tc-crit", { doc: "README.md" }, undefined, undefined, ctx);
+    await h.tools.get("critique_doc").execute("tc-crit", { doc: "README.md" }, undefined, undefined, ctx);
     const criticReq = llmRequests.find((r) => r.role === "critic");
-    expect(criticReq?.systemPrompt).toContain("=== SHADOW RUBRIC (LEARNED TASTE AXES) ===");
+    expect(criticReq?.systemPrompt).toContain("## Author preferences");
+    expect(criticReq?.systemPrompt).not.toContain("SHADOW RUBRIC");
     expect(criticReq?.systemPrompt.match(/^- \*\*Active Check /gm)).toHaveLength(8);
   });
 });

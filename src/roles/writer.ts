@@ -299,13 +299,13 @@ export async function runZeroContextWriter(params: {
   if (effectiveLifecycle === "continue") {
     const followUpParts: string[] = [];
     if (params.steerPrompt?.trim()) {
-      followUpParts.push("=== FOLLOW-UP EDITORIAL DIRECTION ===", params.steerPrompt.trim());
+      followUpParts.push("## Follow-up direction", params.steerPrompt.trim());
     }
     if (params.background?.trim()) {
-      followUpParts.push("=== ADDITIONAL VERIFIED BACKGROUND ===", params.background.trim());
+      followUpParts.push("## Additional verified facts", params.background.trim());
     }
     if (planContent?.trim()) {
-      followUpParts.push("=== UPDATED EDITORIAL BRIEF ===", planContent.trim());
+      followUpParts.push("## Updated editorial brief", planContent.trim());
     }
     if (followUpParts.length === 0) {
       followUpParts.push("Refine the document cleanly according to the current brief.");
@@ -322,17 +322,17 @@ export async function runZeroContextWriter(params: {
     // Rotate to a fresh Writer session.
     const userParts: string[] = [];
     if (planContent?.trim()) {
-      userParts.push("=== EDITORIAL BRIEF / PLAN ===", planContent.trim());
+      userParts.push("## Editorial brief", planContent.trim());
     }
     if (params.steerPrompt?.trim()) {
-      userParts.push("=== EDITORIAL DIRECTION FOR THIS PASS ===", params.steerPrompt.trim());
+      userParts.push("## Direction for this pass", params.steerPrompt.trim());
     }
     if (params.background?.trim()) {
-      userParts.push("=== VERIFIED BACKGROUND & FACTS ===", params.background.trim());
+      userParts.push("## Verified facts", params.background.trim());
     }
     if (exemplarContent?.trim()) {
       userParts.push(
-        "=== VOICE EXEMPLAR (MATCH TONE AND RHYTHM WITHOUT COPYING PHRASING OR STRUCTURE) ===",
+        "## Style reference (match tone and rhythm without copying phrasing or structure)",
         exemplarContent.trim(),
       );
     }
@@ -341,34 +341,34 @@ export async function runZeroContextWriter(params: {
       const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
       if (peerDocs.length) {
         userParts.push(
-          "=== PEER DOCUMENTATION (READ-ONLY CONTEXT) ===",
+          "## Related documents (read-only)",
           peerDocs.map((doc) => `--- ${doc.path} ---\n${doc.content}`).join("\n\n"),
         );
       }
     } else {
       const manifests = await buildPeerDocManifests(params.repoRoot, peerDocPaths);
       if (manifests.length) {
-        userParts.push("=== PEER DOCUMENTATION MANIFESTS ===", JSON.stringify(manifests));
+        userParts.push("## Related documents", JSON.stringify(manifests));
       }
     }
 
     if (effectiveLifecycle === "fresh_section" && params.targetSection) {
       const ctx = extractSectionContext(existingDoc, params.targetSection);
       userParts.push(isLeadSection(ctx.targetHeading)
-        ? "=== TARGET SECTION TO SYNTHESIZE FRESH ===\nOpening paragraphs"
-        : `=== TARGET SECTION TO SYNTHESIZE FRESH ===\n## ${ctx.targetHeading}`);
+        ? "## Section to write\nOpening paragraphs"
+        : `## Section to write\n## ${ctx.targetHeading}`);
       if (params.draftBase !== undefined) {
-        userParts.push("=== CURRENT DRAFT TO REPAIR ===", existingDoc);
+        userParts.push("## Current draft to repair", existingDoc);
       }
       if (ctx.before) {
-        userParts.push("=== FROZEN PRECEDING SECTIONS (READ-ONLY CONTEXT) ===", ctx.before);
+        userParts.push("## Preceding sections (read-only)", ctx.before);
       }
       if (ctx.after) {
-        userParts.push("=== FROZEN FOLLOWING SECTIONS (READ-ONLY CONTEXT) ===", ctx.after);
+        userParts.push("## Following sections (read-only)", ctx.after);
       }
     } else if (anchored && existingDoc.trim().length > 0) {
       userParts.push(
-        "=== CURRENT DOCUMENT (PRESERVE STRONG PHRASING & ANCHORS UNLESS DIRECTED) ===",
+        "## Current document (preserve strong phrasing and anchors unless directed)",
         existingDoc.trim(),
       );
     }
@@ -397,7 +397,7 @@ export async function runZeroContextWriter(params: {
   if (params.shadowRubricInWriter) {
     const entries = selectActiveShadowChecks(await loadShadowRubric(params.repoRoot));
     if (entries.length > 0) {
-      systemPrompt += "\n\n=== SHADOW RUBRIC (EVAL STYLE TARGETS) ===\n" +
+      systemPrompt += "\n\n## Style targets\n" +
         entries.map((entry) => `- ${entry.targetSweetSpot}`).join("\n");
     }
   }

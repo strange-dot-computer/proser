@@ -324,7 +324,7 @@ function buildUserPayload(params: {
   const sections: string[] = [];
 
   if (params.userNote?.trim()) {
-    sections.push(`=== USER RECALIBRATION NOTE ===\n${params.userNote.trim()}`);
+    sections.push(`## User note\n${params.userNote.trim()}`);
   }
 
   const docMeta: string[] = [];
@@ -338,33 +338,33 @@ function buildUserPayload(params: {
     docMeta.push(`Editorial brief path: ${params.plan.path}`);
   }
   if (docMeta.length > 0) {
-    sections.push(`=== DOCUMENT REFERENCES ===\n${docMeta.join("\n")}`);
+    sections.push(`## Document references\n${docMeta.join("\n")}`);
   }
 
   if (params.plan?.content?.trim()) {
     sections.push(
-      `=== CURRENT EDITORIAL BRIEF ===\n${truncateText(params.plan.content.trim(), MAX_PLAN_CHARS, "brief truncated")}`,
+      `## Current brief\n${truncateText(params.plan.content.trim(), MAX_PLAN_CHARS, "brief truncated")}`,
     );
   }
 
   if (params.targetDoc?.content?.trim()) {
     sections.push(
-      `=== CURRENT TARGET DOCUMENT ===\n${truncateText(params.targetDoc.content.trim(), MAX_DOC_EXCERPT_CHARS, "doc truncated")}`,
+      `## Current document\n${truncateText(params.targetDoc.content.trim(), MAX_DOC_EXCERPT_CHARS, "doc truncated")}`,
     );
   }
 
   if (params.shadowRubricText) {
-    sections.push(`=== SHADOW TASTE RUBRIC ===\n${params.shadowRubricText}`);
+    sections.push(`## Active style preferences\n${params.shadowRubricText}`);
   }
 
   if (params.previousSummary?.trim()) {
     sections.push(
-      `=== PREVIOUS COMPACTION SUMMARY ===\n${truncateText(params.previousSummary.trim(), 4000, "previous summary truncated")}`,
+      `## Previous handoff summary\n${truncateText(params.previousSummary.trim(), 4000, "previous summary truncated")}`,
     );
   }
 
   sections.push(
-    `=== PRIOR SESSION TRANSCRIPT ===\n${params.serializedTranscript || "(empty transcript)"}`,
+    `## Prior session transcript\n${params.serializedTranscript || "(empty transcript)"}`,
   );
 
   return sections.join("\n\n");

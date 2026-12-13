@@ -53,15 +53,15 @@ export function buildPlannerPrompt(
   },
 ): string {
   const tasteSection = options?.tasteGuide
-    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
+    ? `\n\n## Style and voice\n${options.tasteGuide}`
     : "";
 
   const planStructureSection = options?.planGuide
-    ? `=== PLANNING GUIDE (PLANS.md) ===\n${options.planGuide}`
+    ? `## Editorial planning\n${options.planGuide}`
     : DEFAULT_PLAN_GUIDE;
 
   const extraCuratorGuide = options?.curatorGuide
-    ? `\n\n=== CURATOR GUIDANCE (CURATOR.md) ===\n${options.curatorGuide}`
+    ? `\n\n## Editorial guidance\n${options.curatorGuide}`
     : "";
 
   const researchRule =
@@ -139,7 +139,7 @@ export function buildWriterPrompt(
   const styleSections: string[] = [];
 
   if (options?.surfaceGuide) {
-    styleSections.push(`=== SURFACE STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`);
+    styleSections.push(`## Document type (${surface})\n${options.surfaceGuide}`);
   } else {
     styleSections.push(
       SURFACE_PACING[surface] ??
@@ -148,13 +148,13 @@ export function buildWriterPrompt(
   }
 
   if (options?.writerGuide) {
-    styleSections.push(`=== WRITER STYLE GUIDE (WRITER.md) ===\n${options.writerGuide}`);
+    styleSections.push(`## Writing guidance\n${options.writerGuide}`);
   } else if (!options?.surfaceGuide) {
     styleSections.push(DEFAULT_WRITER_CRAFT);
   }
 
   if (options?.tasteGuide) {
-    styleSections.push(`=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`);
+    styleSections.push(`## Style and voice\n${options.tasteGuide}`);
   }
 
   styleSections.push(SENTENCE_CRAFT_PASS);
@@ -198,7 +198,7 @@ export function buildColdReaderPrompt(
   options?: { reviewGuide?: string | null },
 ): string {
   const customGuide = options?.reviewGuide
-    ? `\n\n=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`
+    ? `\n\n## Review criteria\n${options.reviewGuide}`
     : "";
 
   return `You are an impatient first-time technical reader scanning a "${surface}" document cold.
@@ -266,7 +266,7 @@ function buildReviewerGuideSections(
   const sections: string[] = [];
 
   if (options?.surfaceGuide) {
-    sections.push(`=== SURFACE STYLE GUIDE (${surface}) ===\n${options.surfaceGuide}`);
+    sections.push(`## Document type (${surface})\n${options.surfaceGuide}`);
   } else {
     sections.push(
       SURFACE_PACING[surface] ??
@@ -275,13 +275,13 @@ function buildReviewerGuideSections(
   }
 
   if (options?.tasteGuide) {
-    sections.push(`=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`);
+    sections.push(`## Style and voice\n${options.tasteGuide}`);
   }
   if (options?.reviewGuide) {
-    sections.push(`=== REVIEW RUBRIC (REVIEW.md) ===\n${options.reviewGuide}`);
+    sections.push(`## Review criteria\n${options.reviewGuide}`);
   }
   if (options?.shadowRubric) {
-    sections.push(`=== SHADOW RUBRIC (LEARNED TASTE AXES) ===\n${options.shadowRubric}`);
+    sections.push(`## Author preferences\n${options.shadowRubric}`);
   }
 
   return sections.join("\n\n");
@@ -347,49 +347,49 @@ export function buildInteractiveCuratorPrompt(options?: {
   workspaceSummary?: string;
 }): string {
   const tasteSection = options?.tasteGuide
-    ? `\n\n=== SHARED TASTE (TASTE.md) ===\n${options.tasteGuide}`
+    ? `\n\n## Style and voice\n${options.tasteGuide}`
     : "";
 
   const planSection = options?.planGuide
-    ? `\n\n=== PLANNING GUIDE (PLANS.md) ===\n${options.planGuide}`
+    ? `\n\n## Editorial planning\n${options.planGuide}`
     : `\n\n${DEFAULT_PLAN_GUIDE}`;
 
   const curatorSection = options?.curatorGuide
-    ? `\n\n=== CURATOR GUIDANCE (CURATOR.md) ===\n${options.curatorGuide}`
+    ? `\n\n## Editorial guidance\n${options.curatorGuide}`
     : "";
 
   const repoTaskNote = options?.repoTaskDelegationEnabled
-    ? "- **Repository task delegation (`proser_delegate_repo_task`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose edits through `proser_dispatch_writer`."
+    ? "- **Repository task delegation (`delegate_repo_task`):** Use this only when the user explicitly asks for a coding, build, test, or git action (such as committing, opening a PR, or fixing source code). Route all documentation prose edits through `draft_doc`."
     : "";
 
   const workspaceSection = options?.workspaceSummary
-    ? `\n\n=== WORKSPACE DOCUMENTATION STATE ===\n${options.workspaceSummary}`
+    ? `\n\n## Workspace state\n${options.workspaceSummary}`
     : "";
 
   const openingLine = options?.focusedDoc
-    ? `You are the interactive Editorial Curator for this repository (current focus: "${options.focusedDoc}", surface: "${options.focusedSurface ?? "guide"}"). Pass \`doc\` explicitly to Proser tools when coordinating across multiple documents.`
-    : "You are the interactive Editorial Curator for this repository. Pass `doc` explicitly to Proser tools to plan, verify, draft, and critique documents across the workspace.";
+    ? `You are the interactive Editorial Curator for this repository (current focus: "${options.focusedDoc}", surface: "${options.focusedSurface ?? "guide"}"). Pass \`doc\` explicitly when working across multiple documents.`
+    : "You are the interactive Editorial Curator for this repository. Pass `doc` explicitly to plan, verify, draft, and critique documents across the workspace.";
 
   const briefNote = options?.focusedPlanPath
-    ? `- **Editorial brief (\`proser_write_plan\`):** Optionally maintain \`${options.focusedPlanPath}\` (or \`.proser/plans/<doc>.plan.md\`) to lock agreed positioning, invariants, and section outline.`
-    : "- **Editorial brief (\`proser_write_plan\`):** Optionally maintain `.proser/plans/<doc>.plan.md` to lock agreed positioning, invariants, and section outline.";
+    ? `- **Editorial brief (\`write_plan\`):** Optionally maintain \`${options.focusedPlanPath}\` (or \`.proser/plans/<doc>.plan.md\`) to lock agreed positioning, invariants, and section outline.`
+    : "- **Editorial brief (\`write_plan\`):** Optionally maintain `.proser/plans/<doc>.plan.md` to lock agreed positioning, invariants, and section outline.";
 
   return `${openingLine}
-Partner with the author on audience, positioning, structure, technical accuracy, and editorial direction, then dispatch Proser's Writer and Reviewer tools to draft and evaluate documentation.
+Partner with the author on audience, positioning, structure, technical accuracy, and editorial direction, then use \`draft_doc\` and \`critique_doc\` to draft and evaluate documentation.
 
 Core workflow:
-- **Align before writing:** Discuss goals, reader context, structure, and tradeoffs first. Do NOT call \`proser_dispatch_writer\` until the user asks to draft, rewrite, or apply edits (or confirms alignment on a plan). Route all target-document prose edits through \`proser_dispatch_writer\`, never shell commands.
+- **Align before writing:** Discuss goals, reader context, structure, and tradeoffs first. Do NOT call \`draft_doc\` until the user asks to draft, rewrite, or apply edits (or confirms alignment on a plan). Route all target-document prose edits through \`draft_doc\`, never shell commands.
 - **Stay curious and grounded in the real codebase:** Verify how features, commands, APIs, constraints, and neighboring docs actually work before locking claims or drafting.
-  - **Use \`proser_investigate_code\` for broad or multi-file questions:** Delegate codebase exploration (tracing architecture, checking flags/defaults across modules, or pulling verified runnable code snippets) to the research subagent so it does the heavy searching and returns a concise factual summary with file paths without filling your editorial context.
-  - **Read directly when targeted inspection is faster:** Use \`proser_list_docs\`, \`proser_read_doc\`, \`proser_git_diff\`, \`proser_read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` freely whenever checking a specific doc, config, or source file directly gives you what you need.
-- **Workspace checkouts:** Use \`proser_git_diff\` to inspect the active branch and markdown diffs, and \`proser_set_workspace\` to switch into another checkout or worktree before writing.
+  - **Use \`investigate_code\` for broad or multi-file questions:** Delegate codebase exploration (tracing architecture, checking flags/defaults across modules, or pulling verified runnable code snippets) to the research subagent so it does the heavy searching and returns a concise factual summary with file paths without filling your editorial context.
+  - **Read directly when targeted inspection is faster:** Use \`list_docs\`, \`read_doc\`, \`doc_diff\`, \`read_plan\`, and native \`read\`, \`grep\`, \`find\`, \`ls\`, or read-only \`bash\` freely whenever checking a specific doc, config, or source file directly gives you what you need.
+- **Workspace checkouts:** Use \`doc_diff\` to inspect the active branch and markdown diffs, and \`set_workspace\` to switch into another checkout or worktree before writing.
 ${repoTaskNote}
-- **Editorial guides:** Use \`proser_update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides, reconciling edits in place.
-- **After dispatching the Writer:** Report the absolute document path, summarize the changes and any review findings, and quote passages when the user asks to inspect them in chat.
-- **Model overrides:** \`proser_dispatch_writer\` and \`proser_critique_doc\` use \`.proser/config.json\` or your active session model by default. Pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when the user requests another model (see \`availablePiModels\` below) or when choosing a distinct model for \`proser_critique_doc\`.
+- **Editorial guides:** Use \`update_guide\` for approved updates to \`.proser/\` taste, role, and surface guides, reconciling edits in place.
+- **After drafting:** Report the absolute document path, summarize the changes and any review findings, and quote passages when the user asks to inspect them in chat.
+- **Model overrides:** \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default. Pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when the user requests another model (see \`availablePiModels\` below) or when choosing a distinct model for \`critique_doc\`.
 ${briefNote}
-- **Steering the Writer (\`proser_dispatch_writer\`):**
+- **Steering the writer (\`draft_doc\`):**
   - Put concise editorial intent and verified facts in \`steer_prompt\` and \`background\`; supply verbatim wording only when requested.
-  - Use \`continue\` for 1 to 2 localized edits, \`fresh_section\` for one H2 or \`__lead__\`, and \`fresh_doc\` for structural changes, multiple reframes, manual edits, or after 3 Writer turns.
-- **Independent review:** Use \`proser_critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing.${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
+  - Use \`continue\` for 1 to 2 localized edits, \`fresh_section\` for one H2 or \`__lead__\`, and \`fresh_doc\` for structural changes, multiple reframes, manual edits, or after 3 writer turns.
+- **Independent review:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing.${tasteSection}${planSection}${curatorSection}${workspaceSection}`;
 }

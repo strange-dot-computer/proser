@@ -270,36 +270,36 @@ function buildSingleDraftUserMessage(params: {
   const sections: string[] = [];
 
   if (params.plan) {
-    sections.push(`=== EDITORIAL PLAN / LOCKED INVARIANTS ===\n${params.plan}`);
+    sections.push(`## Editorial brief\n${params.plan}`);
   }
   if (params.telemetry) {
-    sections.push(`=== DETERMINISTIC PROSE TELEMETRY ===\n${formatTelemetry(params.telemetry)}`);
+    sections.push(`## Draft metrics\n${formatTelemetry(params.telemetry)}`);
   }
   if (params.slopTriage) {
     const formatted = formatSlopTriage(params.slopTriage);
     if (formatted) {
-      sections.push(`=== SLOP TRIAGE SIGNALS ===\n${formatted}`);
+      sections.push(`## Flagged passages\n${formatted}`);
     }
   }
 
-  sections.push(`=== DRAFT ===\n${params.docContent}`);
+  sections.push(`## Draft\n${params.docContent}`);
   return sections.join("\n\n");
 }
 
 function formatPairwiseDraftBlock(
-  label: "DRAFT A" | "DRAFT B",
+  label: "Draft A" | "Draft B",
   draft: string,
   telemetry?: ProseTelemetryReport | null,
   slopTriage?: SlopTriageScores | null,
 ): string {
-  const parts: string[] = [`=== ${label} ===`, draft];
+  const parts: string[] = [`## ${label}`, draft];
   if (telemetry) {
-    parts.push(`[${label} TELEMETRY]\n${formatTelemetry(telemetry)}`);
+    parts.push(`### ${label} metrics\n${formatTelemetry(telemetry)}`);
   }
   if (slopTriage) {
     const formatted = formatSlopTriage(slopTriage);
     if (formatted) {
-      parts.push(`[${label} SLOP TRIAGE]\n${formatted}`);
+      parts.push(`### ${label} flagged passages\n${formatted}`);
     }
   }
   return parts.join("\n\n");
@@ -320,11 +320,11 @@ function buildPairwiseUserMessage(params: {
 }): string {
   const sections: string[] = [];
   if (params.plan) {
-    sections.push(`=== EDITORIAL PLAN / LOCKED INVARIANTS ===\n${params.plan}`);
+    sections.push(`## Editorial brief\n${params.plan}`);
   }
   sections.push(
     formatPairwiseDraftBlock(
-      "DRAFT A",
+      "Draft A",
       params.slotA.draft,
       params.slotA.telemetry,
       params.slotA.slopTriage,
@@ -332,7 +332,7 @@ function buildPairwiseUserMessage(params: {
   );
   sections.push(
     formatPairwiseDraftBlock(
-      "DRAFT B",
+      "Draft B",
       params.slotB.draft,
       params.slotB.telemetry,
       params.slotB.slopTriage,

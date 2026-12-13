@@ -191,12 +191,12 @@ function transcriptEdits(source: TranscriptSource, row: Record<string, unknown>)
   if (source === "pi" && row.type === "message" && message.role === "toolResult" && !message.isError) {
     const details = object(message.details);
     const target = docTarget(details.target);
-    if (message.toolName === "proser_dispatch_writer") {
+    if (message.toolName === "draft_doc" || message.toolName === "proser_dispatch_writer") {
       const text = messageText(message.content);
       const diff = /(?:^|\n)(?:Diff:\r?\n)?--- a\/(.+)\r?\n\+\+\+ b\//.exec(text);
       return diff ? diffEdits(text.slice(diff.index), target ?? docTarget(diff[1])) : [];
     }
-    if (message.toolName === "proser_read_doc" && target) {
+    if ((message.toolName === "read_doc" || message.toolName === "proser_read_doc") && target) {
       return [{ docPath: target, after: messageText(message.content), readOnly: true }];
     }
   }
