@@ -77,7 +77,7 @@ function requireFinished(llm: LlmClient): LlmClient {
     async complete(request) {
       const response = await llm.complete(request);
       if (response.stopReason !== "stop" || response.toolCalls.length) {
-        throw new Error(`Eval ${request.role} did not finish its response.`);
+        throw new Error(`Eval ${request.role} did not finish its response (stopReason=${response.stopReason}, toolCalls=${response.toolCalls.length}).`);
       }
       return response;
     },

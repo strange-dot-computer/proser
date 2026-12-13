@@ -115,7 +115,7 @@ export function createEvalBudget(llm: LlmClient, maxTokens?: number) {
       const client: LlmClient = {
         async complete(request) {
           const { messages, ...rest } = request;
-          const maxOutput = request.maxTokens ?? (request.role === "writer" ? 8192 : 4096);
+          const maxOutput = request.maxTokens ?? (request.role === "writer" || request.role === "critic" ? 8192 : 4096);
           const payload = {
             ...rest, maxTokens: maxOutput,
             messages: messages.map(({ timestamp: _timestamp, ...message }) => message),
