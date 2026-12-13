@@ -8,11 +8,11 @@ import {
   classifyDiff, graphemes, layoutReader, parseReaderMarkdown, renderFlowDraft, terminalText,
   type ReaderRow,
 } from "./reader.js";
-import { controlRegions, hitTest, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout, type HitRegion, type ReviewHit } from "./review-layout.js";
+import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout, type HitRegion, type ReviewHit } from "./review-layout.js";
 import type { ReaderMode } from "./reader-mode.js";
 import {
-  cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, parseMouse, readerMode, readerPair, readerView,
-  saveAnnotation, startAnnotation, updateReader, updateTextInput, verdicts, type ReaderState, type TextInput,
+  cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, parseMouse, readerMode, readerPair, readerView,
+  saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts, type ReaderState, type TextInput,
 } from "./state.js";
 
 export interface Reveal {
@@ -145,9 +145,18 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     leftWidth - gutter, 1, false,
   ) : undefined, [stacked, flow, reveal, markdown, rightIndex, leftIndex, leftWidth, gutter]);
   const allRows = stackedLayout ? [...layout.rows, { changed: false }, ...stackedLayout.rows] : layout.rows;
+  const composerActions = layoutFormActions(1, columns, [], [
+    { label: COPY.cancel, hit: { kind: "cancelAnnotation" } },
+    { label: COPY.saveNote, hit: { kind: "saveAnnotation" } },
+  ]);
+  const verdictActions = layoutFormActions(1, columns, verdicts.map((verdict) => ({
+    label: `[${verdict === "tie" ? COPY.tie : verdict}]`, hit: { kind: "verdict", verdict },
+    active: review.verdict === verdict || (!review.verdict && review.focus === "verdict"),
+  })), [{ label: COPY.save, hit: { kind: "save" }, active: review.focus === "save" }]);
   const { feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote } = reviewDockLayout({
     lines, flow, ide: review.ide, annotations: review.annotations.length,
     composing: Boolean(review.composer), notice: Boolean(error || busy),
+    extraActionRows: verdictActions.length - 1 + (review.composer ? composerActions.length - 1 : 0),
   });
   const noteLayout = review.composer ? layoutTextInput(review.composer.input, columns, noteLimit, true) : undefined;
   const viewport = Math.max(0, viewportWithoutNote - (noteLayout?.height ?? 0));
@@ -160,6 +169,18 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     regions.push(...controlRegions(screen.length + 1, items));
     screen.push(<Text wrap="truncate-end">{items.map(({ label, active }, index) =>
       <Text key={label} color={active ? "cyan" : undefined} bold={active}>{index ? " " : ""}{label}</Text>)}</Text>);
+  };
+
+  const formActions = (rows: ReturnType<typeof layoutFormActions>) => {
+    const top = screen.length;
+    for (const row of rows) {
+      regions.push(...row.map((region) => ({ ...region, y: top + region.y })));
+      screen.push(<Text wrap="truncate-end">{row.map(({ label, active, x }, index) => {
+        const previous = row[index - 1];
+        const gap = x - (previous ? previous.x + previous.width : 1);
+        return <Text key={label} color={active ? "cyan" : undefined} bold={active}>{" ".repeat(gap)}{label}</Text>;
+      })}</Text>);
+    }
   };
 
   const submit = () => {
@@ -247,13 +268,15 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
       return;
     }
     if (review.composer) {
-      if (key.return && !key.shift) setReview(saveAnnotation);
-      else setReview((state) => state.composer
-        ? { ...state, composer: { ...state.composer, input: updateTextInput(state.composer.input, input, key) } } : state);
+      setReview((state) => updateAnnotationInput(state, input, key));
       return;
     }
     if ((key.ctrl && key.return) || /^\[13;5(?:u|~)$/.test(input)) { submit(); return; }
     if (key.tab) { setReview((state) => cycleReviewFocus(state, key.shift)); return; }
+    if (key.upArrow || key.downArrow) {
+      setReview((state) => moveReviewVertically(state, key.upArrow ? -1 : 1, columns));
+      return;
+    }
     if (review.focus === "feedback") {
       setReview((state) => ({ ...state, feedback: updateTextInput(state.feedback, input, key) }));
     } else if (review.focus === "annotations") {
@@ -262,8 +285,6 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         if (annotation) setReview((state) => startAnnotation(state, annotation));
       } else if (key.backspace || key.delete || input === "d") {
         setReview((state) => deleteAnnotation(state, state.selected));
-      } else if (key.upArrow || key.downArrow) {
-        setReview((state) => ({ ...state, selected: Math.max(0, Math.min(state.annotations.length - 1, state.selected + (key.upArrow ? -1 : 1))) }));
       }
     } else if (review.focus === "save" && key.return) {
       submit();
@@ -332,7 +353,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         screen.push(<Text wrap="truncate-end" bold>{annotation.option} L{annotation.startLine}–{annotation.endLine}</Text>);
         screen.push(<Text wrap="truncate-end" dimColor>{terminalText(annotation.quote).replace(/\n/g, " ")}</Text>);
         screen.push(...inputRows(input, noteLayout, true));
-        controls([{ label: `[${COPY.saveNote}]`, hit: { kind: "saveAnnotation" } }, { label: `[${COPY.cancel}]`, hit: { kind: "cancelAnnotation" } }]);
+        formActions(composerActions);
       }
       const start = Math.min(Math.max(0, review.selected - 1), review.annotations.length - annotationCount);
       for (let index = start; index < start + annotationCount; index++) {
@@ -349,13 +370,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
           <Text> {COPY.delete}</Text>
         </Box>);
       }
-      controls([
-        ...verdicts.map((verdict) => ({
-          label: `[${verdict === "tie" ? COPY.tie : verdict}]`, hit: { kind: "verdict" as const, verdict },
-          active: review.verdict === verdict || (!review.verdict && review.focus === "verdict"),
-        })),
-        { label: `[${COPY.save}]`, hit: { kind: "save" }, active: review.focus === "save" },
-      ]);
+      formActions(verdictActions);
       if (error || busy) screen.push(<Text color="yellow" wrap="truncate-end">{busy ? COPY.saving : error}</Text>);
     }
     screen.push(<Text dimColor wrap="truncate-end">{review.ide ? COPY.ideHints : COPY.shortcutHints}</Text>);

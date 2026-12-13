@@ -6,6 +6,8 @@ import {
 } from "./copy.js";
 import { graphemes, jumpSection, terminalText } from "./reader.js";
 
+import { layoutTextInput } from "./review-layout.js";
+
 export interface ReaderState {
   viewOverride?: CompareViewMode;
   modeOverride?: ReaderMode;
@@ -117,6 +119,37 @@ export function cycleReviewFocus(state: ReviewState, backwards: boolean): Review
   return { ...state, focus: controls[(index + (backwards ? -1 : 1) + controls.length) % controls.length] };
 }
 
+export function moveReviewVertically(state: ReviewState, step: -1 | 1, width: number): ReviewState {
+  if (state.composer) return state;
+  const last = state.annotations.length - 1;
+  if (state.focus === "annotations") {
+    if (step < 0 && state.selected === 0) return { ...state, focus: "feedback" };
+    if (step > 0 && state.selected === last) return { ...state, focus: "verdict" };
+    return { ...state, selected: Math.max(0, Math.min(last, state.selected + step)) };
+  }
+  if (state.focus === "verdict" || state.focus === "save") {
+    if (step > 0) return state;
+    return last >= 0 ? { ...state, focus: "annotations", selected: last } : { ...state, focus: "feedback" };
+  }
+
+  const { rows, cursorRow } = layoutTextInput(state.feedback, width, Infinity, true);
+  const nextIndex = cursorRow + step;
+  const target = rows[nextIndex];
+  if (!target) {
+    if (step < 0) return state;
+    return last >= 0 ? { ...state, focus: "annotations", selected: 0 } : { ...state, focus: "verdict" };
+  }
+
+  const source = rows[cursorRow];
+  const offset = Math.min(source.text.length, state.feedback.cursor - source.start);
+  const column = [...graphemes.segment(source.text.slice(0, offset))].length;
+  const segments = [...graphemes.segment(target.text)];
+  const end = target.start + target.text.length;
+  const cursor = target.start + (segments[column]?.index ??
+    (rows[nextIndex + 1]?.start === end ? segments.at(-1)?.index ?? 0 : target.text.length));
+  return { ...state, feedback: { ...state.feedback, cursor } };
+}
+
 export function escapeReview(state: ReviewState): ReviewState {
   return state.composer ? { ...state, composer: undefined, focus: state.annotations.length ? "annotations" : "feedback" }
     : { ...state, ide: !state.ide, focus: "feedback" };
@@ -136,6 +169,18 @@ export function saveAnnotation(state: ReviewState): ReviewState {
   const selected = oldIndex < 0 ? annotations.length : oldIndex;
   annotations[selected] = annotation;
   return { ...state, annotations, selected, composer: undefined, focus: "annotations" };
+}
+
+export function updateAnnotationInput(state: ReviewState, input: string, key: Partial<Key>): ReviewState {
+  const composer = state.composer;
+  if (!composer) return state;
+  const newline = (key.return && (key.shift || key.meta)) || (key.ctrl && input === "j") ||
+    input === "\n" || input === "\x1b\r" || /^(?:\x1b)?\[(?:13;[23]u|27;[23];13~)$/.test(input);
+  if (!newline && !key.ctrl && (key.return || input === "\r")) return saveAnnotation(state);
+  const updated = newline
+    ? updateTextInput(composer.input, "", { return: true })
+    : updateTextInput(composer.input, input, key);
+  return { ...state, composer: { ...composer, input: updated } };
 }
 
 export function deleteAnnotation(state: ReviewState, index: number): ReviewState {

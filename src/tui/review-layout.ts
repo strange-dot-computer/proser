@@ -30,6 +30,35 @@ export function controlRegions(y: number, controls: { label: string; hit: Review
   });
 }
 
+interface FormControl {
+  label: string;
+  hit: ReviewHit;
+  active?: boolean;
+}
+
+export function layoutFormActions(y: number, columns: number, left: FormControl[], right: FormControl[]) {
+  const rowWidth = (items: FormControl[]) =>
+    items.reduce((width, { label }) => width + stringWidth(label), 0) + Math.max(0, items.length - 1);
+  const wrap = (items: FormControl[]) => {
+    const rows: FormControl[][] = [];
+    for (const item of items) {
+      const row = rows.at(-1);
+      if (row && rowWidth(row) + 1 + stringWidth(item.label) <= columns) row.push(item);
+      else rows.push([item]);
+    }
+    return rows;
+  };
+  const rows = left.length && right.length && rowWidth(left) + 1 + rowWidth(right) <= columns
+    ? [{ left, right }]
+    : [...wrap(left).map((items) => ({ left: items, right: [] })), ...wrap(right).map((items) => ({ left: [], right: items }))];
+
+  return rows.map((row, index) => [
+    ...controlRegions(y + index, row.left).map((region, i) => ({ ...row.left[i], ...region })),
+    ...controlRegions(y + index, row.right, Math.max(1, columns - rowWidth(row.right) + 1))
+      .map((region, i) => ({ ...row.right[i], ...region })),
+  ].map((control) => ({ ...control, width: Math.min(control.width, columns - control.x + 1) })));
+}
+
 export function hitTest(regions: HitRegion[], x: number, y: number): ReviewHit | undefined {
   return regions.find((region) => x >= region.x && x < region.x + region.width &&
     y >= region.y && y < region.y + (region.height ?? 1))?.hit;
@@ -79,11 +108,12 @@ export function reviewDockLayout(options: {
   annotations: number;
   composing: boolean;
   notice: boolean;
+  extraActionRows?: number;
 }) {
   const { lines, flow, ide, annotations, composing, notice } = options;
   const hasAnnotations = annotations > 0 || composing;
   const fixedRows = 3 + Number(!flow) +
-    (ide ? 2 + Number(hasAnnotations) + (composing ? 3 : 0) + Number(notice) : 0);
+    (ide ? 2 + Number(hasAnnotations) + (composing ? 3 : 0) + Number(notice) + (options.extraActionRows ?? 0) : 0);
   const available = Math.max(0, lines - fixedRows);
   const canvasReserve = flow ? 0 : 1;
   const noteReserve = composing ? 1 : 0;

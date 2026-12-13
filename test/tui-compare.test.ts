@@ -8,8 +8,8 @@ import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
 import { resolveComparison } from "../src/tui/compare.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
-import { controlRegions, hitTest, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
-import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
+import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
+import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
 
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {
   expect(wrapWords("alpha beta gamma", 8)).toEqual(["alpha", "beta", "gamma"]);
@@ -185,6 +185,74 @@ it("grows the annotation box with wrapped lines, then scrolls within the cap", (
   expect(overflow.editor.rows.map(({ text }) => text.trim())).toEqual(["def", "ghi", "jkl", "mno"]);
   expect(layout("abc def\nghi\njkl\nmno", 0).editor.first).toBe(0);
   expect(reviewDockLayout({ ...options, lines: 13 }).noteLimit).toBe(1);
+});
+
+it("moves vertically between wrapped feedback, annotations, and verdict controls", () => {
+  const initial = initialReview(80);
+  const annotations = ["first", "last"].map((id) => ({
+    id, option: "A" as const, startLine: 1, endLine: 1, quote: "Draft", note: id,
+  }));
+  const top = { ...initial, focus: "annotations" as const, annotations };
+  expect(moveReviewVertically(top, -1, 80).focus).toBe("feedback");
+  const inside = moveReviewVertically({ ...top, focus: "feedback", feedback: { feedback: "first\nsecond", cursor: 2 } }, 1, 80);
+  expect(inside).toMatchObject({ focus: "feedback", feedback: { cursor: 8 } });
+  const wrapped = moveReviewVertically({ ...initial, feedback: { feedback: "alpha beta", cursor: 2 } }, 1, 9);
+  expect(wrapped).toMatchObject({ focus: "feedback", feedback: { cursor: 8 } });
+  expect(moveReviewVertically(inside, 1, 80)).toMatchObject({ focus: "annotations", selected: 0 });
+  expect(moveReviewVertically(top, 1, 80)).toMatchObject({ focus: "annotations", selected: 1 });
+  expect(moveReviewVertically({ ...top, selected: 1 }, 1, 80).focus).toBe("verdict");
+  for (const focus of ["verdict", "save"] as const) {
+    expect(moveReviewVertically({ ...top, focus }, -1, 80)).toMatchObject({ focus: "annotations", selected: 1 });
+    expect(moveReviewVertically({ ...initial, focus }, -1, 80).focus).toBe("feedback");
+  }
+  expect(moveReviewVertically(initial, 1, 80).focus).toBe("verdict");
+});
+
+it.each([
+  ["Ink Shift+Enter", "", { return: true, shift: true }],
+  ["Kitty Shift+Enter", "\x1b[13;2u", {}],
+  ["xterm Shift+Enter", "\x1b[27;2;13~", {}],
+  ["xterm Shift+Enter as delivered by Ink", "[27;2;13~", {}],
+  ["Ink Option+Enter", "", { return: true, meta: true }],
+  ["Ctrl+J", "j", { ctrl: true }],
+  ["raw LF", "\n", {}],
+] as const)("%s adds an annotation line before plain Enter saves", (_label, input, key) => {
+  const opened = startAnnotation(initialReview(80), {
+    id: "a", option: "A", startLine: 1, endLine: 1, quote: "Draft", note: "one",
+  });
+  const editing = updateAnnotationInput(opened, input, key);
+  expect(editing.composer?.input.feedback).toBe("one\n");
+  const saved = updateAnnotationInput(updateAnnotationInput(editing, "two", {}), "", { return: true });
+  expect(saved.composer).toBeUndefined();
+  expect(saved.annotations[0].note).toBe("one\ntwo");
+});
+
+it("hit-tests the rendered right edge of form actions, including after wrapping", () => {
+  const cancel = { label: "[ Cancel Esc ]", hit: { kind: "cancelAnnotation" as const } };
+  const saveNote = { label: "[ Save ↵ ]", hit: { kind: "saveAnnotation" as const } };
+  const save = { label: "[ Save Ctrl+↵ ]", hit: { kind: "save" as const } };
+  const verdict = { label: "[A]", hit: { kind: "verdict" as const, verdict: "A" as const } };
+
+  const composer = layoutFormActions(10, 50, [], [cancel, saveNote]).flat();
+  expect(hitTest(composer, 26, 10)).toEqual(cancel.hit);
+  expect(hitTest(composer, 40, 10)).toBeUndefined();
+  expect(hitTest(composer, 41, 10)).toEqual(saveNote.hit);
+  expect(hitTest(composer, 50, 10)).toEqual(saveNote.hit);
+
+  const wrappedComposer = layoutFormActions(10, 17, [], [cancel, saveNote]).flat();
+  expect(hitTest(wrappedComposer, 17, 10)).toEqual(cancel.hit);
+  expect(hitTest(wrappedComposer, 17, 11)).toEqual(saveNote.hit);
+
+  const wide = layoutFormActions(12, 50, [verdict], [save]).flat();
+  expect(hitTest(wide, 1, 12)).toEqual(verdict.hit);
+  expect(hitTest(wide, 35, 12)).toBeUndefined();
+  expect(hitTest(wide, 36, 12)).toEqual(save.hit);
+  expect(hitTest(wide, 50, 12)).toEqual(save.hit);
+
+  const narrow = layoutFormActions(12, 17, [verdict], [save]).flat();
+  expect(hitTest(narrow, 17, 12)).toBeUndefined();
+  expect(hitTest(narrow, 3, 13)).toEqual(save.hit);
+  expect(hitTest(narrow, 17, 13)).toEqual(save.hit);
 });
 
 it("resolves the latest complete comparable run or the explicitly requested run", async () => {
