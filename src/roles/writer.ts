@@ -34,7 +34,8 @@ import {
 } from "../workspace/shadow-rubric.js";
 import { loadState, saveState } from "../workspace/state.js";
 import { runInvestigator, type CommandExecutor } from "./investigator.js";
-import { buildWriterPrompt } from "./prompts.js";
+import { buildWriterPrompt, extractJsonBlock } from "./prompts.js";
+import { findTerminalToolCall, SUBMIT_DRAFT_OPTIONS_TOOL } from "./structured-output.js";
 
 const MAX_WRITER_TOOL_STEPS = 16;
 const MAX_WRITER_INVESTIGATIONS = 3;
@@ -594,6 +595,343 @@ export async function runZeroContextWriter(params: {
     gaps: parsed.gaps,
     ...(params.dryRun ? { publish, passage: parsed.markdown } : {}),
   };
+}
+
+export interface MultiDraftOption {
+  angle: string;
+  markdown: string;
+  after: string;
+  passage: string;
+}
+
+export interface MultiDraftRunResult {
+  status: "ok" | "needs_info";
+  before: string;
+  options: MultiDraftOption[];
+  gaps: WriterGap[];
+}
+
+function extractMechanicalAnchors(markdown: string): string | null {
+  if (!markdown.trim()) return null;
+  const parts: string[] = [];
+  let rest = markdown;
+  const frontmatter = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(rest);
+  if (frontmatter) {
+    parts.push(frontmatter[0].trim());
+    rest = rest.slice(frontmatter[0].length);
+  }
+  const leadingHtml = /^(?:\s*<(?:p|div|picture|a|img)\b[\s\S]*?<\/(?:p|div|picture|a)>\s*)+/i.exec(rest);
+  if (leadingHtml) {
+    parts.push(leadingHtml[0].trim());
+  }
+  return parts.length > 0 ? parts.join("\n\n") : null;
+}
+
+export async function runZeroContextMultiDraft(params: {
+  repoRoot: string;
+  docSlug: string;
+  docConfig: DocConfig;
+  config: ProserConfig;
+  llm: LlmClient;
+  count: number;
+  blindToCurrentDoc: boolean;
+  targetSection?: string;
+  direction?: string;
+  background?: string;
+  peerDocs?: string[];
+  allowResearchTools?: boolean;
+  exec?: CommandExecutor;
+}): Promise<MultiDraftRunResult> {
+  const roleCfg = resolveRoleConfig(params.config, "writer");
+  const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
+  const planPath = params.docConfig.plan
+    ? path.resolve(params.repoRoot, params.docConfig.plan)
+    : null;
+  const exemplarPath = params.docConfig.exemplar
+    ? path.resolve(params.repoRoot, params.docConfig.exemplar)
+    : null;
+
+  const [planContent, existingDocRaw, exemplarContent, guides] = await Promise.all([
+    planPath ? readTextIfExists(planPath) : Promise.resolve(null),
+    readTextIfExists(targetPath),
+    exemplarPath ? readTextIfExists(exemplarPath) : Promise.resolve(null),
+    resolveLayeredGuides(params.repoRoot, params.config, params.docConfig.surface),
+  ]);
+
+  const before = existingDocRaw ?? "";
+  const isSection = Boolean(params.targetSection && before.trim().length > 0);
+  const effectiveLifecycle: WriterLifecycleMode = isSection ? "fresh_section" : "fresh_doc";
+  const allowResearchTools =
+    params.allowResearchTools ?? Boolean(params.config.writer?.allowResearchTools);
+  const tools = [
+    ...(allowResearchTools ? WRITER_RESEARCH_TOOLS : []),
+    SUBMIT_DRAFT_OPTIONS_TOOL,
+  ];
+  const optionCount = Math.max(2, Math.min(4, Math.round(params.count)));
+
+  const userParts: string[] = [];
+  if (planContent?.trim()) {
+    userParts.push("## Editorial brief", planContent.trim());
+  }
+  if (params.direction?.trim()) {
+    userParts.push("## Direction for this pass", params.direction.trim());
+  }
+  if (params.background?.trim()) {
+    userParts.push("## Verified facts", params.background.trim());
+  }
+  if (exemplarContent?.trim()) {
+    userParts.push(
+      "## Style reference (match tone and rhythm without copying phrasing or structure)",
+      exemplarContent.trim(),
+    );
+  }
+
+  const peerDocPaths = [...(params.docConfig.peerDocs ?? []), ...(params.peerDocs ?? [])];
+  if (params.config.writer?.includeFullPeerDocs) {
+    const peerDocs = await loadPeerDocs(params.repoRoot, peerDocPaths);
+    if (peerDocs.length) {
+      userParts.push(
+        "## Related documents (read-only)",
+        peerDocs.map((doc) => `--- ${doc.path} ---\n${doc.content}`).join("\n\n"),
+      );
+    }
+  } else {
+    const manifests = await buildPeerDocManifests(params.repoRoot, peerDocPaths);
+    if (manifests.length) {
+      userParts.push("## Related documents", JSON.stringify(manifests));
+    }
+  }
+
+  if (isSection && params.targetSection) {
+    const ctx = extractSectionContext(before, params.targetSection);
+    userParts.push(
+      isLeadSection(ctx.targetHeading)
+        ? "## Section to write\nOpening paragraphs"
+        : `## Section to write\n## ${ctx.targetHeading}`,
+    );
+    if (!params.blindToCurrentDoc && before.trim().length > 0) {
+      userParts.push("## Current document (for reference; reshape the target section freely)", before.trim());
+    }
+    if (ctx.before) {
+      userParts.push("## Preceding sections (read-only)", ctx.before);
+    }
+    if (ctx.after) {
+      userParts.push("## Following sections (read-only)", ctx.after);
+    }
+  } else if (params.blindToCurrentDoc) {
+    const anchors = extractMechanicalAnchors(before);
+    if (anchors) {
+      userParts.push(
+        "## Required header anchors (preserve verbatim at the top of each option)",
+        anchors,
+      );
+    }
+  } else if (before.trim().length > 0) {
+    userParts.push(
+      "## Current document (preserve strong facts and anchors while offering distinct angles)",
+      before.trim(),
+    );
+  }
+
+  userParts.push(
+    `## Task\nProduce ${optionCount} genuinely distinct draft options via \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`. Make each option take a clearly different opening hook, structural ordering, or framing angle rather than paraphrasing Option 1. Give each option a 1-sentence \`angle\` label and complete Markdown.`,
+  );
+
+  const systemPrompt = `${buildWriterPrompt(params.docConfig.surface, effectiveLifecycle, {
+    tasteGuide: guides.taste,
+    writerGuide: guides.writer,
+    surfaceGuide: guides.surface,
+    allowResearchTools,
+    targetSection: params.targetSection,
+  })}
+
+Multi-option drafting rules:
+- Produce ${optionCount} deliberately contrasting options in one \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\` call.
+- Each option must differ meaningfully in opening hook, beat order, or framing angle; never submit shallow paraphrases.
+- You may call \`read_doc\` or \`investigate_code\` first if you need to verify a detail, then finish by calling \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`.`;
+
+  const allMessages: LlmMessage[] = [
+    {
+      role: "user",
+      content: userParts.join("\n\n"),
+      timestamp: Date.now(),
+    },
+  ];
+
+  const maxSteps = allowResearchTools ? MAX_WRITER_TOOL_STEPS : 2;
+  let investigationCount = 0;
+  let rawOptions: Array<{ angle: string; markdown: string }> = [];
+  let gaps: WriterGap[] = [];
+
+  for (let step = 0; step < maxSteps; step++) {
+    const response = await params.llm.complete({
+      role: "writer",
+      provider: roleCfg.provider,
+      model: roleCfg.model,
+      reasoning: roleCfg.reasoning,
+      systemPrompt,
+      messages: allMessages,
+      tools,
+    });
+
+    const submitted = findTerminalToolCall(response.toolCalls, SUBMIT_DRAFT_OPTIONS_TOOL.name);
+    if (submitted) {
+      const args = submitted.arguments as {
+        options?: Array<{ angle?: unknown; markdown?: unknown }>;
+        gaps?: Array<{ question?: unknown; reason?: unknown }>;
+      };
+      if (Array.isArray(args.gaps)) {
+        gaps = args.gaps
+          .filter((g) => g && typeof g.question === "string" && g.question.trim())
+          .map((g) => ({
+            question: String(g.question).trim(),
+            blocking: true,
+          }));
+      }
+      if (Array.isArray(args.options)) {
+        rawOptions = args.options
+          .map((o, idx) => ({
+            angle: typeof o?.angle === "string" && o.angle.trim()
+              ? o.angle.trim()
+              : `Option ${idx + 1}`,
+            markdown: typeof o?.markdown === "string" ? o.markdown.trim() : "",
+          }))
+          .filter((o) => o.markdown.length > 0);
+      }
+      break;
+    }
+
+    const researchCalls = response.toolCalls.filter(
+      (tc) => tc.name === "read_doc" || tc.name === "investigate_code",
+    );
+    if (!allowResearchTools || researchCalls.length === 0) {
+      // Plain-text / JSON fallback (handles mocks or providers that reply directly without tool call)
+      const trimmed = response.text.trim();
+      if (trimmed.startsWith("{") || trimmed.includes("```json")) {
+        try {
+          const parsed = extractJsonBlock<{
+            options?: Array<{ angle?: unknown; markdown?: unknown }>;
+            gaps?: Array<{ question?: unknown; reason?: unknown }>;
+          }>(trimmed);
+          if (Array.isArray(parsed.options)) {
+            rawOptions = parsed.options
+              .map((o, idx) => ({
+                angle: typeof o?.angle === "string" && o.angle.trim()
+                  ? o.angle.trim()
+                  : `Option ${idx + 1}`,
+                markdown: typeof o?.markdown === "string" ? o.markdown.trim() : "",
+              }))
+              .filter((o) => o.markdown.length > 0);
+          }
+          if (Array.isArray(parsed.gaps)) {
+            gaps = parsed.gaps
+              .filter((g) => g && typeof g.question === "string" && g.question.trim())
+              .map((g) => ({
+                question: String(g.question).trim(),
+                blocking: true,
+              }));
+          }
+        } catch {
+          // Fall through to parseWriterOutput
+        }
+      }
+      if (rawOptions.length === 0 && gaps.length === 0 && trimmed) {
+        const single = parseWriterOutput(trimmed);
+        if (single.status === "needs_info") {
+          gaps = single.gaps;
+        } else if (single.markdown) {
+          rawOptions = [{ angle: "Direct draft", markdown: single.markdown }];
+        }
+      }
+      break;
+    }
+
+    allMessages.push({
+      role: "assistant",
+      content: response.text,
+      toolCalls: response.toolCalls,
+      timestamp: Date.now(),
+    });
+
+    for (const tc of response.toolCalls) {
+      let content: string;
+      let isError = false;
+      try {
+        if (tc.name === "read_doc") {
+          const rawPath = String(tc.arguments.path ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+          if (!rawPath) throw new Error("read_doc requires a non-empty repo-relative path.");
+          const resolvedRoot = path.resolve(params.repoRoot);
+          const requestedPath = path.resolve(resolvedRoot, rawPath);
+          if (requestedPath !== resolvedRoot && !requestedPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+            throw new Error(`Path "${rawPath}" is outside the repository root.`);
+          }
+          if (params.blindToCurrentDoc && requestedPath === targetPath) {
+            throw new Error("This pass drafts fresh without copying the current target document. Read neighboring docs or use the brief instead.");
+          }
+          if (!/\.(md|mdx|txt|rst|adoc)$/i.test(requestedPath)) {
+            throw new Error(`read_doc only reads documentation files, not "${rawPath}". Use investigate_code for codebase questions.`);
+          }
+          if (await isShadowRubricPath(params.repoRoot, requestedPath)) {
+            throw new Error("This path is outside Writer context.");
+          }
+          const docText = await readTextIfExists(requestedPath);
+          if (docText === null) throw new Error(`Document not found: ${rawPath}`);
+          content = docText;
+        } else if (tc.name === "investigate_code") {
+          if (investigationCount >= MAX_WRITER_INVESTIGATIONS) {
+            throw new Error(
+              `Reached the limit of ${MAX_WRITER_INVESTIGATIONS} investigate_code calls for this pass. Submit your options via ${SUBMIT_DRAFT_OPTIONS_TOOL.name}.`,
+            );
+          }
+          const question = String(tc.arguments.question ?? "").trim();
+          if (!question) throw new Error("investigate_code requires a non-empty question.");
+          investigationCount++;
+          const card = await runInvestigator({
+            repoRoot: params.repoRoot,
+            docSlug: params.docSlug,
+            question,
+            config: params.config,
+            scan: null,
+            llm: params.llm,
+            exec: params.exec,
+          });
+          content = JSON.stringify(card, null, 2);
+        } else {
+          throw new Error(`Unknown writer tool: ${tc.name}`);
+        }
+      } catch (err: unknown) {
+        isError = true;
+        content = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      allMessages.push({
+        role: "toolResult",
+        toolCallId: tc.id,
+        toolName: tc.name,
+        content,
+        isError,
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  if (rawOptions.length === 0 && gaps.length > 0) {
+    return { status: "needs_info", before, options: [], gaps };
+  }
+  if (rawOptions.length === 0) {
+    throw new Error("The multi-option Writer did not return any draft options.");
+  }
+
+  const options: MultiDraftOption[] = rawOptions.map((opt) => ({
+    angle: opt.angle,
+    markdown: opt.markdown,
+    passage: opt.markdown,
+    after:
+      isSection && params.targetSection
+        ? spliceSection(before, params.targetSection, opt.markdown)
+        : `${opt.markdown}\n`,
+  }));
+
+  return { status: "ok", before, options, gaps };
 }
 
 export async function publishWriterDraft(params: {

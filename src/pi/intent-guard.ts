@@ -520,7 +520,7 @@ export function createToolCallIntentGuard() {
       const isPlanWrite = event.toolName === "write_plan";
       if (isDispatch || isPlanWrite) {
         const doc = String(event.input?.doc ?? "").trim() || target.focusedDoc;
-        const steerPrompt = String(event.input?.steer_prompt ?? "").trim();
+        const steerPrompt = String(event.input?.direction ?? event.input?.steer_prompt ?? "").trim();
         const maxSteerChars = config.writer?.maxSteerChars;
         const overBudget =
           isDispatch && typeof maxSteerChars === "number" && maxSteerChars > 0 && steerPrompt.length > maxSteerChars;

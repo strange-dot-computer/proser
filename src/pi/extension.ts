@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, mkdtemp, stat } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -22,9 +22,7 @@ import {
 } from "../roles/critic.js";
 import {
   assembleForkDraft,
-  DRAFT_STRATEGIES,
   draftsCollapsed,
-  routeDraftStrategy,
   runForkDrafter,
 } from "../roles/fork-drafter.js";
 import {
@@ -50,17 +48,24 @@ import {
   observeManualIdeDiff,
   observeUserCritique,
 } from "../roles/taste-observer.js";
-import { isShadowRubricPath, publishWriterDraft, runZeroContextWriter, type WriterRunResult } from "../roles/writer.js";
+import {
+  isShadowRubricPath,
+  publishWriterDraft,
+  runZeroContextMultiDraft,
+  runZeroContextWriter,
+} from "../roles/writer.js";
 import { analyzeProse, listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
   DocSurface,
-  DraftDispatchStrategy,
+  EditorialCritiqueFinding,
   LlmClient,
   ProserConfig,
   ProserState,
   ReasoningEffort,
+  ReviewerPillarScores,
   RoleName,
+  WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
 import {
@@ -277,7 +282,7 @@ const CORE_PROSER_TOOLS = [
   "update_guide",
   "investigate_code",
   "draft_doc",
-  "draft_variants",
+  "select_draft",
   "critique_doc",
 ];
 
@@ -1660,9 +1665,9 @@ export function registerProserPiExtension(
 
   pi.registerTool({
     name: "draft_doc",
-    label: "Dispatch Writer",
+    label: "Draft Document",
     description:
-      "Draft or revise a document from the agreed editorial direction. Generates independent candidates, scores them on a 1-5 rubric via blind review, and publishes the stronger draft.",
+      "Generate multiple distinct draft options from the agreed editorial direction, score and rank them on a 1-5 rubric against a cold reader, apply Candidate 1, and return the top ranked options (truncated if long) so you can inspect alternatives or switch with select_draft.",
     parameters: {
       type: "object",
       properties: {
@@ -1670,53 +1675,43 @@ export function registerProserPiExtension(
           type: "string",
           description: "Repo-relative markdown path or doc slug to write (required unless a focus doc is pinned).",
         },
-        tonal_correction: {
-          type: "boolean",
-          description: "Set for a correction to the previous draft’s tone or voice.",
-        },
-        lifecycle: {
+        direction: {
           type: "string",
-          enum: ["continue", "fresh_doc", "fresh_section"],
-          description:
-            "Use continue ONLY for 1-2 localized surgical polishes; fresh_doc for structural changes or 3+ reframes; fresh_section to reset one H2.",
+          description: "Editorial intent, framing, and structural direction for the draft.",
         },
-        anchored: {
-          type: "boolean",
-          description: "For fresh_doc: true (default) preserves good phrasing/anchors; false starts clean-slate.",
-        },
-        target_section: {
+        section: {
           type: "string",
-          description: "H2 heading when lifecycle is fresh_section.",
-        },
-        steer_prompt: {
-          type: "string",
-          description: "Concise, positively framed editorial intent and structural direction for the Writer.",
+          description: "Optional H2 heading or '__lead__' for the opening. Omit to draft the full document.",
         },
         background: {
           type: "string",
-          description: "Verified background facts or snippets beyond the brief.",
+          description: "Verified background facts or code snippets beyond the editorial brief.",
         },
         peer_docs: {
           type: "array",
           items: { type: "string" },
-          description: "Optional repo-relative peer doc paths to include in Writer context.",
+          description: "Optional repo-relative peer doc paths to include in context.",
+        },
+        explore: {
+          type: "boolean",
+          description: "Set true to explore a wider set of contrasting angles (up to 5 options) before ranking.",
         },
         provider: {
           type: "string",
-          description: "Optional LLM provider override for this Writer pass (e.g. google-ai-ultra).",
+          description: "Optional LLM provider override for this draft pass.",
         },
         model: {
           type: "string",
           description:
-            "Optional model override for this Writer pass (model ID or provider/model from availablePiModels).",
+            "Optional model override for this draft pass (model ID or provider/model from availablePiModels).",
         },
         reasoning: {
           type: "string",
           enum: ["none", "low", "medium", "high"],
-          description: "Optional reasoning effort override for this Writer pass.",
+          description: "Optional reasoning effort override for this draft pass.",
         },
       },
-      required: ["lifecycle", "steer_prompt"],
+      required: ["direction"],
     },
     async execute(_id, params, signal, _upd, ctx) {
       const target = await resolveTargetDoc(
@@ -1733,11 +1728,19 @@ export function registerProserPiExtension(
       return withDocLock(repoRoot, slug, async () => {
         const baseConfig = applyPerCallRoleOverride(target.config, ["writer"], params, ctx);
         const config = withCrossFamilyRole(baseConfig, "writer", ctx, ctx.model?.provider, entry.surface);
-        const lifecycle = String(params.lifecycle) as WriterLifecycleMode;
-        const targetSection = typeof params.target_section === "string" ? params.target_section : undefined;
-        const section = lifecycle === "fresh_section" ? targetSection : undefined;
-        const steerPrompt = String(params.steer_prompt ?? "");
+        const rawSection =
+          typeof params.section === "string" && params.section.trim()
+            ? params.section.trim()
+            : typeof params.target_section === "string" && params.target_section.trim()
+              ? params.target_section.trim()
+              : undefined;
+        const legacyLifecycle = typeof params.lifecycle === "string" ? params.lifecycle : undefined;
+        const section =
+          rawSection ?? (legacyLifecycle === "fresh_section" ? undefined : undefined);
+        const direction = String(params.direction ?? params.steer_prompt ?? "").trim();
+        const explore = params.explore === true;
         const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
+        const background = typeof params.background === "string" ? params.background : undefined;
         const llm = getLlm(ctx);
 
         const coachEnabled =
@@ -1771,277 +1774,406 @@ export function registerProserPiExtension(
         }
         const beforeOnDisk = await readTextIfExists(absolutePath);
         const before = beforeOnDisk ?? "";
+        if (section && !isLeadSection(section) && before.trim().length > 0 && !extractSectionContext(before, section).found) {
+          return {
+            content: [{ type: "text", text: `Section "${section}" was not found in ${entry.target}.` }],
+            details: { error: "missing_section", section },
+          };
+        }
+
         const state = (await loadState(repoRoot)).docs[slug];
         const classify = createDraftClassifier(ctx, signal);
         const fork = getFork(ctx, signal);
-        // Always race Fork + Fresh whenever a live Curator context is available so every draft
-        // gets two independent candidates for pairwise evaluation.
-        const strategy: DraftDispatchStrategy = fork ? "fork_and_fresh" : "fresh_only";
-        const useFreshLifecycle = strategy === "fork_and_fresh" || (state?.consecutiveTonalRevisions ?? 0) >= 2;
-        const tonalCorrection = params.tonal_correction === true;
-        const background = typeof params.background === "string" ? params.background : undefined;
         const writerConfig: ProserConfig =
           target.paseoEnabled && config.investigator?.type !== "command"
             ? { ...config, investigator: { ...config.investigator, type: "paseo" } }
             : config;
         const allowResearchTools = writerConfig.writer?.allowResearchTools !== false;
-        const freshInputs = {
+        const writerModelLabel = config.roles.writer?.model
+          ? `${config.roles.writer.provider ?? ""}/${config.roles.writer.model}`.replace(/^\//, "")
+          : null;
+        const forkModelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
+
+        type CandidateSource = "history_iterative" | "cold_blind" | "cold_iterative";
+        interface DraftCandidate {
+          source: CandidateSource;
+          angle: string;
+          after: string;
+          passage: string;
+          model: string | null;
+          average?: number;
+          pillars?: ReviewerPillarScores;
+          summary?: string;
+          findings?: EditorialCritiqueFinding[];
+          eliminated?: boolean;
+        }
+
+        const effectiveLifecycle: WriterLifecycleMode = section ? "fresh_section" : "fresh_doc";
+        const blindColdDefault = !section || isLeadSection(section);
+        const multiCount = explore ? 3 : 2;
+        const multiBlind = explore ? true : blindColdDefault;
+
+        const generationTasks: Array<{ label: string; run: () => Promise<{ candidates: DraftCandidate[]; gaps: WriterGap[] }> }> = [];
+
+        if (fork) {
+          generationTasks.push({
+            label: "history_iterative",
+            run: async () => {
+              const parsed = await runForkDrafter({
+                ...fork,
+                repoRoot,
+                docConfig: entry,
+                direction,
+                targetSection: section,
+              });
+              if (parsed.status === "needs_info") {
+                return { candidates: [], gaps: parsed.gaps };
+              }
+              return {
+                candidates: [{
+                  source: "history_iterative",
+                  angle: "Primary revision",
+                  after: assembleForkDraft(before, parsed.markdown, section),
+                  passage: parsed.markdown,
+                  model: forkModelLabel,
+                }],
+                gaps: parsed.gaps,
+              };
+            },
+          });
+        }
+
+        generationTasks.push({
+          label: multiBlind ? "cold_blind_multi" : "cold_iterative_multi",
+          run: async () => {
+            const multi = await runZeroContextMultiDraft({
+              repoRoot,
+              docSlug: slug,
+              docConfig: entry,
+              config: writerConfig,
+              llm,
+              count: multiCount,
+              blindToCurrentDoc: multiBlind,
+              targetSection: section,
+              direction,
+              background,
+              peerDocs,
+              allowResearchTools,
+              exec: options?.execOverride,
+            });
+            if (multi.status === "needs_info") {
+              return { candidates: [], gaps: multi.gaps };
+            }
+            return {
+              candidates: multi.options.map((opt) => ({
+                source: multiBlind ? "cold_blind" : "cold_iterative",
+                angle: opt.angle,
+                after: opt.after,
+                passage: opt.passage,
+                model: writerModelLabel,
+              })),
+              gaps: multi.gaps,
+            };
+          },
+        });
+
+        if (explore && before.trim().length > 0) {
+          generationTasks.push({
+            label: "cold_iterative",
+            run: async () => {
+              const iter = await runZeroContextWriter({
+                repoRoot,
+                docSlug: slug,
+                docConfig: entry,
+                config: writerConfig,
+                llm,
+                peerDocs,
+                allowResearchTools,
+                exec: options?.execOverride,
+                lifecycle: effectiveLifecycle,
+                anchored: true,
+                targetSection: section,
+                steerPrompt: direction,
+                background,
+                dryRun: true,
+              });
+              if (iter.status === "needs_info") {
+                return { candidates: [], gaps: iter.gaps };
+              }
+              return {
+                candidates: [{
+                  source: "cold_iterative",
+                  angle: "Clean iterative refinement preserving working structure",
+                  after: iter.after,
+                  passage: iter.passage ?? iter.after,
+                  model: writerModelLabel,
+                }],
+                gaps: iter.gaps,
+              };
+            },
+          });
+        }
+
+        const settled = await Promise.allSettled(generationTasks.map((task) => task.run()));
+        signal?.throwIfAborted();
+
+        const rawCandidates: DraftCandidate[] = [];
+        const collectedGaps: WriterGap[] = [];
+        const generationErrors: Array<{ label: string; error: string }> = [];
+
+        settled.forEach((outcome, idx) => {
+          const label = generationTasks[idx]!.label;
+          if (outcome.status === "fulfilled") {
+            rawCandidates.push(...outcome.value.candidates);
+            collectedGaps.push(...outcome.value.gaps);
+          } else {
+            const msg = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+            generationErrors.push({ label, error: msg });
+          }
+        });
+
+        const workspace = await describeWorkspace(repoRoot);
+        if (rawCandidates.length === 0) {
+          if (collectedGaps.length > 0) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(collectedGaps, null, 2)}`,
+                },
+              ],
+              details: { status: "needs_info", absolutePath, gaps: collectedGaps },
+            };
+          }
+          if (generationErrors.length > 0) {
+            throw new Error(
+              `All candidate drafts failed. ${generationErrors.map((e) => `${e.label}: ${e.error}`).join(" | ")}`,
+            );
+          }
+          throw new Error("No candidate drafts were produced.");
+        }
+
+        // Deduplicate exact text matches
+        const normalizeText = (s: string) => s.trim().replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n");
+        const seenTexts = new Set<string>();
+        const candidates: DraftCandidate[] = [];
+        for (const cand of rawCandidates) {
+          const key = normalizeText(cand.after);
+          if (!key || seenTexts.has(key)) continue;
+          seenTexts.add(key);
+          candidates.push(cand);
+        }
+
+        let collapsed = false;
+        if (candidates.length === 2 && await draftsCollapsed(candidates[0]!.after, candidates[1]!.after, classify)) {
+          collapsed = true;
+          candidates.splice(1, 1);
+        }
+
+        const scanOptions = resolveStaticScanOptions(config);
+        const reviewerConfig = withCrossFamilyRole(
+          config,
+          "critic",
+          ctx,
+          [
+            ...(fork ? [fork.provider] : []),
+            ...(config.roles.writer?.provider ? [config.roles.writer.provider] : []),
+          ],
+          entry.surface,
+        );
+        const reviewerModelLabel = reviewerConfig.roles.critic?.model
+          ? `${reviewerConfig.roles.critic.provider ?? ""}/${reviewerConfig.roles.critic.model}`.replace(/^\//, "")
+          : null;
+        const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
+        const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
+        const triage = (draft: string) =>
+          classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
+        const computeAvg = (p: ReviewerPillarScores) =>
+          Number(((p.altitude + p.voice_anti_slop + p.grounding + p.concision) / 4).toFixed(1));
+
+        let ranked: DraftCandidate[] = [...candidates];
+        let eliminated: DraftCandidate[] = [];
+        let pairwiseRecord: Record<string, unknown> | null = null;
+        let preFlightRecord: Record<string, unknown> | null = null;
+        let pairwiseRationale: string | undefined;
+        let closeCall = false;
+        let repairFindings: EditorialCritiqueFinding[] = [];
+
+        const scoreSingleCandidate = async (cand: DraftCandidate) => {
+          const telemetry = analyzeProse(cand.after, scanOptions);
+          const slopTriage = await triage(cand.after);
+          const review = await runEditorialCritic({
+            ...reviewInputs,
+            draft: cand.after,
+            telemetry,
+            slopTriage,
+          });
+          cand.pillars = review.pillars;
+          cand.average = computeAvg(review.pillars);
+          cand.summary = review.summary;
+          cand.findings = review.findings;
+          return review;
+        };
+
+        if (ranked.length >= 3) {
+          // Stage 1: Independent 1-5 scoring in parallel across all candidates
+          await Promise.all(ranked.map((cand) => scoreSingleCandidate(cand)));
+          ranked.sort((x, y) => (y.average ?? 0) - (x.average ?? 0));
+
+          // Eliminate weak candidates (< 3.0) while keeping at least 2 finalists
+          const survivors: DraftCandidate[] = [];
+          for (const cand of ranked) {
+            if (survivors.length < 2 || (cand.average ?? 0) >= 3.0) {
+              survivors.push(cand);
+            } else {
+              cand.eliminated = true;
+              eliminated.push(cand);
+            }
+          }
+          ranked = survivors;
+
+          // Stage 2: Blind position-swapped pairwise tie-break on top 2 finalists
+          const topA = ranked[0]!;
+          const topB = ranked[1]!;
+          const [slopA, slopB] = await Promise.all([triage(topA.after), triage(topB.after)]);
+          const review = await runPairwiseReviewer({
+            ...reviewInputs,
+            draftA: topA.after,
+            draftB: topB.after,
+            slopTriageA: slopA,
+            slopTriageB: slopB,
+            telemetryA: analyzeProse(topA.after, scanOptions),
+            telemetryB: analyzeProse(topB.after, scanOptions),
+          });
+          topA.pillars = review.scoresA;
+          topA.average = review.averageA;
+          topB.pillars = review.scoresB;
+          topB.average = review.averageB;
+          if (review.winner === "B") {
+            ranked = [topB, topA, ...ranked.slice(2)];
+          }
+          closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
+          pairwiseRationale = review.rationale;
+          repairFindings = review.remainingDefects;
+          pairwiseRecord = {
+            winner: review.winner,
+            positionSwappedAgreement: review.positionSwappedAgreement,
+            selectedAverage: ranked[0]!.average,
+            runnerUpAverage: ranked[1]!.average,
+            selectedScores: ranked[0]!.pillars,
+            runnerUpScores: ranked[1]!.pillars,
+            rationale: review.rationale,
+            remainingDefects: review.remainingDefects,
+            reviewerModel: reviewerModelLabel,
+          };
+        } else if (ranked.length === 2) {
+          const candA = ranked[0]!;
+          const candB = ranked[1]!;
+          const [slopA, slopB] = await Promise.all([triage(candA.after), triage(candB.after)]);
+          const review = await runPairwiseReviewer({
+            ...reviewInputs,
+            draftA: candA.after,
+            draftB: candB.after,
+            slopTriageA: slopA,
+            slopTriageB: slopB,
+            telemetryA: analyzeProse(candA.after, scanOptions),
+            telemetryB: analyzeProse(candB.after, scanOptions),
+          });
+          candA.pillars = review.scoresA;
+          candA.average = review.averageA;
+          candB.pillars = review.scoresB;
+          candB.average = review.averageB;
+          // On tie, prefer the second (cold) candidate when A was history_iterative
+          const aSelected = review.winner === "A";
+          ranked = aSelected ? [candA, candB] : [candB, candA];
+          closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
+          pairwiseRationale = review.rationale;
+          repairFindings = review.remainingDefects;
+          pairwiseRecord = {
+            winner: review.winner,
+            positionSwappedAgreement: review.positionSwappedAgreement,
+            selectedAverage: ranked[0]!.average,
+            runnerUpAverage: ranked[1]!.average,
+            selectedScores: ranked[0]!.pillars,
+            runnerUpScores: ranked[1]!.pillars,
+            rationale: review.rationale,
+            remainingDefects: review.remainingDefects,
+            reviewerModel: reviewerModelLabel,
+          };
+        } else {
+          const only = ranked[0]!;
+          const review = await scoreSingleCandidate(only);
+          preFlightRecord = {
+            status: review.status,
+            average: only.average,
+            pillars: review.pillars,
+            summary: review.summary,
+            findings: review.findings,
+            reviewerModel: reviewerModelLabel,
+          };
+          if (review.status === "critique") {
+            repairFindings = review.findings;
+          }
+        }
+
+        // Targeted repair pass on Candidate #1 when grounded defects exist
+        let repairApplied = false;
+        let preRepairMarkdown: string | undefined;
+        let repairAppliedFindings: EditorialCritiqueFinding[] = [];
+        const winner = ranked[0]!;
+
+        const passageNorm = section ? winner.passage.replace(/\s+/g, " ") : undefined;
+        const actionableFindings = repairFindings
+          .filter(({ quote }) => !section || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
+          .slice(0, 2);
+        if (actionableFindings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0) {
+          const repaired = await runZeroContextWriter({
+            repoRoot,
+            docSlug: slug,
+            docConfig: entry,
+            config: writerConfig,
+            llm,
+            peerDocs,
+            allowResearchTools,
+            exec: options?.execOverride,
+            lifecycle: effectiveLifecycle,
+            targetSection: section,
+            draftBase: winner.after,
+            dryRun: true,
+            background,
+            steerPrompt: actionableFindings
+              .map(({ quote, detail, suggestion }) => [quote, detail, suggestion].filter(Boolean).join("\n"))
+              .join("\n\n"),
+          });
+          if (repaired.status === "ok") {
+            preRepairMarkdown = winner.after;
+            winner.after = repaired.after;
+            winner.passage = repaired.passage ?? repaired.after;
+            repairApplied = true;
+            repairAppliedFindings = actionableFindings;
+          }
+        }
+
+        signal?.throwIfAborted();
+        if ((await readTextIfExists(absolutePath)) !== beforeOnDisk) {
+          throw new Error(`Document changed while drafting: ${absolutePath}`);
+        }
+
+        const planContent = entry.plan
+          ? await readTextIfExists(path.resolve(repoRoot, entry.plan))
+          : null;
+        const nextTurnCount = (state?.writerTurnCount ?? 0) + 1;
+        await publishWriterDraft({
           repoRoot,
           docSlug: slug,
           docConfig: entry,
-          config: writerConfig,
-          llm,
-          peerDocs,
-          tonalCorrection,
-          allowResearchTools,
-          exec: options?.execOverride,
-        };
-        const fresh = () => runZeroContextWriter({
-          ...freshInputs,
-          lifecycle: useFreshLifecycle ? section ? "fresh_section" : "fresh_doc" : lifecycle,
-          anchored: params.anchored !== false, targetSection,
-          steerPrompt, background,
-          dryRun: true,
+          markdown: winner.after,
+          turnCount: nextTurnCount,
+          consecutiveTonalRevisions: 0,
+          planContent,
         });
-        const draftFork = async (): Promise<WriterRunResult> => {
-          const parsed = await runForkDrafter({
-            ...fork!, repoRoot, docConfig: entry, direction: steerPrompt, targetSection: section,
-          });
-          const turnCount = lifecycle === "continue" ? (state?.writerTurnCount ?? 0) + 1 : 1;
-          if (parsed.status === "needs_info") {
-            return { status: "needs_info", before, after: before, lifecycle, turnCount, gaps: parsed.gaps };
-          }
-          const after = assembleForkDraft(before, parsed.markdown, section);
-          return {
-            status: "ok", before, after, lifecycle, turnCount, gaps: parsed.gaps, passage: parsed.markdown,
-            publish: async () => {
-              const planContent = entry.plan
-                ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null;
-              await publishWriterDraft({
-                repoRoot, docSlug: slug, docConfig: entry, markdown: after, turnCount, planContent,
-                consecutiveTonalRevisions: tonalCorrection
-                  ? (state?.consecutiveTonalRevisions ?? 0) + 1
-                  : 0,
-              });
-            },
-          };
-        };
-        const [forkResult, freshResult] = await Promise.allSettled([
-          strategy === "fresh_only" ? undefined : draftFork(),
-          fresh(),
-        ]);
-        signal?.throwIfAborted();
-        const a = forkResult.status === "fulfilled" ? forkResult.value : undefined;
-        const b = freshResult.status === "fulfilled" ? freshResult.value : undefined;
-        const forkError = forkResult.status === "rejected"
-          ? (forkResult.reason instanceof Error ? forkResult.reason.message : String(forkResult.reason))
-          : undefined;
-        const freshError = freshResult.status === "rejected"
-          ? (freshResult.reason instanceof Error ? freshResult.reason.message : String(freshResult.reason))
-          : undefined;
-        let compiled = b?.status === "ok" ? b : a ?? b;
-        if (!compiled) {
-          if (forkError && freshError) {
-            throw new Error(`Both candidate drafts failed. Fork: ${forkError} | Fresh: ${freshError}`);
-          }
-          throw forkResult.status === "rejected" ? forkResult.reason
-            : freshResult.status === "rejected" ? freshResult.reason : new Error("No drafts were produced.");
-        }
-        const verdicts: string[] = [];
-        if (forkError || freshError) {
-          verdicts.push("One candidate did not complete; evaluated the remaining candidate.");
-        }
-        const scanOptions = resolveStaticScanOptions(config);
-        let collapsed = false;
-        let selectedSource: "fork" | "fresh" = b?.status === "ok" ? "fresh" : "fork";
-        let selectedPreRepair: WriterRunResult | undefined = compiled;
-        let runnerUpDraft: WriterRunResult | undefined =
-          a?.status === "ok" && b?.status === "ok" ? (compiled === a ? b : a) : undefined;
-        let winnerLabel: "fork" | "fresh" | "tie_fresh" | "single_fork" | "single_fresh" =
-          b?.status === "ok" ? "single_fresh" : "single_fork";
-        let reviewerModelLabel: string | null = null;
-        let pairwiseRecord: Record<string, unknown> | null = null;
-        let preFlightRecord: Record<string, unknown> | null = null;
-        let blindScorecardLines: string[] = [];
-        let blindScorecardDetails: Record<string, unknown> | undefined;
-        let repairApplied = false;
-        let repairDraftMarkdown: string | undefined;
-        let repairAppliedFindings: Array<{ quote?: string; detail: string; suggestion: string }> = [];
 
-        if (compiled.status === "ok") {
-          const bothDrafted = a?.status === "ok" && b?.status === "ok";
-          collapsed = bothDrafted ? await draftsCollapsed(a.after, b.after, classify) : false;
-          const pairwise = bothDrafted && !collapsed;
-          const gate = (config.review?.preFlightGate ?? (
-            lifecycle === "fresh_doc" || compiled.lifecycle === "fresh_doc" ||
-            isLeadSection(section ?? "") || bothDrafted || config.review?.classifierTriage === true
-          ));
-          if (pairwise || gate) {
-            const reviewerConfig = withCrossFamilyRole(config, "critic", ctx,
-              [
-                ...(a?.status === "ok" && (pairwise || compiled === a) && fork ? [fork.provider] : []),
-                ...(b?.status === "ok" && (pairwise || compiled === b) ? [config.roles.writer!.provider!] : []),
-              ], entry.surface);
-            reviewerModelLabel = reviewerConfig.roles.critic?.model
-              ? `${reviewerConfig.roles.critic.provider ?? ""}/${reviewerConfig.roles.critic.model}`.replace(/^\//, "")
-              : null;
-            const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
-            const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
-            const triage = (draft: string) =>
-              classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
-            let repairFindings: Array<{ quote?: string; detail: string; suggestion: string }> = [];
-            let skipRepair = false;
-
-            if (pairwise && a?.status === "ok" && b?.status === "ok") {
-              const [slopTriageA, slopTriageB] = await Promise.all([triage(a.after), triage(b.after)]);
-              const review = await runPairwiseReviewer({
-                ...reviewInputs, draftA: a.after, draftB: b.after, slopTriageA, slopTriageB,
-                telemetryA: analyzeProse(a.after, scanOptions), telemetryB: analyzeProse(b.after, scanOptions),
-              });
-              const aSelected = review.winner === "A";
-              compiled = aSelected ? a : b;
-              selectedPreRepair = compiled;
-              runnerUpDraft = aSelected ? b : a;
-              selectedSource = aSelected ? "fork" : "fresh";
-              winnerLabel = aSelected ? "fork" : review.winner === "B" ? "fresh" : "tie_fresh";
-              const selectedScores = aSelected ? review.scoresA : review.scoresB;
-              const runnerUpScores = aSelected ? review.scoresB : review.scoresA;
-              const selectedAvg = aSelected ? review.averageA : review.averageB;
-              const runnerUpAvg = aSelected ? review.averageB : review.averageA;
-              const closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
-
-              pairwiseRecord = {
-                winner: review.winner,
-                positionSwappedAgreement: review.positionSwappedAgreement,
-                selectedAverage: selectedAvg,
-                runnerUpAverage: runnerUpAvg,
-                selectedScores,
-                runnerUpScores,
-                scoresA: review.scoresA,
-                scoresB: review.scoresB,
-                averageA: review.averageA,
-                averageB: review.averageB,
-                rationale: review.rationale,
-                remainingDefects: review.remainingDefects,
-                reviewerModel: reviewerModelLabel,
-              };
-              verdicts.push(
-                `Blind pairwise review: Selected ${selectedAvg.toFixed(1)}/5 vs Runner-up ${runnerUpAvg.toFixed(1)}/5.`,
-              );
-              blindScorecardLines = [
-                `Review: Selected ${selectedAvg.toFixed(1)}/5 vs Runner-up ${runnerUpAvg.toFixed(1)}/5 (${review.winner === "tie" ? "tie" : review.positionSwappedAgreement ? "position-swap agreement" : "mild edge"}).`,
-                `Pillars (Selected vs Runner-up): altitude ${selectedScores.altitude} vs ${runnerUpScores.altitude} | voice ${selectedScores.voice_anti_slop} vs ${runnerUpScores.voice_anti_slop} | grounding ${selectedScores.grounding} vs ${runnerUpScores.grounding} | concision ${selectedScores.concision} vs ${runnerUpScores.concision}`,
-                `Rationale: ${review.rationale}`,
-                ...(closeCall
-                  ? ["Close call: candidates scored closely. Consider mentioning the tradeoff or comparing selected.md and runner-up.md."]
-                  : []),
-              ];
-              blindScorecardDetails = {
-                mode: "pairwise",
-                selectedAverage: selectedAvg,
-                runnerUpAverage: runnerUpAvg,
-                selectedScores,
-                runnerUpScores,
-                closeCall,
-                rationale: review.rationale,
-              };
-              repairFindings = review.remainingDefects;
-            } else if (gate) {
-              const telemetry = analyzeProse(compiled.after, scanOptions);
-              const slopTriage = await triage(compiled.after);
-              skipRepair = !bothDrafted && lifecycle === "continue" && compiled.lifecycle === "continue" &&
-                Boolean(slopTriage) && Object.values(slopTriage!.scores).every((score) => score < 0.25) &&
-                telemetry.advisoryFlags.length === 0 &&
-                (await runStaticScan(repoRoot, entry.target, scanOptions, compiled.after)).lintIssues.length === 0;
-              const review = await runEditorialCritic({
-                ...reviewInputs, draft: compiled.after, telemetry, slopTriage,
-              });
-              const avg = Number(
-                (
-                  (review.pillars.altitude +
-                    review.pillars.voice_anti_slop +
-                    review.pillars.grounding +
-                    review.pillars.concision) /
-                  4
-                ).toFixed(1),
-              );
-              preFlightRecord = {
-                status: review.status,
-                average: avg,
-                pillars: review.pillars,
-                summary: review.summary,
-                findings: review.findings,
-                reviewerModel: reviewerModelLabel,
-              };
-              verdicts.push(`Pre-flight review: ${avg.toFixed(1)}/5 (${review.status}).`);
-              blindScorecardLines = [
-                `Review: ${avg.toFixed(1)}/5 (${review.status}) | altitude ${review.pillars.altitude} | voice ${review.pillars.voice_anti_slop} | grounding ${review.pillars.grounding} | concision ${review.pillars.concision}`,
-                `Summary: ${review.summary}`,
-              ];
-              blindScorecardDetails = {
-                mode: "single",
-                status: review.status,
-                average: avg,
-                pillars: review.pillars,
-                summary: review.summary,
-              };
-              if (review.status === "critique") {
-                repairFindings = review.findings;
-              }
-            }
-
-            const passage = section ? compiled.passage?.replace(/\s+/g, " ") : undefined;
-            const findings = repairFindings.filter(({ quote }) =>
-              !section || (quote && passage?.includes(quote.replace(/\s+/g, " "))),
-            ).slice(0, 2);
-            if (!skipRepair && findings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0) {
-              const repaired = await runZeroContextWriter({
-                ...freshInputs, lifecycle: section ? "fresh_section" : "fresh_doc",
-                targetSection: section, draftBase: compiled.after, dryRun: true,
-                background,
-                steerPrompt: findings.map(({ quote, detail, suggestion }) =>
-                  [quote, detail, suggestion].filter(Boolean).join("\n"),
-                ).join("\n\n"),
-              });
-              if (repaired.status === "ok") {
-                compiled = repaired;
-                repairApplied = true;
-                repairDraftMarkdown = repaired.after;
-                repairAppliedFindings = findings;
-                verdicts.push("Applied one targeted repair.");
-                blindScorecardLines.push(
-                  `Repairs applied: ${findings.length} (${findings.map((f) => f.detail).join("; ")})`,
-                );
-              } else {
-                verdicts.push("Repair needs information.");
-              }
-            }
-          }
-          signal?.throwIfAborted();
-          if ((await readTextIfExists(absolutePath)) !== beforeOnDisk) {
-            throw new Error(`Document changed while drafting: ${absolutePath}`);
-          }
-          await compiled.publish!();
-        }
-
-        const workspace = await describeWorkspace(repoRoot);
-        if (compiled.status === "needs_info") {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(compiled.gaps, null, 2)}`,
-              },
-            ],
-            details: { status: "needs_info", absolutePath, gaps: compiled.gaps },
-          };
-        }
-
-        const postScan = await runStaticScan(
-          repoRoot,
-          entry.target,
-          scanOptions,
-        );
+        const postScan = await runStaticScan(repoRoot, entry.target, scanOptions);
         await saveScanSnapshot(repoRoot, slug, postScan);
         const latestState = await loadState(repoRoot);
         if (latestState.docs[slug]) {
@@ -2051,8 +2183,9 @@ export function registerProserPiExtension(
           await saveState(repoRoot, latestState);
         }
 
+        // Persist blind ranked candidate files + provenance-complete review.json
         let runDirRel: string | undefined;
-        const savedCandidateFiles: string[] = [];
+        const savedFiles: string[] = [];
         try {
           const runsParent = path.join(repoRoot, ".proser", "runs", slugifyDoc(entry.target));
           await mkdir(runsParent, { recursive: true });
@@ -2060,90 +2193,128 @@ export function registerProserPiExtension(
           const runAbs = await mkdtemp(path.join(runsParent, `${stamp}-`));
           runDirRel = path.relative(repoRoot, runAbs).split(path.sep).join("/");
           const writes: Array<Promise<void>> = [];
-          if (selectedPreRepair?.status === "ok") {
-            writes.push(writeFileAtomic(path.join(runAbs, "selected.md"), selectedPreRepair.after));
-            savedCandidateFiles.push("selected.md");
+
+          ranked.forEach((cand, idx) => {
+            const filename = `candidate-${idx + 1}.md`;
+            savedFiles.push(filename);
+            writes.push(writeFileAtomic(path.join(runAbs, filename), cand.after));
+          });
+          if (repairApplied && preRepairMarkdown !== undefined) {
+            writes.push(writeFileAtomic(path.join(runAbs, "candidate-1-pre-repair.md"), preRepairMarkdown));
           }
-          if (runnerUpDraft?.status === "ok" && !collapsed) {
-            writes.push(writeFileAtomic(path.join(runAbs, "runner-up.md"), runnerUpDraft.after));
-            savedCandidateFiles.push("runner-up.md");
-          }
-          if (repairApplied && repairDraftMarkdown !== undefined) {
-            writes.push(writeFileAtomic(path.join(runAbs, "repaired.md"), repairDraftMarkdown));
-            savedCandidateFiles.push("repaired.md");
-          }
-          const writerModelLabel = config.roles.writer?.model
-            ? `${config.roles.writer.provider ?? ""}/${config.roles.writer.model}`.replace(/^\//, "")
-            : null;
-          const forkModelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
+
           const reviewPayload = {
             timestamp: new Date().toISOString(),
             target: entry.target,
-            strategy,
-            lifecycle: compiled.lifecycle,
             section: section ?? null,
-            winner: winnerLabel,
+            explore,
             collapsed,
-            sources: {
-              selected: selectedSource,
-              runnerUp: runnerUpDraft?.status === "ok" && !collapsed
-                ? (selectedSource === "fork" ? "fresh" : "fork")
-                : null,
-            },
-            fork: a
-              ? {
-                  status: a.status,
-                  model: forkModelLabel,
-                  file: a.status === "ok"
-                    ? (selectedSource === "fork" ? "selected.md" : !collapsed ? "runner-up.md" : "selected.md")
-                    : null,
-                  wordCount: a.status === "ok" ? analyzeProse(a.after, scanOptions).wordCount : 0,
-                }
-              : forkError
-                ? { status: "error", model: forkModelLabel, error: forkError }
-                : null,
-            fresh: b
-              ? {
-                  status: b.status,
-                  model: writerModelLabel,
-                  file: b.status === "ok"
-                    ? (selectedSource === "fresh" ? "selected.md" : !collapsed ? "runner-up.md" : "selected.md")
-                    : null,
-                  wordCount: b.status === "ok" ? analyzeProse(b.after, scanOptions).wordCount : 0,
-                }
-              : freshError
-                ? { status: "error", model: writerModelLabel, error: freshError }
-                : null,
+            candidateCount: candidates.length,
+            ranked: ranked.map((cand, idx) => ({
+              rank: idx + 1,
+              applied: idx === 0,
+              file: `candidate-${idx + 1}.md`,
+              source: cand.source,
+              model: cand.model,
+              angle: cand.angle,
+              average: cand.average ?? null,
+              pillars: cand.pillars ?? null,
+              summary: cand.summary ?? null,
+              wordCount: analyzeProse(cand.after, scanOptions).wordCount,
+            })),
+            eliminated: eliminated.map((cand) => ({
+              source: cand.source,
+              model: cand.model,
+              angle: cand.angle,
+              average: cand.average ?? null,
+              pillars: cand.pillars ?? null,
+              summary: cand.summary ?? null,
+              wordCount: analyzeProse(cand.after, scanOptions).wordCount,
+            })),
+            generationErrors,
             pairwise: pairwiseRecord,
             preFlight: preFlightRecord,
             repair: {
               applied: repairApplied,
-              file: repairApplied ? "repaired.md" : null,
+              preRepairFile: repairApplied ? "candidate-1-pre-repair.md" : null,
               findingsApplied: repairAppliedFindings,
             },
             postScan: {
               lintIssues: postScan.lintIssues,
             },
           };
-          writes.push(writeFileAtomic(path.join(runAbs, "review.json"), `${JSON.stringify(reviewPayload, null, 2)}\n`));
+          writes.push(
+            writeFileAtomic(path.join(runAbs, "review.json"), `${JSON.stringify(reviewPayload, null, 2)}\n`),
+          );
           await Promise.all(writes);
         } catch {
           runDirRel = undefined;
         }
 
-        const verdict = verdicts.join(" ");
-        const summary = [
-          `${workspace} Updated ${absolutePath} (lifecycle=${compiled.lifecycle}, writerTurnCount=${compiled.turnCount}).`,
-          ...blindScorecardLines,
+        // Format blind inline previews for the top N (up to 3) ranked candidates
+        const MAX_INLINE_CANDIDATES = 3;
+        const MAX_PREVIEW_CHARS = 1200;
+        const formatPreview = (text: string, relFile: string) => {
+          const trimmed = text.trim();
+          if (trimmed.length <= MAX_PREVIEW_CHARS) return trimmed;
+          return `${trimmed.slice(0, MAX_PREVIEW_CHARS).trimEnd()}\n... [truncated - read ${relFile} for full text]`;
+        };
+        const formatPillars = (p?: ReviewerPillarScores) =>
+          p
+            ? `altitude ${p.altitude} | voice ${p.voice_anti_slop} | grounding ${p.grounding} | concision ${p.concision}`
+            : "unscored";
+
+        const headerLines: string[] = [
+          `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length}${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`,
+        ];
+        if (ranked.length >= 2 && pairwiseRationale) {
+          headerLines.push(
+            `Comparison: Candidate 1 (${(ranked[0]!.average ?? 0).toFixed(1)}/5) vs Candidate 2 (${(ranked[1]!.average ?? 0).toFixed(1)}/5)${closeCall ? " [close call]" : ""}.`,
+            `Rationale: ${pairwiseRationale}`,
+          );
+        } else if (ranked[0]!.summary) {
+          headerLines.push(
+            `Review: ${(ranked[0]!.average ?? 0).toFixed(1)}/5 (${formatPillars(ranked[0]!.pillars)})`,
+            `Summary: ${ranked[0]!.summary}`,
+          );
+        }
+        if (repairApplied) {
+          headerLines.push(
+            `Repairs applied to Candidate 1: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
+          );
+        }
+        headerLines.push(
           postScan.lintIssues.length > 0
             ? `Static scan: ${postScan.lintIssues.length} issue(s).`
             : "Static scan: 0 issues.",
-          ...(runDirRel
-            ? [`Run artifacts: ${runDirRel}${savedCandidateFiles.length > 0 ? ` (${savedCandidateFiles.join(", ")})` : ""}`]
-            : []),
-        ]
-          .filter(Boolean)
-          .join("\n");
+        );
+        if (runDirRel) {
+          headerLines.push(
+            `Run directory: ${runDirRel} (use select_draft to switch to another candidate)`,
+          );
+        }
+
+        const shownCandidates = ranked.slice(0, MAX_INLINE_CANDIDATES);
+        const candidateBlocks = shownCandidates.map((cand, idx) => {
+          const rank = idx + 1;
+          const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
+          const previewSource = section ? cand.passage : cand.after;
+          const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
+          return [
+            `#### Candidate ${rank}${rank === 1 ? " [applied]" : ""} - ${scoreLabel} (${formatPillars(cand.pillars)})`,
+            `Angle: ${cand.angle}`,
+            `File: ${relFile}`,
+            formatPreview(previewSource, relFile),
+          ].join("\n");
+        });
+
+        const summary = [
+          ...headerLines,
+          "",
+          "### Top ranked candidates",
+          "",
+          candidateBlocks.join("\n\n"),
+        ].join("\n");
 
         return {
           content: [{ type: "text", text: summary }],
@@ -2151,12 +2322,20 @@ export function registerProserPiExtension(
             status: "ok",
             target: entry.target,
             absolutePath,
-            verdict,
-            ...(blindScorecardDetails ? { review: blindScorecardDetails } : {}),
-            lifecycle: compiled.lifecycle,
-            turnCount: compiled.turnCount,
+            appliedCandidate: 1,
+            candidates: shownCandidates.map((cand, idx) => ({
+              rank: idx + 1,
+              applied: idx === 0,
+              angle: cand.angle,
+              average: cand.average ?? null,
+              pillars: cand.pillars ?? null,
+              file: runDirRel ? `${runDirRel}/candidate-${idx + 1}.md` : null,
+            })),
+            closeCall,
+            ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
+            turnCount: nextTurnCount,
             lintIssues: postScan.lintIssues,
-            gaps: compiled.gaps,
+            gaps: collectedGaps,
             ...(runDirRel ? { runDir: runDirRel } : {}),
           },
         };
@@ -2165,78 +2344,190 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "draft_variants",
-    label: "Draft Passage Variants",
-    description: "Compare three short drafts of the opening or one H2. Saves the candidates for inspection.",
+    name: "select_draft",
+    label: "Select Draft Candidate",
+    description:
+      "Apply another ranked candidate from a previous draft_doc run (for example Candidate 2 or 3) to the target document.",
     parameters: {
       type: "object",
       properties: {
-        doc: { type: "string", description: "Repo-relative document path or slug." },
-        target_section: { type: "string", description: "H2 heading or __lead__ for the opening." },
-        steer_prompt: { type: "string", description: "Agreed editorial direction for the passage." },
+        doc: {
+          type: "string",
+          description: "Repo-relative markdown path or doc slug (required unless a focus doc is pinned).",
+        },
+        run_dir: {
+          type: "string",
+          description: "Repo-relative run directory returned by draft_doc (e.g. .proser/runs/readme/...).",
+        },
+        candidate: {
+          type: "integer",
+          minimum: 1,
+          description: "1-based candidate rank to apply (e.g. 2 for candidate-2.md).",
+        },
+        reason: {
+          type: "string",
+          description: "Optional brief note explaining why this candidate was preferred over Candidate 1.",
+        },
       },
-      required: ["steer_prompt"],
+      required: ["run_dir", "candidate"],
     },
-    async execute(_id, params, signal, _upd, ctx) {
-      const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
+    async execute(_id, params, _signal, _upd, ctx) {
+      const target = await resolveTargetDoc(
+        ctx,
+        typeof params.doc === "string" ? params.doc : undefined,
+      );
       if (!target.ok) {
-        return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
+        return {
+          content: [{ type: "text", text: target.message }],
+          details: { error: "missing_doc", availableDocs: target.availableDocs },
+        };
       }
-      const fork = getFork(ctx, signal);
-      if (!fork) {
-        return { content: [{ type: "text", text: "Draft variants require a live Curator request." }],
-          details: { error: "missing_fork_context" } };
-      }
-      const { repoRoot, slug, entry } = target;
-      const section = typeof params.target_section === "string" ? params.target_section : "__lead__";
-      const current = (await readTextIfExists(path.resolve(repoRoot, entry.target))) ?? "";
-      if (!isLeadSection(section) && !extractSectionContext(current, section).found) {
-        return { content: [{ type: "text", text: `Section "${section}" was not found in ${entry.target}.` }],
-          details: { error: "missing_section" } };
-      }
-      const config = withCrossFamilyRole(target.config, "writer", ctx, fork.provider, entry.surface);
-      const steer = (lens: string) => [
-        String(params.steer_prompt ?? ""),
-        `Draft only ${isLeadSection(section) ? "the opening" : `the H2 section "${section}"`} in about 100–250 words.`,
-        lens,
-      ].join("\n\n");
-      const fresh = (lens: string) => runZeroContextWriter({
-        repoRoot, docSlug: slug, docConfig: entry, config,
-        lifecycle: "fresh_section", targetSection: section, dryRun: true,
-        steerPrompt: steer(lens), llm: getLlm(ctx),
-      });
-      const [direct, tension, artifact] = await Promise.all([
-        runForkDrafter({
-          ...fork, repoRoot, docConfig: entry, targetSection: section,
-          direction: steer("Direct definition. Define the subject in the opening sentence."),
-        }),
-        fresh("Stack tension. Open with the practical engineering tension the subject resolves."),
-        fresh("Artifact first. Open with the concrete artifact or result the reader will use."),
-      ]);
-      signal?.throwIfAborted();
-      if (direct.status !== "ok" || tension.status !== "ok" || artifact.status !== "ok") {
-        const gaps = [...direct.gaps, ...tension.gaps, ...artifact.gaps];
-        return { content: [{ type: "text", text: "The passage variants need more editorial information." }],
-          details: { status: "needs_info", gaps } };
+      const { repoRoot, slug, entry, config } = target;
+      const runDirArg = String(params.run_dir ?? "").trim();
+      const candidateNum = Number(params.candidate);
+      const reason = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined;
+
+      if (!runDirArg || !Number.isInteger(candidateNum) || candidateNum < 1) {
+        return {
+          content: [{ type: "text", text: "Provide a valid run_dir and positive integer candidate number." }],
+          details: { error: "invalid_arguments" },
+        };
       }
 
-      const parent = path.join(repoRoot, ".proser", "variants", slugifyDoc(entry.target));
-      await mkdir(parent, { recursive: true });
-      const outputDir = await mkdtemp(path.join(parent, "bake-off-"));
-      const options = resolveStaticScanOptions(config);
-      const variants = await Promise.all([
-        { lens: "direct_definition", markdown: direct.markdown },
-        { lens: "stack_tension", markdown: tension.passage ?? tension.after },
-        { lens: "artifact_first", markdown: artifact.passage ?? artifact.after },
-      ].map(async ({ lens, markdown }) => {
-        const absolutePath = path.join(outputDir, `${lens}.md`);
-        await writeFileAtomic(absolutePath, `${markdown}\n`);
-        return { lens, absolutePath, excerpt: markdown.slice(0, 400), telemetry: analyzeProse(markdown, options) };
-      }));
-      const text = variants.map(({ lens, absolutePath, excerpt, telemetry }) =>
-        `${lens} (${telemetry.wordCount} words, ${telemetry.advisoryFlags.length} advisory flags)\n${excerpt}\n${absolutePath}`,
-      ).join("\n\n");
-      return { content: [{ type: "text", text }], details: { status: "ok", variants } };
+      const runsRoot = path.resolve(repoRoot, ".proser", "runs");
+      const runAbs = path.resolve(repoRoot, runDirArg);
+      const relToRuns = path.relative(runsRoot, runAbs);
+      if (!relToRuns || relToRuns === ".." || relToRuns.startsWith(`..${path.sep}`) || path.isAbsolute(relToRuns)) {
+        return {
+          content: [{ type: "text", text: "run_dir must be inside .proser/runs/." }],
+          details: { error: "invalid_run_dir" },
+        };
+      }
+
+      const candidateFile = path.join(runAbs, `candidate-${candidateNum}.md`);
+      const realRunsRoot = await realpath(runsRoot).catch(() => runsRoot);
+      const realCandidate = await realpath(candidateFile).catch(() => null);
+      if (!realCandidate || !realCandidate.startsWith(`${realRunsRoot}${path.sep}`)) {
+        return {
+          content: [{ type: "text", text: `Candidate ${candidateNum} was not found in ${runDirArg}.` }],
+          details: { error: "missing_candidate" },
+        };
+      }
+
+      const markdown = await readTextIfExists(realCandidate);
+      if (markdown === null) {
+        return {
+          content: [{ type: "text", text: `Candidate ${candidateNum} could not be read from ${runDirArg}.` }],
+          details: { error: "missing_candidate" },
+        };
+      }
+
+      return withDocLock(repoRoot, slug, async () => {
+        const state = (await loadState(repoRoot)).docs[slug];
+        const planContent = entry.plan
+          ? await readTextIfExists(path.resolve(repoRoot, entry.plan))
+          : null;
+        await publishWriterDraft({
+          repoRoot,
+          docSlug: slug,
+          docConfig: entry,
+          markdown,
+          turnCount: state?.writerTurnCount ?? 1,
+          consecutiveTonalRevisions: 0,
+          planContent,
+        });
+
+        const scanOptions = resolveStaticScanOptions(config);
+        const postScan = await runStaticScan(repoRoot, entry.target, scanOptions);
+        await saveScanSnapshot(repoRoot, slug, postScan);
+        const latestState = await loadState(repoRoot);
+        if (latestState.docs[slug]) {
+          latestState.docs[slug].lastReviewFlags = Array.from(
+            new Set(postScan.lintIssues.map((i) => `lint:${i.kind}`)),
+          );
+          await saveState(repoRoot, latestState);
+        }
+
+        // Record override in review.json + coach-log.jsonl
+        const reviewPath = path.join(runAbs, "review.json");
+        try {
+          const existingRaw = await readTextIfExists(reviewPath);
+          if (existingRaw) {
+            const parsed = JSON.parse(existingRaw) as Record<string, unknown>;
+            parsed.selectedOverride = {
+              candidate: candidateNum,
+              reason: reason ?? null,
+              timestamp: new Date().toISOString(),
+            };
+            await writeFileAtomic(reviewPath, `${JSON.stringify(parsed, null, 2)}\n`);
+          }
+        } catch {
+          // Best-effort metadata update
+        }
+
+        try {
+          await mkdir(path.join(repoRoot, ".proser"), { recursive: true });
+          await appendFile(
+            path.join(repoRoot, ".proser", "coach-log.jsonl"),
+            `${JSON.stringify({
+              timestamp: new Date().toISOString(),
+              trigger: "candidate_selection",
+              doc: entry.target,
+              surface: entry.surface,
+              runDir: path.relative(repoRoot, runAbs).split(path.sep).join("/"),
+              selectedCandidate: candidateNum,
+              reason: reason ?? null,
+            })}\n`,
+            "utf8",
+          );
+        } catch {
+          // Best-effort log
+        }
+
+        const coachEnabled =
+          alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
+        if (coachEnabled && reason) {
+          trackBackgroundObservation(
+            observeUserCritique({
+              repoRoot,
+              userMessage: `Preferred Candidate ${candidateNum} over Candidate 1: ${reason}`,
+              priorDraftExcerpt: markdown.slice(0, 2_400),
+              brief: planContent ?? undefined,
+              surface: entry.surface,
+              docPath: entry.target,
+              config,
+              llm: getLlm(ctx),
+              ctx,
+            }),
+            "alignment coach (candidate selection)",
+          );
+        }
+
+        const workspace = await describeWorkspace(repoRoot);
+        const absolutePath = path.resolve(repoRoot, entry.target);
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `${workspace} Applied Candidate ${candidateNum} from ${runDirArg} to ${absolutePath}.`,
+                ...(reason ? [`Reason: ${reason}`] : []),
+                postScan.lintIssues.length > 0
+                  ? `Static scan: ${postScan.lintIssues.length} issue(s).`
+                  : "Static scan: 0 issues.",
+              ].join("\n"),
+            },
+          ],
+          details: {
+            status: "ok",
+            target: entry.target,
+            absolutePath,
+            selectedCandidate: candidateNum,
+            runDir: path.relative(repoRoot, runAbs).split(path.sep).join("/"),
+            lintIssues: postScan.lintIssues,
+          },
+        };
+      });
     },
   });
 

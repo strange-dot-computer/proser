@@ -204,6 +204,49 @@ export const SUBMIT_EVAL_PAIRWISE_TOOL: LlmToolDefinition = {
   },
 };
 
+export const SUBMIT_DRAFT_OPTIONS_TOOL: LlmToolDefinition = {
+  name: "submit_draft_options",
+  description:
+    "Submit 2 to 3 deliberately contrasting Markdown draft options (with a 1-sentence angle summary for each) and end the drafting pass.",
+  parameters: {
+    type: "object",
+    properties: {
+      options: {
+        type: "array",
+        minItems: 1,
+        maxItems: 4,
+        items: {
+          type: "object",
+          properties: {
+            angle: {
+              type: "string",
+              description: "One concise sentence describing how this option frames or structures the material.",
+            },
+            markdown: {
+              type: "string",
+              description: "The complete Markdown draft for this option (full document or target section only).",
+            },
+          },
+          required: ["angle", "markdown"],
+        },
+      },
+      gaps: {
+        type: "array",
+        description: "Optional blocking factual gaps if drafting cannot proceed cleanly.",
+        items: {
+          type: "object",
+          properties: {
+            question: { type: "string" },
+            reason: { type: "string" },
+          },
+          required: ["question", "reason"],
+        },
+      },
+    },
+    required: ["options"],
+  },
+};
+
 export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
   name: "submit_alignment",
   description:

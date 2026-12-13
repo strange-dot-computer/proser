@@ -207,7 +207,7 @@ describe("Proser interactive Pi extension", () => {
     const beforeHandlers = h.handlers.get("before_agent_start") ?? [];
     expect(beforeHandlers.length).toBeGreaterThan(0);
     const beforeOut = await beforeHandlers[0]({ systemPrompt: "CODING AGENT PROMPT" }, ctx);
-    expect(beforeOut.systemPrompt).toContain("Editorial Curator");
+    expect(beforeOut.systemPrompt).toContain("editorial agent");
     expect(beforeOut.systemPrompt).toContain("PI_TASTE_TOKEN");
     expect(beforeOut.systemPrompt).toContain("Do NOT call `draft_doc`");
     expect(beforeOut.systemPrompt).not.toContain("CODING AGENT PROMPT");
@@ -291,7 +291,11 @@ describe("Proser interactive Pi extension", () => {
     expect(prefix).toHaveLength(2);
     expect(h.entries).toEqual([]);
     expect(requests.map((req) => req.role)).toEqual(["writer", "critic", "writer"]);
-    expect((requests[0].tools ?? []).map((t) => t.name)).toEqual(["read_doc", "investigate_code"]);
+    expect((requests[0].tools ?? []).map((t) => t.name)).toEqual([
+      "read_doc",
+      "investigate_code",
+      "submit_draft_options",
+    ]);
     expect(requests[1].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
     expect(JSON.stringify(requests[1])).not.toContain("INITIAL_STEER_TOKEN");
     const repair = JSON.stringify(requests[2]);
@@ -404,56 +408,202 @@ describe("Proser interactive Pi extension", () => {
     expect(calls.filter((c) => c.role === "critic")).toHaveLength(2);
   });
 
-  it("saves one Fork and two fresh opening variants without publishing a draft", async () => {
+  it("generates multi-option contrasting candidates, scores and drops weak ones, truncates long previews inline, and switches via select_draft", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();
     const target = path.join(repo, "README.md");
     const original = "# Demo\n\nOld opening.\n\n## Install\n\nKeep this exact section.\n";
     await writeFile(target, original);
-    const frozenState = await loadState(repo);
     const model = { id: "curator", provider: "openai-codex", api: "openai-responses" as const };
-    const freshRequests: LlmRequest[] = [];
+
+    const longBody = `${"Concrete CLI workflow detail. ".repeat(60)}\n`;
+    const optionStrong = `# Demo\n\nWorkflow-first opening.\n\n${longBody}`;
+    const optionRunnerUp = "# Demo\n\nArchitecture-first opening.\n\nCompact body.\n";
+    const optionWeak = "# Demo\n\nIn today's fast-paced world of modern software.\n";
+
     registerProserPiExtension(h.fakePi, {
       defaultDoc: "README.md",
       llmOverride: {
         async complete(req) {
-          freshRequests.push(req);
-          const text = req.messages[0].content.includes("Stack tension.")
-            ? "Tension opening." : "Artifact opening.";
-          return { text, toolCalls: [], stopReason: "stop" };
+          if (req.role === "writer") {
+            const hasMultiTool = (req.tools ?? []).some((t) => t.name === "submit_draft_options");
+            if (hasMultiTool) {
+              return {
+                text: "",
+                toolCalls: [{
+                  id: "multi-1",
+                  name: "submit_draft_options",
+                  arguments: {
+                    options: [
+                      { angle: "Workflow-first hook", markdown: optionStrong },
+                      { angle: "Architecture-first hook", markdown: optionRunnerUp },
+                      { angle: "Generic preamble", markdown: optionWeak },
+                    ],
+                  },
+                }],
+                stopReason: "toolUse",
+              };
+            }
+            return { text: "# Demo\n\nIterative clean take.\n", toolCalls: [], stopReason: "stop" };
+          }
+          // Critic: handle both single-draft scoring (submit_review) and top-2 pairwise tie-break (submit_pairwise_review)
+          const toolName = (req.tools ?? [])[0]?.name;
+          const prompt = req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+          if (toolName === "submit_review") {
+            if (prompt.includes("Workflow-first opening")) {
+              return {
+                text: "",
+                toolCalls: [{
+                  id: "r1",
+                  name: "submit_review",
+                  arguments: {
+                    status: "pass",
+                    pillars: { altitude: 5, voice_anti_slop: 4, grounding: 5, concision: 4 },
+                    summary: "Strong workflow-first opening.",
+                    findings: [],
+                  },
+                }],
+                stopReason: "toolUse",
+              };
+            }
+            if (prompt.includes("Architecture-first opening")) {
+              return {
+                text: "",
+                toolCalls: [{
+                  id: "r2",
+                  name: "submit_review",
+                  arguments: {
+                    status: "pass",
+                    pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                    summary: "Clear architecture framing.",
+                    findings: [],
+                  },
+                }],
+                stopReason: "toolUse",
+              };
+            }
+            if (prompt.includes("fast-paced world")) {
+              return {
+                text: "",
+                toolCalls: [{
+                  id: "r3",
+                  name: "submit_review",
+                  arguments: {
+                    status: "critique",
+                    pillars: { altitude: 2, voice_anti_slop: 1, grounding: 2, concision: 2 },
+                    summary: "Generic throat-clearing.",
+                    findings: [{
+                      category: "voice",
+                      pillar: "voice_anti_slop",
+                      quote: "In today's fast-paced world of modern software.",
+                      detail: "Generic throat-clearing opener.",
+                      suggestion: "Lead directly with what the tool does.",
+                    }],
+                  },
+                }],
+                stopReason: "toolUse",
+              };
+            }
+            return {
+              text: "",
+              toolCalls: [{
+                id: "r4",
+                name: "submit_review",
+                arguments: {
+                  status: "pass",
+                  pillars: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
+                  summary: "Solid baseline.",
+                  findings: [],
+                },
+              }],
+              stopReason: "toolUse",
+            };
+          }
+          // Pairwise review on top 2 finalists (Workflow-first vs Architecture-first)
+          const aIsWorkflow = prompt.indexOf("Workflow-first opening") < prompt.indexOf("Architecture-first opening");
+          return {
+            text: "",
+            toolCalls: [{
+              id: "pw",
+              name: "submit_pairwise_review",
+              arguments: {
+                winner: aIsWorkflow ? "A" : "B",
+                scoresA: aIsWorkflow
+                  ? { altitude: 5, voice_anti_slop: 4, grounding: 5, concision: 4 }
+                  : { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                scoresB: aIsWorkflow
+                  ? { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 }
+                  : { altitude: 5, voice_anti_slop: 4, grounding: 5, concision: 4 },
+                rationale: "Workflow-first lands the reader's task faster.",
+                remainingDefects: [],
+              },
+            }],
+            stopReason: "toolUse",
+          };
         },
       },
     });
     const ctx = {
-      ...h.makeCtx(repo), model, getSystemPrompt: () => "Curator",
+      ...h.makeCtx(repo),
+      model,
+      getSystemPrompt: () => "Editorial agent",
       modelRegistry: {
         find: () => undefined,
-        streamSimple: (_model: unknown, context: Context) => ({
-          result: async () => {
-            expect(context.messages.at(-1)?.content).toContain("Direct definition.");
-            return { stopReason: "stop", content: [{ type: "text", text: "Direct opening." }] };
-          },
+        streamSimple: () => ({
+          result: async () => ({
+            stopReason: "stop" as const,
+            content: [{ type: "text" as const, text: "# Demo\n\nContext draft." }],
+          }),
         }),
       },
     };
     await h.handlers.get("context_with_system")![0]({
-      messages: [{ role: "user", content: "Try three openings.", timestamp: 1 }],
+      messages: [{ role: "user", content: "Explore angles for README.", timestamp: 1 }],
     }, ctx);
-    const result = await h.tools.get("draft_variants").execute("variants", {
-      target_section: "__lead__", steer_prompt: "Introduce the CLI.",
-    }, undefined, undefined, ctx);
-    expect(freshRequests).toHaveLength(2);
-    expect(result.details.variants.map(({ lens }: { lens: string }) => lens)).toEqual([
-      "direct_definition", "stack_tension", "artifact_first",
-    ]);
-    expect(await Promise.all(result.details.variants.map(({ absolutePath }: { absolutePath: string }) =>
-      readFile(absolutePath, "utf8"),
-    ))).toEqual(["Direct opening.\n", "Tension opening.\n", "Artifact opening.\n"]);
-    expect(result.details.variants[0].absolutePath).toContain(path.join(repo, ".proser", "variants", "readme"));
-    expect(result.details.variants[0].telemetry.wordCount).toBe(2);
-    expect(await readFile(target, "utf8")).toBe(original);
-    expect(await loadState(repo)).toEqual(frozenState);
-    expect(await readdir(path.join(repo, ".proser", "sessions"))).toEqual([]);
+
+    expect(h.tools.has("draft_variants")).toBe(false);
+    expect(h.tools.has("select_draft")).toBe(true);
+
+    const result = await h.tools.get("draft_doc").execute(
+      "explore-run",
+      { direction: "Introduce the CLI.", explore: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const reply = result.content[0].text;
+    // Candidate 1 applied, top 3 inline previews shown, weak generic option dropped, long Candidate 1 truncated cleanly
+    expect(reply).toContain("applied Candidate 1");
+    expect(reply).toContain("1 weaker option(s) dropped");
+    expect(reply).toContain("#### Candidate 1 [applied] - 4.5/5");
+    expect(reply).toContain("Workflow-first opening.");
+    expect(reply).toContain("truncated - read");
+    expect(reply).toContain("#### Candidate 2 - 4.0/5");
+    expect(reply).toContain("Architecture-first opening.");
+    expect(reply).not.toContain("fast-paced world");
+    expect(reply).not.toMatch(/\bfork\b/i);
+    expect(await readFile(target, "utf8")).toContain("Workflow-first opening.");
+
+    // Switch to Candidate 2 via select_draft
+    const switched = await h.tools.get("select_draft").execute(
+      "sel-2",
+      { doc: "README.md", run_dir: result.details.runDir, candidate: 2, reason: "Prefer architecture hook" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(switched.details.status).toBe("ok");
+    expect(switched.details.selectedCandidate).toBe(2);
+    expect(await readFile(target, "utf8")).toContain("Architecture-first opening.");
+
+    const reviewJson = JSON.parse(
+      await readFile(path.join(repo, result.details.runDir, "review.json"), "utf8"),
+    );
+    expect(reviewJson.selectedOverride).toMatchObject({
+      candidate: 2,
+      reason: "Prefer architecture hook",
+    });
+    expect(reviewJson.eliminated).toHaveLength(1);
   });
 
   it("starts workspace-wide with no upfront doc, discovers all docs via list_docs, and coordinates multi-doc Writer sessions independently", async () => {
@@ -928,7 +1078,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(writer.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
     expect(writer.content[0].text).toContain(path.join(worktreeDir, "README.md"));
-    expect(writer.content[0].text).not.toContain("Updated in worktree.");
+    expect(writer.content[0].text).toContain("Candidate 1 [applied]");
 
     expect(await readFile(path.join(worktreeDir, "README.md"), "utf8")).toContain(
       "Updated in worktree.",
@@ -1317,7 +1467,7 @@ describe("Proser interactive Pi extension", () => {
       { prompt: "This opening is way too essayistic and full of throat-clearing." },
       ctx,
     );
-    expect(beforeOut.systemPrompt).toContain("Editorial Curator");
+    expect(beforeOut.systemPrompt).toContain("editorial agent");
     expect(beforeOut.message).toMatchObject({
       customType: "editorial_alignment",
       display: true,
@@ -1506,31 +1656,29 @@ describe("Proser interactive Pi extension", () => {
       ),
     ).toBe(true);
 
-    // Curator sees a blind 1-5 scorecard without generator provenance ("fork"/"fresh")
+    // Editorial agent sees blind 1-5 ranked scorecard + inline previews without generator provenance ("fork"/"fresh")
     const curatorReply = writeRes.content[0].text;
-    expect(curatorReply).toContain("Selected 4.5/5 vs Runner-up 3.5/5");
-    expect(curatorReply).toContain("altitude 5 vs 3");
+    expect(curatorReply).toContain("Candidate 1 (4.5/5) vs Candidate 2 (3.5/5)");
+    expect(curatorReply).toContain("altitude 5 | voice 4 | grounding 5 | concision 4");
     expect(curatorReply).toContain("Selected draft stays grounded in real CLI workflows.");
-    expect(curatorReply).toContain("selected.md, runner-up.md");
-    expect(curatorReply).not.toMatch(/\bfork\b/i);
-    expect(curatorReply).not.toMatch(/\bfresh\b(?![_-](?:doc|section))/i);
-    expect(writeRes.details.review).toMatchObject({
-      mode: "pairwise",
-      selectedAverage: 4.5,
-      runnerUpAverage: 3.5,
-      closeCall: false,
-    });
+    expect(curatorReply).toContain("candidate-1.md");
+    expect(curatorReply).toContain("candidate-2.md");
+    expect(curatorReply).not.toMatch(/\bhistory_iterative\b|\bcold_blind\b/i);
+    expect(writeRes.details.candidates).toHaveLength(2);
+    expect(writeRes.details.candidates[0]).toMatchObject({ rank: 1, applied: true, average: 4.5 });
+    expect(writeRes.details.candidates[1]).toMatchObject({ rank: 2, applied: false, average: 3.5 });
 
     expect(writeRes.details.runDir).toMatch(/^\.proser\/runs\/readme\//);
     const runAbs = path.join(repo, writeRes.details.runDir);
-    expect(await readFile(path.join(runAbs, "selected.md"), "utf8")).toContain("Forked draft");
-    expect(await readFile(path.join(runAbs, "runner-up.md"), "utf8")).toContain("Fresh draft");
+    expect(await readFile(path.join(runAbs, "candidate-1.md"), "utf8")).toContain("Forked draft");
+    expect(await readFile(path.join(runAbs, "candidate-2.md"), "utf8")).toContain("Fresh draft");
     const reviewRecord = JSON.parse(await readFile(path.join(runAbs, "review.json"), "utf8"));
     expect(reviewRecord).toMatchObject({
       target: "README.md",
-      strategy: "fork_and_fresh",
-      winner: "fork",
-      sources: { selected: "fork", runnerUp: "fresh" },
+      ranked: [
+        { rank: 1, applied: true, source: "history_iterative", average: 4.5 },
+        { rank: 2, applied: false, source: "cold_blind", average: 3.5 },
+      ],
       pairwise: {
         winner: "A",
         selectedAverage: 4.5,
@@ -1655,7 +1803,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    expect(res.details.review).toMatchObject({ mode: "pairwise" });
+    expect(res.details.candidates).toHaveLength(2);
     expect(forkCalls).toHaveLength(1);
     expect(requests.length).toBeGreaterThanOrEqual(2);
     for (const req of requests) {
