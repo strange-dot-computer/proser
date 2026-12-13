@@ -87,9 +87,13 @@ export function updateReader(state: ReaderState, input: string, key: Partial<Key
   return { ...state, offset: Math.max(0, Math.min(status.maxOffset, offset)) };
 }
 
-export interface TextInput {
+interface TextSnapshot {
   feedback: string;
   cursor: number;
+}
+
+export interface TextInput extends TextSnapshot {
+  undo?: TextSnapshot[];
 }
 
 export type ReviewFocus = "feedback" | "annotations" | "verdict" | "save";
@@ -191,60 +195,90 @@ export function deleteAnnotation(state: ReviewState, index: number): ReviewState
   };
 }
 
+function wordBoundary(feedback: string, cursor: number, lineLimit: number, step: -1 | 1): number {
+  if (cursor === lineLimit) {
+    return feedback[cursor - (step < 0 ? 1 : 0)] === "\n" ? cursor + step : cursor;
+  }
+  const line = step < 0 ? feedback.slice(lineLimit, cursor) : feedback.slice(cursor, lineLimit);
+  const segments = [...graphemes.segment(line)].map(({ segment }) => segment);
+  if (step < 0) segments.reverse();
+  const space = (segment: string) => /^[ \t]/.test(segment);
+  const word = (segment: string) => /^[\p{L}\p{N}_]/u.test(segment);
+  let index = 0;
+  let distance = 0;
+  while (index < segments.length && space(segments[index])) distance += segments[index++].length;
+  if (index < segments.length) {
+    const isWord = word(segments[index]);
+    while (index < segments.length && !space(segments[index]) && word(segments[index]) === isWord) {
+      distance += segments[index++].length;
+    }
+  }
+  return cursor + step * distance;
+}
+
 export function updateTextInput(state: TextInput, input: string, key: Partial<Key>, paste = false): TextInput {
-  const feedback = state.feedback;
-  const previous = () => [...graphemes.segment(feedback.slice(0, state.cursor))].at(-1)?.index ?? 0;
-  const next = () => state.cursor + ([...graphemes.segment(feedback.slice(state.cursor))][0]?.segment.length ?? 0);
-  const lineStart = state.cursor === 0 ? 0 : feedback.lastIndexOf("\n", state.cursor - 1) + 1;
-  const lineEnd = feedback.indexOf("\n", state.cursor);
-  const end = lineEnd < 0 ? feedback.length : lineEnd;
+  const { feedback, cursor, undo = [] } = state;
+  const move = (position: number) => position === cursor ? state : { ...state, cursor: position };
+  const edit = (start: number, end: number, inserted = ""): TextInput => {
+    if (start === end && !inserted) return state;
+    return {
+      cursor: start + inserted.length,
+      feedback: feedback.slice(0, start) + inserted + feedback.slice(end),
+      undo: [...undo.slice(-49), { feedback, cursor }],
+    };
+  };
+
   if (!paste) {
-    if (key.leftArrow) return { ...state, cursor: previous() };
-    if (key.rightArrow) return { ...state, cursor: next() };
-    if (key.home) return { ...state, cursor: lineStart };
-    if (key.end) return { ...state, cursor: end };
+    const control = (letter: string) => key.ctrl && input === letter;
+    const meta = (letter: string) => (key.meta && input === letter) || input === `\x1b${letter}`;
+    if (control("_") || control("z") || control("\x7f") || input === "\x1f" || (key.super && input === "z")) {
+      const snapshot = undo.at(-1);
+      return snapshot ? { ...snapshot, ...(undo.length > 1 ? { undo: undo.slice(0, -1) } : {}) } : state;
+    }
+
+    const lineStart = cursor === 0 ? 0 : feedback.lastIndexOf("\n", cursor - 1) + 1;
+    const newline = feedback.indexOf("\n", cursor);
+    const lineEnd = newline < 0 ? feedback.length : newline;
+    const backwardWord = () => wordBoundary(feedback, cursor, lineStart, -1);
+    const forwardWord = () => wordBoundary(feedback, cursor, lineEnd, 1);
+
+    if (key.upArrow && key.super) return move(0);
+    if (key.downArrow && key.super) return move(feedback.length);
+    if (key.home || (key.leftArrow && key.super) || control("a")) return move(lineStart);
+    if (key.end || (key.rightArrow && key.super) || control("e")) return move(lineEnd);
+
+    const wordModifier = key.meta || key.ctrl;
+    if ((key.leftArrow && wordModifier) || meta("b") || /^(?:\x1b)?\[1;[35]D$/.test(input)) return move(backwardWord());
+    if ((key.rightArrow && wordModifier) || meta("f") || /^(?:\x1b)?\[1;[35]C$/.test(input)) return move(forwardWord());
+
+    const previous = () => [...graphemes.segment(feedback.slice(0, cursor))].at(-1)?.index ?? 0;
+    const next = () => cursor + (graphemes.segment(feedback.slice(cursor))[Symbol.iterator]().next().value?.segment.length ?? 0);
+    if (key.leftArrow) return move(previous());
+    if (key.rightArrow) return move(next());
     if (key.upArrow || key.downArrow) {
-      const column = [...graphemes.segment(feedback.slice(lineStart, state.cursor))].length;
-      if (key.upArrow && lineStart === 0 || key.downArrow && end === feedback.length) return state;
-      const start = key.upArrow ? feedback.slice(0, lineStart - 1).lastIndexOf("\n") + 1 : end + 1;
+      const column = [...graphemes.segment(feedback.slice(lineStart, cursor))].length;
+      if (key.upArrow && lineStart === 0 || key.downArrow && lineEnd === feedback.length) return state;
+      const start = key.upArrow ? feedback.slice(0, lineStart - 1).lastIndexOf("\n") + 1 : lineEnd + 1;
       const stop = key.upArrow ? lineStart - 1 : feedback.indexOf("\n", start);
       const line = feedback.slice(start, stop < 0 ? feedback.length : stop);
       const offset = [...graphemes.segment(line)][column]?.index ?? line.length;
-      return { ...state, cursor: start + offset };
+      return move(start + offset);
     }
+
     const backward = key.backspace || key.delete;
-    if ((backward && key.meta) || (key.ctrl && input === "w") || input === "\x1b\x7f" || input === "\x1b\x08") {
-      let cursor = state.cursor;
-      if (feedback[cursor - 1] === "\n") {
-        cursor--;
-      } else {
-        const line = feedback.slice(lineStart, cursor).replace(/[ \t]+$/, "");
-        const segments = [...graphemes.segment(line)];
-        const isWord = (segment: string) => /^[\p{L}\p{N}_]/u.test(segment);
-        const last = segments.pop();
-        if (last) {
-          const word = isWord(last.segment);
-          while (segments.length && !/^[ \t]/.test(segments.at(-1)!.segment) && isWord(segments.at(-1)!.segment) === word) {
-            segments.pop();
-          }
-        }
-        cursor = lineStart + segments.reduce((length, { segment }) => length + segment.length, 0);
-      }
-      return { cursor, feedback: feedback.slice(0, cursor) + feedback.slice(state.cursor) };
+    if ((backward && key.super) || control("u")) {
+      const start = cursor === lineStart && lineStart > 0 ? lineStart - 1 : lineStart;
+      return edit(start, cursor);
     }
-    if (backward || input === "\x7f" || input === "\x08") {
-      const cursor = previous();
-      return { cursor, feedback: feedback.slice(0, cursor) + feedback.slice(state.cursor) };
+    if (control("k")) return edit(cursor, cursor === lineEnd && newline >= 0 ? lineEnd + 1 : lineEnd);
+    if ((backward && key.meta) || control("w") || input === "\x1b\x7f" || input === "\x1b\x08") {
+      return edit(backwardWord(), cursor);
     }
-    if (key.ctrl && input === "d") {
-      return { ...state, feedback: feedback.slice(0, state.cursor) + feedback.slice(next()) };
-    }
-    if (key.ctrl || key.meta) return state;
+    if (meta("d")) return edit(cursor, forwardWord());
+    if (backward || input === "\x7f" || input === "\x08") return edit(previous(), cursor);
+    if (control("d")) return edit(cursor, next());
+    if (key.ctrl || key.meta || key.super) return state;
   }
-  const inserted = key.return ? "\n" : terminalText(input);
-  return inserted ? {
-    ...state,
-    cursor: state.cursor + inserted.length,
-    feedback: feedback.slice(0, state.cursor) + inserted + feedback.slice(state.cursor),
-  } : state;
+
+  return edit(cursor, cursor, key.return ? "\n" : terminalText(input));
 }

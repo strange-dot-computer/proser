@@ -1,3 +1,5 @@
+import type { HumanReviewVerdict } from "../types.js";
+
 export type CompareViewMode = "single" | "side-by-side";
 
 export type CompareDecisionChoiceId = "option" | "tie";
@@ -31,19 +33,28 @@ export const COMPARE_REVIEW_COPY = {
   feedback: "Shared feedback",
   annotations: "Annotations",
   saveNote: "[ Save ↵ ]",
-  save: "[ Save Ctrl+↵ ]",
+  submit: "[ Submit Ctrl+↵ ]",
   cancel: "[ Cancel Esc ]",
   delete: "[×]",
   tie: "Tie",
   verdictRequired: "Choose A, B, or Tie.",
-  saving: "Saving review…",
-  ideHints: "Tab Controls · Ctrl+Enter Save · Esc Shortcuts · Click/drag lines to annotate",
+  submitting: "Submitting review…",
+  composerHints: "Shift+↵ New line · ↵ Save · Esc Back",
+  ideHints: "Tab Controls · Ctrl+Enter Submit · Esc Shortcuts · Click/drag lines to annotate",
   flowHints: "1/2 Option · S Stack · D Diff · F Viewport · I Feedback · ↵ Verdict · Q Quit",
   compactFlowHints: "1/2 · S Stack · D Diff · F Pane · I Note · ↵ Vote · Q",
   shortcutHints: "1/2 Option · S Stack · D Diff · F Flow · I Feedback · Enter Verdict · Q Quit",
   nextRound: "Compare winner vs next candidate",
   nextRoundAfterTie: "Compare finalist vs next candidate",
 } as const;
+
+export function formatAnnotationPassage(option: "A" | "B", start: number, end: number, quote: string): string {
+  return `Option ${option} L${start}${end === start ? "" : `-${end}`}: "${quote}"`;
+}
+
+export function formatVerdictRadio(verdict: HumanReviewVerdict, selected: boolean): string {
+  return `(${selected ? "●" : " "}) ${verdict === "tie" ? COMPARE_REVIEW_COPY.tie : verdict}`;
+}
 
 export const COMPARE_REVEAL_COPY = {
   title: "Blind provenance reveal",

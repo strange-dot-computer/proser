@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
+import { COMPARE_REVIEW_COPY, formatVerdictRadio } from "../src/tui/copy.js";
 import { resolveComparison } from "../src/tui/compare.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
@@ -113,7 +114,7 @@ it("focuses feedback in IDE mode and cycles the dock in order", () => {
 it("hit-tests controls and turns a same-pane line drag into an editable annotation", () => {
   const regions = [
     ...controlRegions(2, [{ label: "[Flow]", hit: { kind: "view", view: "flow" } }, { label: "[Diff]", hit: { kind: "diff" } }]),
-    ...controlRegions(20, [{ label: "[A]", hit: { kind: "verdict", verdict: "A" } }, { label: "[Save review]", hit: { kind: "save" } }]),
+    ...controlRegions(20, [{ label: formatVerdictRadio("A", false), hit: { kind: "verdict", verdict: "A" } }, { label: COMPARE_REVIEW_COPY.submit, hit: { kind: "save" } }]),
     ...paneLineRegions(layoutReader(parseReaderMarkdown("one\ntwo"), parseReaderMarkdown("one\nother"), [
       { left: 0, right: 0, changed: false }, { left: 1, right: 1, changed: true },
     ], 20, 20, true).rows, 4, { left: "A", right: "B", leftWidth: 20, rightWidth: 20 }),
@@ -153,12 +154,12 @@ it.each([
   ["raw DEL", "\x7f", {}],
   ["raw Backspace", "\x08", {}],
 ] as const)("deletes backward for %s", (_name, input, key) => {
-  expect(updateTextInput({ feedback: "abc", cursor: 3 }, input, key)).toEqual({ feedback: "ab", cursor: 2 });
+  expect(updateTextInput({ feedback: "abc", cursor: 3 }, input, key)).toMatchObject({ feedback: "ab", cursor: 2 });
 });
 
 it("deletes forward with Ctrl+D without moving the cursor", () => {
   expect(updateTextInput({ feedback: "abc", cursor: 1 }, "d", { ctrl: true }))
-    .toEqual({ feedback: "ac", cursor: 1 });
+    .toMatchObject({ feedback: "ac", cursor: 1 });
 });
 
 it.each([
@@ -168,11 +169,63 @@ it.each([
   ["raw Option+Delete preserves text after a mid-line cursor", "one β2_ two", 7, "\x1b\x7f", {}, "one  two", 4],
   ["raw Option+Backspace stops at the start of an indented line", "foo\n  ", 6, "\x1b\x08", {}, "foo\n", 4],
 ] as const)("%s", (_name, feedback, cursor, input, key, expected, offset) => {
-  expect(updateTextInput({ feedback, cursor }, input, key)).toEqual({ feedback: expected, cursor: offset });
+  expect(updateTextInput({ feedback, cursor }, input, key)).toMatchObject({ feedback: expected, cursor: offset });
+});
+
+it.each([
+  ["Esc+b skips spaces and traverses a word", 9, "\x1bb", {}, 4],
+  ["Esc+f traverses a punctuation run", 3, "\x1bf", {}, 4],
+  ["Option+Left stops at punctuation", 4, "", { leftArrow: true, meta: true }, 3],
+  ["Option+Right passes the next word", 4, "", { rightArrow: true, meta: true }, 7],
+  ["raw Option+Left", 9, "\x1b[1;3D", {}, 4],
+  ["Ink's stripped Ctrl+Right", 0, "[1;5C", {}, 3],
+  ["Ctrl+Left crosses only the adjacent newline", 10, "", { leftArrow: true, ctrl: true }, 9],
+  ["decoded Meta+f", 3, "f", { meta: true }, 4],
+  ["decoded Meta+b", 9, "b", { meta: true }, 4],
+] as const)("%s", (_name, cursor, input, key, expected) => {
+  expect(updateTextInput({ feedback: "foo.bar  \nnext", cursor }, input, key).cursor).toBe(expected);
+});
+
+it.each([
+  ["Ctrl+A", "a", { ctrl: true }, 4],
+  ["Ctrl+E", "e", { ctrl: true }, 7],
+  ["Cmd+Left", "", { super: true, leftArrow: true }, 4],
+  ["Cmd+Right", "", { super: true, rightArrow: true }, 7],
+  ["Cmd+Up", "", { super: true, upArrow: true }, 0],
+  ["Cmd+Down", "", { super: true, downArrow: true }, 11],
+] as const)("%s moves to the requested text boundary", (_name, input, key, expected) => {
+  expect(updateTextInput({ feedback: "one\ntwo\nend", cursor: 5 }, input, key).cursor).toBe(expected);
+});
+
+it.each([
+  ["Ctrl+U", 6, "u", { ctrl: true }, "one\no.foo\nend", 4],
+  ["Cmd+Delete at column zero joins lines", 4, "", { super: true, delete: true }, "onetwo.foo\nend", 3],
+  ["Ctrl+K", 7, "k", { ctrl: true }, "one\ntwo\nend", 7],
+  ["Ctrl+K at the line end joins lines", 11, "k", { ctrl: true }, "one\ntwo.fooend", 11],
+  ["Option+D removes only the punctuation run", 7, "d", { meta: true }, "one\ntwofoo\nend", 7],
+  ["raw Esc+d deletes ahead from mid-word", 5, "\x1bd", {}, "one\nt.foo\nend", 5],
+] as const)("%s", (_name, cursor, input, key, feedback, nextCursor) => {
+  expect(updateTextInput({ feedback: "one\ntwo.foo\nend", cursor }, input, key))
+    .toMatchObject({ feedback, cursor: nextCursor });
+});
+
+it("undoes edits across cursor moves and bounds the saved snapshots", () => {
+  const original = { feedback: "one two", cursor: 4 };
+  const deleted = updateTextInput(original, "d", { meta: true });
+  const typed = updateTextInput(deleted, "new", {});
+  const moved = updateTextInput(typed, "a", { ctrl: true });
+  const undone = updateTextInput(moved, "_", { ctrl: true });
+  expect(undone).toMatchObject({ feedback: "one ", cursor: 4 });
+  expect(updateTextInput(undone, "z", { super: true })).toEqual(original);
+
+  let state = original;
+  for (let i = 0; i < 60; i++) state = updateTextInput(state, "x", {});
+  expect(state).toHaveProperty("undo.length", 50);
+  expect(updateTextInput(state, "z", { ctrl: true }).feedback).toHaveLength(original.feedback.length + 59);
 });
 
 it("grows the annotation box with wrapped lines, then scrolls within the cap", () => {
-  const options = { lines: 17, flow: false, ide: true, annotations: 0, composing: true, notice: false };
+  const options = { lines: 10, flow: false, ide: true, annotations: 0, composing: true, notice: false };
   const layout = (feedback: string, cursor = feedback.length) => {
     const budget = reviewDockLayout(options);
     const editor = layoutTextInput({ feedback, cursor }, 8, budget.noteLimit, true);
@@ -184,7 +237,36 @@ it("grows the annotation box with wrapped lines, then scrolls within the cap", (
   expect(overflow).toMatchObject({ editor: { height: 4, first: 1 }, viewport: 1 });
   expect(overflow.editor.rows.map(({ text }) => text.trim())).toEqual(["def", "ghi", "jkl", "mno"]);
   expect(layout("abc def\nghi\njkl\nmno", 0).editor.first).toBe(0);
-  expect(reviewDockLayout({ ...options, lines: 13 }).noteLimit).toBe(1);
+  expect(reviewDockLayout({ ...options, lines: 7 }).noteLimit).toBe(1);
+});
+
+it("gives the annotation composer the dock until Esc cancels or Enter saves", () => {
+  const annotation = { id: "a", option: "A" as const, startLine: 2, endLine: 3, quote: "Draft", note: "Original" };
+  const initial = {
+    ...initialReview(80), annotations: [annotation], verdict: "B" as const,
+    feedback: { feedback: "Shared note", cursor: 11 },
+  };
+  const layout = (state: typeof initial | ReturnType<typeof initialReview>) => reviewDockLayout({
+    lines: 15, flow: false, ide: state.ide, annotations: state.annotations.length,
+    composing: Boolean(state.composer), notice: true,
+  });
+  const editing = updateAnnotationInput(startAnnotation(initial, annotation), " edited", {});
+  const modal = layout(editing);
+  expect(modal).toMatchObject({
+    dock: "composer", showViewControls: false, feedbackHeight: 0, annotationCount: 0, hasAnnotations: false,
+  });
+  expect(modal.viewportWithoutNote - modal.noteLimit).toBeGreaterThan(0);
+
+  const canceled = escapeReview(editing);
+  const saved = updateAnnotationInput(editing, "", { return: true });
+  for (const state of [canceled, saved]) {
+    expect(layout(state)).toMatchObject({
+      dock: "review", showViewControls: true, feedbackHeight: 2, annotationCount: 1, hasAnnotations: true,
+    });
+    expect(state).toMatchObject({ feedback: initial.feedback, verdict: initial.verdict });
+  }
+  expect(canceled.annotations[0].note).toBe("Original");
+  expect(saved.annotations[0].note).toBe("Original edited");
 });
 
 it("moves vertically between wrapped feedback, annotations, and verdict controls", () => {
@@ -227,11 +309,21 @@ it.each([
   expect(saved.annotations[0].note).toBe("one\ntwo");
 });
 
+it("marks the picked verdict as a radio option without shifting click targets", () => {
+  const layout = (picked: "A" | "B" | "tie") => controlRegions(1, verdicts.map((verdict) => ({
+    label: formatVerdictRadio(verdict, verdict === picked), hit: { kind: "verdict", verdict },
+  })));
+  expect(formatVerdictRadio("A", true)).toBe("(●) A");
+  expect(formatVerdictRadio("tie", false)).toBe("( ) Tie");
+  expect(layout("A")).toEqual(layout("B"));
+  expect(hitTest(layout("tie"), 8, 1)).toEqual({ kind: "verdict", verdict: "B" });
+});
+
 it("hit-tests the rendered right edge of form actions, including after wrapping", () => {
   const cancel = { label: "[ Cancel Esc ]", hit: { kind: "cancelAnnotation" as const } };
   const saveNote = { label: "[ Save ↵ ]", hit: { kind: "saveAnnotation" as const } };
-  const save = { label: "[ Save Ctrl+↵ ]", hit: { kind: "save" as const } };
-  const verdict = { label: "[A]", hit: { kind: "verdict" as const, verdict: "A" as const } };
+  const save = { label: COMPARE_REVIEW_COPY.submit, hit: { kind: "save" as const } };
+  const verdict = { label: formatVerdictRadio("A", false), hit: { kind: "verdict" as const, verdict: "A" as const } };
 
   const composer = layoutFormActions(10, 50, [], [cancel, saveNote]).flat();
   expect(hitTest(composer, 26, 10)).toEqual(cancel.hit);
@@ -245,8 +337,8 @@ it("hit-tests the rendered right edge of form actions, including after wrapping"
 
   const wide = layoutFormActions(12, 50, [verdict], [save]).flat();
   expect(hitTest(wide, 1, 12)).toEqual(verdict.hit);
-  expect(hitTest(wide, 35, 12)).toBeUndefined();
-  expect(hitTest(wide, 36, 12)).toEqual(save.hit);
+  expect(hitTest(wide, 33, 12)).toBeUndefined();
+  expect(hitTest(wide, 34, 12)).toEqual(save.hit);
   expect(hitTest(wide, 50, 12)).toEqual(save.hit);
 
   const narrow = layoutFormActions(12, 17, [verdict], [save]).flat();

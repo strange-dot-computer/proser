@@ -3,7 +3,7 @@ import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { HumanReviewAnnotation, HumanReviewVerdict } from "../types.js";
 import { reviewExcerpt } from "../workspace/human-review.js";
-import { COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, COMPARE_REVIEW_COPY as COPY } from "./copy.js";
+import { COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, COMPARE_REVIEW_COPY as COPY, formatAnnotationPassage, formatVerdictRadio } from "./copy.js";
 import {
   classifyDiff, graphemes, layoutReader, parseReaderMarkdown, renderFlowDraft, terminalText,
   type ReaderRow,
@@ -150,13 +150,13 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     { label: COPY.saveNote, hit: { kind: "saveAnnotation" } },
   ]);
   const verdictActions = layoutFormActions(1, columns, verdicts.map((verdict) => ({
-    label: `[${verdict === "tie" ? COPY.tie : verdict}]`, hit: { kind: "verdict", verdict },
+    label: formatVerdictRadio(verdict, review.verdict === verdict), hit: { kind: "verdict", verdict },
     active: review.verdict === verdict || (!review.verdict && review.focus === "verdict"),
-  })), [{ label: COPY.save, hit: { kind: "save" }, active: review.focus === "save" }]);
-  const { feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote } = reviewDockLayout({
+  })), [{ label: COPY.submit, hit: { kind: "save" }, active: review.focus === "save" }]);
+  const { dock, showViewControls, showCanvas, feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote } = reviewDockLayout({
     lines, flow, ide: review.ide, annotations: review.annotations.length,
     composing: Boolean(review.composer), notice: Boolean(error || busy),
-    extraActionRows: verdictActions.length - 1 + (review.composer ? composerActions.length - 1 : 0),
+    extraActionRows: review.composer ? composerActions.length - 1 : review.ide ? verdictActions.length - 1 : 0,
   });
   const noteLayout = review.composer ? layoutTextInput(review.composer.input, columns, noteLimit, true) : undefined;
   const viewport = Math.max(0, viewportWithoutNote - (noteLayout?.height ?? 0));
@@ -254,7 +254,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         : { ...state, focus: "feedback", feedback: updateTextInput(state.feedback, input, key, true) });
       return;
     }
-    if (key.escape) { setReview(escapeReview); return; }
+    if (key.escape && (!input || input === "\x1b")) { setReview(escapeReview); return; }
     if (!review.ide) {
       const shortcut = input.toLowerCase();
       if (shortcut === "q") { exit("quit"); return; }
@@ -273,7 +273,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     }
     if ((key.ctrl && key.return) || /^\[13;5(?:u|~)$/.test(input)) { submit(); return; }
     if (key.tab) { setReview((state) => cycleReviewFocus(state, key.shift)); return; }
-    if (key.upArrow || key.downArrow) {
+    if ((key.upArrow || key.downArrow) && !(review.focus === "feedback" && key.super)) {
       setReview((state) => moveReviewVertically(state, key.upArrow ? -1 : 1, columns));
       return;
     }
@@ -312,13 +312,13 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     screen.push(<Text dimColor wrap="truncate-end">{columns < 60 ? COPY.compactFlowHints : COPY.flowHints}</Text>);
   } else {
     screen.push(<Text bold wrap="truncate-end">{terminalText(target)} · {COMPARE_HEADER_COPY.blindBadge}</Text>);
-    controls([
+    if (showViewControls) controls([
       { label: `[${COMPARE_HEADER_COPY.viewMode["side-by-side"]}]`, hit: { kind: "view", view: "side-by-side" }, active: !flow && side },
       { label: `[${COMPARE_HEADER_COPY.viewMode.single}]`, hit: { kind: "view", view: "single" }, active: !flow && !side },
       { label: `[${COPY.flow}]`, hit: { kind: "view", view: "flow" }, active: flow },
       { label: `[${COMPARE_HEADER_COPY.diffLens[reader.lens ? "on" : "off"]}]`, hit: { kind: "diff" }, active: reader.lens },
     ]);
-    if (!flow) {
+    if (showCanvas) {
       screen.push(<Box>
         <Box width={leftWidth}><Text bold color="cyan">{options[leftIndex].label}</Text></Box>
         {side && <><Text> │ </Text><Text bold color="cyan">{options[rightIndex].label}</Text></>}
@@ -335,26 +335,25 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         }
         const left: "A" | "B" = (stacked && current > layout.rows.length ? rightIndex : leftIndex) === 0 ? "A" : "B";
         const right = rightIndex === 0 ? "A" : "B";
-        if (row) regions.push(...paneLineRegions([row], screen.length + 1, { left, right: side ? right : undefined, leftWidth, rightWidth }));
+        if (row && dock !== "composer") regions.push(...paneLineRegions([row], screen.length + 1, { left, right: side ? right : undefined, leftWidth, rightWidth }));
         screen.push(<Box>
           <Box width={leftWidth}><DraftLine line={row?.left} selected={selectedLine(left, row?.left?.lineNumber)} lens={reader.lens} changed={row?.changed ?? false} gutter={gutter} /></Box>
           {side && <><Text dimColor> │ </Text><Box width={rightWidth}><DraftLine line={row?.right} selected={selectedLine(right, row?.right?.lineNumber)} lens={reader.lens} changed={row?.changed ?? false} gutter={gutter} /></Box></>}
         </Box>);
       }
     }
-    if (review.ide) {
-      screen.push(<Text bold color={review.focus === "feedback" ? "cyan" : undefined}>{COPY.feedback}</Text>);
+    if (review.composer && noteLayout) {
+      const { annotation, input } = review.composer;
+      const quote = terminalText(annotation.quote).replace(/\n/g, " ");
+      screen.push(<Text wrap="truncate-end" bold>{formatAnnotationPassage(annotation.option, annotation.startLine, annotation.endLine, quote)}</Text>);
+      screen.push(...inputRows(input, noteLayout, true));
+      formActions(composerActions);
+    } else if (dock === "review") {
+      const feedbackFocused = review.focus === "feedback";
+      screen.push(<Text bold color={feedbackFocused ? "cyan" : undefined}>{COPY.feedback}</Text>);
       regions.push({ x: 1, y: screen.length, width: columns, height: feedbackHeight + 1, hit: { kind: "feedback" } });
-      const feedbackFocused = !review.composer && review.focus === "feedback";
       screen.push(...inputRows(review.feedback, layoutTextInput(review.feedback, columns, feedbackHeight, false, feedbackFocused), feedbackFocused));
       if (hasAnnotations) screen.push(<Text bold color={review.focus === "annotations" ? "cyan" : undefined}>{COPY.annotations}</Text>);
-      if (review.composer && noteLayout) {
-        const { annotation, input } = review.composer;
-        screen.push(<Text wrap="truncate-end" bold>{annotation.option} L{annotation.startLine}–{annotation.endLine}</Text>);
-        screen.push(<Text wrap="truncate-end" dimColor>{terminalText(annotation.quote).replace(/\n/g, " ")}</Text>);
-        screen.push(...inputRows(input, noteLayout, true));
-        formActions(composerActions);
-      }
       const start = Math.min(Math.max(0, review.selected - 1), review.annotations.length - annotationCount);
       for (let index = start; index < start + annotationCount; index++) {
         const annotation = review.annotations[index];
@@ -371,9 +370,9 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
         </Box>);
       }
       formActions(verdictActions);
-      if (error || busy) screen.push(<Text color="yellow" wrap="truncate-end">{busy ? COPY.saving : error}</Text>);
+      if (error || busy) screen.push(<Text color="yellow" wrap="truncate-end">{busy ? COPY.submitting : error}</Text>);
     }
-    screen.push(<Text dimColor wrap="truncate-end">{review.ide ? COPY.ideHints : COPY.shortcutHints}</Text>);
+    screen.push(<Text dimColor wrap="truncate-end">{dock === "composer" ? COPY.composerHints : review.ide ? COPY.ideHints : COPY.shortcutHints}</Text>);
   }
 
   return <Box flexDirection="column" height={flowReading ? 2 : Math.min(lines, screen.length)} overflow="hidden">

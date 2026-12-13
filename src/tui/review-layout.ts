@@ -111,15 +111,20 @@ export function reviewDockLayout(options: {
   extraActionRows?: number;
 }) {
   const { lines, flow, ide, annotations, composing, notice } = options;
-  const hasAnnotations = annotations > 0 || composing;
-  const fixedRows = 3 + Number(!flow) +
-    (ide ? 2 + Number(hasAnnotations) + (composing ? 3 : 0) + Number(notice) + (options.extraActionRows ?? 0) : 0);
-  const available = Math.max(0, lines - fixedRows);
-  const canvasReserve = flow ? 0 : 1;
-  const noteReserve = composing ? 1 : 0;
-  const feedbackHeight = ide ? Math.max(1, Math.min(flow ? 4 : 2, available - canvasReserve - noteReserve)) : 0;
-  const annotationCount = ide ? Math.max(0, Math.min(annotations, 3, available - feedbackHeight - canvasReserve - noteReserve)) : 0;
+  const dock = composing ? "composer" : ide ? "review" : "closed";
+  const showViewControls = dock !== "composer";
+  const showCanvas = !flow || dock === "composer";
+  const hasAnnotations = dock === "review" && annotations > 0;
+  const headerAndHintRows = 2 + Number(showViewControls) + Number(showCanvas);
+  const dockRows = dock === "composer" ? 2 : dock === "review" ? 2 + Number(hasAnnotations) + Number(notice) : 0;
+  const available = Math.max(0, lines - headerAndHintRows - dockRows - (options.extraActionRows ?? 0));
+  const canvasReserve = Number(showCanvas);
+  const feedbackHeight = dock === "review" ? Math.max(1, Math.min(flow ? 4 : 2, available - canvasReserve)) : 0;
+  const annotationCount = hasAnnotations ? Math.max(0, Math.min(annotations, 3, available - feedbackHeight - canvasReserve)) : 0;
   const remaining = available - feedbackHeight - annotationCount;
-  const noteLimit = composing ? Math.max(1, Math.min(4, remaining - canvasReserve)) : 0;
-  return { feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote: flow ? 0 : remaining };
+  const noteLimit = dock === "composer" ? Math.max(1, Math.min(4, remaining - canvasReserve)) : 0;
+  return {
+    dock, showViewControls, showCanvas, feedbackHeight, annotationCount, hasAnnotations, noteLimit,
+    viewportWithoutNote: showCanvas ? remaining : 0,
+  };
 }
