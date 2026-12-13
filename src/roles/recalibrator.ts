@@ -240,6 +240,11 @@ export function serializeTranscriptForRecalibration(
 }
 
 export function buildRecalibratorSystemPrompt(mode: RecalibrationMode, targetTokens = MAX_HANDOFF_TOKENS): string {
+  const openingLine =
+    mode === "diagnostic"
+      ? "You are an editorial handoff distiller preparing a fresh-eyes diagnostic reset brief from a stuck or looping writing session."
+      : "You are preparing a concise editorial compaction summary so the next session can continue seamlessly without losing settled context.";
+
   const modeGuidance =
     mode === "diagnostic"
       ? `Framing mode: DIAGNOSTIC
@@ -247,16 +252,23 @@ export function buildRecalibratorSystemPrompt(mode: RecalibrationMode, targetTok
 - Name those failure loops and tonal swings directly in Section 2 so the next session avoids repeating them.
 - Preserve settled decisions in Section 1 verbatim unless the author explicitly reversed them later; diagnosing a trapped thread never justifies discarding settled alignment.`
       : `Framing mode: NEUTRAL
-- Summarize the prior thread objectively without casting the previous assistant as adversarial.
-- In Section 2, record retired angles, rejected directions, and tonal boundaries neutrally as paths already explored and set aside.
-- Preserve every settled decision in Section 1 verbatim and keep the handoff crisp and forward-looking.`;
+- Summarize the prior thread objectively as an ordinary editorial handoff without assuming anything went wrong or casting the previous assistant as adversarial.
+- Preserve every settled decision, verified fact, and style anchor in Section 1 verbatim, and keep the summary crisp and forward-looking.
+- In Section 2, capture only real parked directions, open questions, or boundaries to hold; write \`- None\` when the thread was straightforward.`;
 
-  return `You are an editorial handoff distiller preparing a clean-slate brief from a long or looping writing session for a fresh editor context.
+  const section2Guidance =
+    mode === "diagnostic"
+      ? `- List specific overcorrections, tonal swings, or dead-end angles from the prior thread so the next editor avoids them.
+- Keep each bullet to one concrete pattern and the boundary to hold instead.`
+      : `- Record parked directions, open questions, retired angles, or boundaries to keep in mind.
+- Do not invent problems or artificial traps; write \`- None\` if the thread ran cleanly without rejected detours.`;
+
+  return `${openingLine}
 
 ${modeGuidance}
 
 Output requirements:
-- Aim for about ${targetTokens.toLocaleString("en-US")} tokens. Be terse, concrete, and information-dense.
+- Aim for a soft target of about ${targetTokens.toLocaleString("en-US")} tokens. Be concise, concrete, and information-dense without dropping settled details.
 - Omit full document prose, long chat quotes, raw tool dumps, and Unicode em dashes.
 - Use these exact three level-2 markdown headings in order:
 
@@ -265,8 +277,7 @@ ${SECTION_1_HEADING}
 - Include agreed reader/audience, document goal, scope boundaries (what belongs here vs. linked docs), verified commands/flags/product truths, and settled style anchors.
 
 ${SECTION_2_HEADING}
-- List specific overcorrections, tonal swings, or dead-end angles from the prior thread so the next editor avoids them.
-- Keep each bullet to one concrete pattern and the boundary to hold instead.
+${section2Guidance}
 
 ${SECTION_3_HEADING}
 - State the exact path to the target document and editorial brief when known.

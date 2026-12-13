@@ -949,8 +949,11 @@ export function registerProserPiExtension(
         previousSummary: event.preparation?.previousSummary,
       });
       const savedLabel = result.relativeHandoffPath ?? result.handoffPath ?? "handoff";
+      const summaryLabel = result.mode === "diagnostic"
+        ? `Editorial recalibration (${result.mode}, ~${result.estimatedTokens} tokens)`
+        : `Editorial compaction summary (~${result.estimatedTokens} tokens)`;
       ctx.ui?.notify?.(
-        `Editorial recalibration (${result.mode}, ~${result.estimatedTokens} tokens) saved to ${savedLabel}`,
+        `${summaryLabel} saved to ${savedLabel}`,
         "info",
       );
       return {
@@ -969,8 +972,9 @@ export function registerProserPiExtension(
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const failLabel = mode === "diagnostic" ? "Editorial recalibration" : "Editorial compaction";
       ctx.ui?.notify?.(
-        `Proser editorial recalibration failed (${message}); compaction cancelled.`,
+        `${failLabel} failed (${message}); compaction cancelled.`,
         "error",
       );
       return { cancel: true };
@@ -3462,7 +3466,7 @@ export function registerProserPiExtension(
 
   pi.registerCommand("proser-recalibrate", {
     description:
-      "Distill locked invariants and session traps into a fresh-eyes Editorial handoff (/proser-recalibrate [--neutral|--diagnostic] [note])",
+      "Optional diagnostic reset when a thread loops or drifts; use /compact for ordinary summaries (/proser-recalibrate [--diagnostic|--neutral] [note])",
     async handler(args, ctx) {
       const { mode, userNote } = parseRecalibrateArgs(args);
 
