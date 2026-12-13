@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { bootstrapWorkspace } from "../roles/bootstrap.js";
 import { COMPARE_HEADER_COPY } from "../tui/copy.js";
-import { listPendingHumanReviews, markHumanReviewIngested, readHumanReviewCandidate } from "../workspace/human-review.js";
+import { describeReviewRound, listPendingHumanReviews, markHumanReviewIngested, pendingReviewRounds, readHumanReviewCandidate } from "../workspace/human-review.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
 import { isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
@@ -1095,20 +1095,22 @@ export function registerProserPiExtension(
       return [];
     });
     for (const review of pendingReviews) {
-      const winner = /^[ABC]$/.test(review.winner) ? `Option ${review.winner}` : review.winner;
-      const note = [
-        `${review.target}${review.section ? ` / ${review.section}` : ""}: ${winner} (${review.appliedToDoc ? "applied to disk" : "current draft kept on disk"}).`,
-        ...(review.feedback ? ["Author feedback (verbatim):", review.feedback] : []),
-      ].join("\n");
+      const reviewNote = (record: typeof review) => [
+        record.target + (record.section ? ` / ${record.section}` : ""),
+        ...(record.appliedToDoc ? ["The legacy review applied its pick to disk."] : []),
+        ...pendingReviewRounds(record).map(({ round, index }) => `Round ${index + 1}\n${describeReviewRound(round)}`),
+      ].join("\n\n");
+      let note = reviewNote(review);
       try {
         const ingested = await markHumanReviewIngested(repoRoot, review.runDir, async (current) => {
+          note = reviewNote(current);
           const { entry, slug } = resolveDocEntry(config, current.target);
           const plan = await resolveRepoPath(repoRoot, entry.plan ?? `.proser/plans/${slug}.plan.md`);
           const brief = /\.mdx?$/i.test(plan) ? await readTextIfExists(path.join(repoRoot, plan)) : null;
-          const excerpts = await Promise.all((["A", "B", "C"] as const).flatMap((letter) => {
-            const candidate = current.blindMapping[letter];
-            if (!candidate) return [];
-            return [readHumanReviewCandidate(repoRoot, current.runDir, candidate).then((text) => {
+          const rounds = pendingReviewRounds(current);
+          const excerpts = await Promise.all(rounds.flatMap(({ round, index }) =>
+            Object.entries(round.blindMapping).map(async ([letter, candidate]) => {
+              const text = await readHumanReviewCandidate(repoRoot, current.runDir, candidate);
               const sectionName = current.section;
               const parsed = text && sectionName ? parseMarkdownSections(text) : null;
               const passage = parsed && sectionName
@@ -1116,20 +1118,20 @@ export function registerProserPiExtension(
                   ? parsed.preamble
                   : parsed.sections.find((section) => section.normalizedHeading === normalizeHeading(sectionName))?.content ?? text
                 : text;
-              return `Option ${letter}${letter === current.winner ? " (author's pick)" : ""}\n${passage?.slice(0, 4_000) ?? ""}`;
-            })];
-          }));
+              return `Round ${index + 1} · Option ${letter} (Candidate ${candidate.rank})\n${passage?.slice(0, 4_000) ?? ""}`;
+            })));
           const result = await observeUserCritique({
             repoRoot, config, llm: getLlm(ctx), ctx, brief: brief ?? undefined,
             docPath: current.target, surface: entry.surface,
-            userMessage: current.feedback,
-            humanReviewContext: [`Blind decision: ${current.winner}`, ...excerpts].join("\n\n"),
+            userMessage: rounds.map(({ round }) => round.feedback).join("\n\n"),
+            humanReviewContext: [note, ...excerpts].join("\n\n"),
           });
           if (result.whisper) whispers.push(result.whisper);
           reportPromotions(result.promoted);
           await appendCoachLog({
             trigger: "human_review", runDir: current.runDir, winner: current.winner,
             doc: current.target, appliedToDoc: current.appliedToDoc, feedback: current.feedback,
+            rounds: rounds.map(({ round, index }) => ({ index, winner: round.winner, feedback: round.feedback, annotations: round.annotations ?? [] })),
             classification: result.classification, whisper: result.whisper ?? null,
             mutations: result.mutations, promoted: result.promoted ?? [],
           });

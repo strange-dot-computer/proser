@@ -660,18 +660,21 @@ describe("Proser interactive Pi extension", () => {
     await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked, appliedCandidate: 1 }));
     await writeFile(path.join(repo, runDir, ranked[0].file), "# The winning opening");
     await writeFile(path.join(repo, runDir, ranked[1].file), "# The losing opening");
-    const { applyHumanReviewDecision } = await import("../src/workspace/human-review.js");
+    const { saveHumanReviewRound } = await import("../src/workspace/human-review.js");
     const feedback = "The first lands.\n  Keep that pacing.";
-    await applyHumanReviewDecision({
-      repoRoot: repo, config: await loadConfig(repo), runDir, winner: "B",
+    await saveHumanReviewRound({
+      repoRoot: repo, runDir, winner: "B",
       blindMapping: { A: ranked[1], B: ranked[0] }, feedback,
+      annotations: [{ id: "opening", option: "B", startLine: 1, endLine: 1, quote: "", note: "Keep this hook." }],
     });
     const h = createHarness();
     const complete = vi.fn(async (request: LlmRequest) => {
       const input = request.messages[0].content;
       expect(input).toContain(feedback);
-      expect(input).toContain("Option B (author's pick)\n# The winning opening");
-      expect(input).toContain("Option A\n# The losing opening");
+      expect(input).toContain("Round 1 · Option B (Candidate 1)\n# The winning opening");
+      expect(input).toContain("Round 1 · Option A (Candidate 2)\n# The losing opening");
+      expect(input).toContain("Candidate 1 beat Candidate 2");
+      expect(input).toContain("Option B (Candidate 1) lines 1–1\nQuote:\n# The winning opening\nNote:\nKeep this hook.");
       return { text: '{"mutations":[]}', toolCalls: [], stopReason: "stop" };
     });
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: { complete } });
@@ -679,7 +682,8 @@ describe("Proser interactive Pi extension", () => {
     const hook = h.handlers.get("before_agent_start")![0];
     const next = await hook({ prompt: "" }, ctx);
     expect(next.message.content).toContain(feedback);
-    expect(next.message.content).toContain("Option B (current draft kept on disk)");
+    expect(next.message.content).toContain("Candidate 1 beat Candidate 2");
+    expect(next.message.content).toContain("Option B (Candidate 1) lines 1–1\nQuote:\n# The winning opening\nNote:\nKeep this hook.");
     expect((await hook({ prompt: "" }, ctx)).message).toBeUndefined();
     expect(complete).toHaveBeenCalledTimes(1);
     const log = JSON.parse((await readFile(path.join(repo, ".proser/coach-log.jsonl"), "utf8")).trim());

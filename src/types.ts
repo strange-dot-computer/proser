@@ -531,17 +531,35 @@ export interface HumanReviewCandidate {
   angle: string | null;
 }
 
-export interface HumanReviewRecord {
-  runDir: string;
-  target: string;
-  section: string | null;
+export type HumanReviewVerdict = "A" | "B" | "tie";
+
+export interface HumanReviewAnnotation {
+  id: string;
+  option: "A" | "B";
+  startLine: number;
+  endLine: number;
+  quote: string;
+  note: string;
+}
+
+export interface HumanReviewRound {
   reviewedAt: string;
-  winner: HumanReviewOption | "tie" | "blend" | "none";
+  winner: HumanReviewVerdict;
   winningCandidateRank: number | null;
-  appliedToDoc: boolean;
-  blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;
+  blindMapping: Record<"A" | "B", HumanReviewCandidate>;
   judgeWinnerRank: number | null;
   agreedWithJudge: boolean | null;
   feedback: string;
+  annotations?: HumanReviewAnnotation[];
   ingestedAt?: string;
+}
+
+export interface HumanReviewRecord extends Omit<HumanReviewRound, "winner" | "blindMapping"> {
+  runDir: string;
+  target: string;
+  section: string | null;
+  winner: HumanReviewOption | "tie" | "blend" | "none";
+  appliedToDoc: boolean;
+  blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;
+  followUpRounds?: HumanReviewRound[];
 }

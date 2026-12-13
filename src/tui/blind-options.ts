@@ -1,6 +1,5 @@
 import { randomInt } from "node:crypto";
-import type { HumanReviewRecord } from "../types.js";
-import { blindOptionLabel, type DecisionChoice } from "./copy.js";
+import { blindOptionLabel } from "./copy.js";
 
 export function shuffleBlindOptions<T>(items: readonly T[], randomIndex: (limit: number) => number = randomInt): T[] {
   const order = [...items];
@@ -11,21 +10,11 @@ export function shuffleBlindOptions<T>(items: readonly T[], randomIndex: (limit:
   return order;
 }
 
-export function draftLabels(markdown: readonly string[]) {
-  return markdown.map((draft, index) => ({ label: blindOptionLabel(index), markdown: draft }));
+export function draftLabels([a, b]: readonly [string, string]) {
+  return [
+    { label: blindOptionLabel(0), markdown: a },
+    { label: blindOptionLabel(1), markdown: b },
+  ] satisfies [{ label: string; markdown: string }, { label: string; markdown: string }];
 }
 
 export const optionLetters = ["A", "B", "C"] as const;
-
-export function blindMapping(
-  candidates: NonNullable<HumanReviewRecord["blindMapping"]["A"]>[],
-): HumanReviewRecord["blindMapping"] {
-  return Object.fromEntries(candidates.map((candidate, index) => [optionLetters[index], candidate]));
-}
-
-export function reviewWinner(choice: DecisionChoice): HumanReviewRecord["winner"] {
-  if (choice.kind !== "option") return choice.kind;
-  const letter = optionLetters[choice.optionIndex ?? -1];
-  if (!letter) throw new Error("The selected option is unavailable.");
-  return letter;
-}

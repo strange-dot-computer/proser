@@ -760,6 +760,7 @@ async function runStatelessObserver(params: {
   brief?: string;
   recentTurns?: string;
   latestRunContext?: string;
+  humanReviewContext?: string;
   config: ProserConfig;
   llm: LlmClient;
   ctx?: PiGuardContextLike;
@@ -797,7 +798,7 @@ async function runStatelessObserver(params: {
     if (excerpt) {
       eventLines.push("", "Prior draft excerpt:", excerpt);
     }
-    eventLines.push("", "Author message (verbatim):", truncateText(params.event.userMessage, MAX_CRITIQUE_CHARS));
+    if (!params.humanReviewContext) eventLines.push("", "Author message (verbatim):", truncateText(params.event.userMessage, MAX_CRITIQUE_CHARS));
   } else {
     eventLines.push("", "Manual IDE unified diff:", truncateText(params.event.unifiedDiff, MAX_DIFF_CHARS));
   }
@@ -807,6 +808,9 @@ async function runStatelessObserver(params: {
     ...(product ? [`## Product context\n${product}`] : []),
     ...(taste ? [`## Established taste\n${taste}`] : []),
   ];
+  if (params.humanReviewContext) {
+    sections.push(`## Human draft review\n${params.humanReviewContext}`);
+  }
   if (params.latestRunContext?.trim()) {
     sections.push(`## Latest draft run & preference attribution\n${truncateText(params.latestRunContext, 16_000)}`);
   }
@@ -895,7 +899,8 @@ export async function observeUserCritique(
     source: params.humanReviewContext ? "blind_ab" : "chat_critique",
     brief: params.brief,
     recentTurns: params.recentTurns,
-    latestRunContext: params.humanReviewContext ?? params.latestRunContext,
+    latestRunContext: params.latestRunContext,
+    humanReviewContext: params.humanReviewContext,
     config: params.config,
     llm: params.llm,
     ctx: params.ctx,

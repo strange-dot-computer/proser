@@ -69,6 +69,7 @@ interface Span {
 }
 
 export interface MarkdownLine {
+  lineNumber: number;
   key: string;
   spans: Span[];
   heading?: number;
@@ -76,8 +77,8 @@ export interface MarkdownLine {
 }
 
 export function parseReaderMarkdown(markdown: string): MarkdownLine[] {
-  return [...markdownBodyLines(terminalText(markdown))].map(({ text, fenced }) => {
-    if (fenced) return { key: text, spans: [{ text, style: "code" }], fenced };
+  return [...markdownBodyLines(terminalText(markdown))].map(({ text, fenced, line }) => {
+    if (fenced) return { lineNumber: line, key: text, spans: [{ text, style: "code" }], fenced };
     const header = /^ {0,3}(#{1,6})[ \t]+(.*)$/.exec(text);
     const content = (header?.[2] ?? text).replace(/^(\s*)[-*+]\s+/, "$1• ");
     const spans: Span[] = [];
@@ -89,7 +90,7 @@ export function parseReaderMarkdown(markdown: string): MarkdownLine[] {
       start = index + match[0].length;
     }
     if (start < content.length) spans.push({ text: content.slice(start), style: "plain" });
-    return { key: text.trim(), spans, heading: header?.[1].length };
+    return { lineNumber: line, key: text.trim(), spans, heading: header?.[1].length };
   });
 }
 
@@ -136,6 +137,8 @@ export function classifyDiff(left: readonly string[], right: readonly string[]):
 }
 
 interface WrappedLine {
+  lineNumber: number;
+  continuation: boolean;
   spans: Span[];
   heading?: number;
   fenced?: boolean;
@@ -153,7 +156,7 @@ function wrapLine(line: MarkdownLine | undefined, width: number): WrappedLine[] 
       if (from < to) spans.push({ ...span, text: span.text.slice(from, to) });
       offset += span.text.length;
     }
-    return { spans, heading: index === 0 ? line.heading : undefined, fenced: line.fenced };
+    return { spans, lineNumber: line.lineNumber, continuation: index > 0, heading: index === 0 ? line.heading : undefined, fenced: line.fenced };
   });
 }
 
@@ -199,14 +202,18 @@ export function renderFlowDraft(
   width: number,
   color: boolean,
   comparison?: MarkdownLine[],
+  showLines = false,
 ): string {
   const changed = comparison ? new Set(classifyDiff(
     lines.map(({ key }) => key), comparison.map(({ key }) => key),
   ).filter((row) => row.changed).map((row) => row.left)) : undefined;
-  return lines.flatMap((line, index) => wrapLine(line, width).map(({ spans, heading }) => {
-    if (!color) return spans.map(({ text }) => text).join("");
+  const digits = String(lines.at(-1)?.lineNumber ?? 1).length;
+  const bodyWidth = showLines ? Math.max(1, width - digits - 1) : width;
+  return lines.flatMap((line, index) => wrapLine(line, bodyWidth).map(({ spans, heading, continuation }) => {
+    const gutter = showLines ? `${(continuation ? "" : String(line.lineNumber)).padStart(digits)} ` : "";
+    if (!color) return gutter + spans.map(({ text }) => text).join("");
     const tint = changed ? (changed.has(index) ? 33 : 2) : heading ? 36 : undefined;
-    return spans.map(({ text, style }) => {
+    return gutter + spans.map(({ text, style }) => {
       const attributes = [tint ?? (style === "code" ? 36 : undefined), heading || style === "bold" ? 1 : undefined]
         .filter((attribute) => attribute !== undefined);
       return attributes.length ? `\x1b[${attributes.join(";")}m${text}\x1b[0m` : text;

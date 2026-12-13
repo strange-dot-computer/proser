@@ -1,10 +1,7 @@
 import { readdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import { publishWriterDraft } from "../roles/writer.js";
-import type { HumanReviewCandidate, HumanReviewRecord, ProserConfig } from "../types.js";
-import { resolveDocEntry, resolveRepoPath } from "./config.js";
+import type { HumanReviewAnnotation, HumanReviewCandidate, HumanReviewRecord, HumanReviewRound, HumanReviewVerdict } from "../types.js";
 import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "./fs.js";
-import { loadState } from "./state.js";
 
 export interface ComparableRun {
   runDir: string;
@@ -12,7 +9,6 @@ export interface ComparableRun {
   section: string | null;
   timestamp: string;
   ranked: HumanReviewCandidate[];
-  appliedRank: number | null;
   judgeWinnerRank: number | null;
 }
 
@@ -71,8 +67,6 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
     section?: string | null;
     timestamp?: string;
     ranked?: HumanReviewCandidate[];
-    appliedCandidate?: number;
-    selectedOverride?: { candidate?: number };
     pairwise?: { winner?: string } | null;
   };
   if (typeof data.target !== "string" || !Array.isArray(data.ranked)) return null;
@@ -90,7 +84,6 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
     section: data.section ?? null,
     timestamp: data.timestamp ?? "",
     ranked,
-    appliedRank: data.selectedOverride?.candidate ?? data.appliedCandidate ?? null,
     judgeWinnerRank: data.pairwise?.winner === "tie" ? null : ranked[0].rank,
   };
 }
@@ -146,7 +139,9 @@ async function readHumanReview(repoRoot: string, runDir: string): Promise<HumanR
   if (record?.runDir !== runDir || typeof record.target !== "string" || typeof record.feedback !== "string" ||
       typeof record.reviewedAt !== "string" || typeof record.appliedToDoc !== "boolean" ||
       !["A", "B", "C", "tie", "blend", "none"].includes(record.winner) ||
-      !record.blindMapping || typeof record.blindMapping !== "object") {
+      !record.blindMapping || typeof record.blindMapping !== "object" ||
+      (record.annotations !== undefined && !Array.isArray(record.annotations)) ||
+      (record.followUpRounds !== undefined && !Array.isArray(record.followUpRounds))) {
     throw new Error(`Invalid human review in ${runDir}.`);
   }
   return record;
@@ -158,7 +153,7 @@ export async function loadHumanReview(repoRoot: string, runDir: string): Promise
 
 export async function listPendingHumanReviews(repoRoot: string): Promise<HumanReviewRecord[]> {
   const reviews = await Promise.all((await listRuns(repoRoot)).map((dir) => readHumanReview(repoRoot, dir).catch(() => null)));
-  return reviews.filter((review): review is HumanReviewRecord => Boolean(review && !review.ingestedAt))
+  return reviews.filter((review): review is HumanReviewRecord => Boolean(review && pendingReviewRounds(review).length))
     .sort((a, b) => a.reviewedAt.localeCompare(b.reviewedAt));
 }
 
@@ -174,99 +169,105 @@ export async function markHumanReviewIngested(
   runDir = await resolveRun(repoRoot, runDir);
   return withDocLock(repoRoot, `human-review-${sha256(runDir)}`, async () => {
     const review = await readHumanReview(repoRoot, runDir);
-    if (!review || review.ingestedAt) return null;
+    if (!review || !pendingReviewRounds(review).length) return null;
     await ingest?.(review);
-    const updated = { ...review, ingestedAt: new Date().toISOString() };
+    const ingestedAt = new Date().toISOString();
+    const updated = {
+      ...review, ingestedAt: review.ingestedAt ?? ingestedAt,
+      ...(review.followUpRounds ? {
+        followUpRounds: review.followUpRounds.map((round) => ({ ...round, ingestedAt: round.ingestedAt ?? ingestedAt })),
+      } : {}),
+    };
     await saveHumanReview(repoRoot, updated);
     return updated;
   }, 5_000);
 }
 
-export class StaleHumanReviewDraftError extends Error {
-  constructor() {
-    super("The document changed since this run. Compare the drafts before applying.");
-    this.name = "StaleHumanReviewDraftError";
-  }
+export function pendingReviewRounds(review: HumanReviewRecord) {
+  return [review, ...(review.followUpRounds ?? [])]
+    .map((round, index) => ({ round, index }))
+    .filter(({ round }) => !round.ingestedAt);
 }
 
-export async function applyHumanReviewDecision(params: {
+export function describeReviewRound(round: HumanReviewRecord | HumanReviewRound): string {
+  const mapping: HumanReviewRecord["blindMapping"] = round.blindMapping;
+  const winner = round.winner === "tie" || round.winner === "blend" || round.winner === "none"
+    ? undefined : mapping[round.winner];
+  const others = Object.values(round.blindMapping).filter((candidate) => candidate.rank !== winner?.rank);
+  const verdict = winner && others.length
+    ? `Candidate ${winner.rank} beat ${others.map(({ rank }) => `Candidate ${rank}`).join(" and ")}`
+    : round.winner === "tie" ? "Tie" : round.winner;
+  return [
+    `Verdict: ${verdict}`,
+    ...Object.entries(round.blindMapping).map(([letter, candidate]) => `Option ${letter}: Candidate ${candidate.rank}`),
+    ...(round.feedback ? ["Author feedback (verbatim):", round.feedback] : []),
+    ...(round.annotations?.length ? ["Annotations", ...round.annotations.map((annotation) =>
+      `Option ${annotation.option} (Candidate ${mapping[annotation.option]?.rank ?? "unknown"}) lines ${annotation.startLine}–${annotation.endLine}\nQuote:\n${annotation.quote}\nNote:\n${annotation.note}`)] : []),
+  ].join("\n");
+}
+
+export function reviewExcerpt(markdown: string, startLine: number, endLine: number): string {
+  return markdown.split(/\r?\n/).slice(startLine - 1, endLine).join("\n");
+}
+
+export function followUpCandidates(run: ComparableRun, review: HumanReviewRecord): HumanReviewCandidate[] | undefined {
+  const next = run.ranked[2];
+  const finalist = run.ranked.slice(0, 2).find((candidate) =>
+    candidate.rank === (review.winningCandidateRank ?? run.ranked[0].rank));
+  if (!next || !finalist || review.followUpRounds?.length || review.blindMapping.C) return undefined;
+  return [finalist, next];
+}
+
+export async function saveHumanReviewRound(params: {
   repoRoot: string;
-  config: ProserConfig;
   runDir: string;
-  winner: HumanReviewRecord["winner"];
-  blindMapping: HumanReviewRecord["blindMapping"];
-  feedback?: string;
-  apply?: boolean;
-  reviewedAt?: string;
+  winner: HumanReviewVerdict;
+  blindMapping: HumanReviewRound["blindMapping"];
+  feedback: string;
+  annotations: HumanReviewAnnotation[];
+  followUp?: boolean;
 }): Promise<HumanReviewRecord> {
-  const { repoRoot, config, winner } = params;
+  const { repoRoot, winner, feedback } = params;
+  if (winner !== "A" && winner !== "B" && winner !== "tie") throw new Error("Choose A, B, or Tie.");
   const run = await loadComparableRun(repoRoot, params.runDir);
   if (!run) throw new Error("The run has fewer than two available candidates.");
   const { runDir } = run;
-  const blindMapping: HumanReviewRecord["blindMapping"] = {};
-  for (const letter of ["A", "B", "C"] as const) {
-    const supplied = params.blindMapping[letter];
-    if (!supplied) continue;
-    const actual = run.ranked.find((candidate) => candidate.rank === supplied.rank && candidate.file === supplied.file);
-    if (!actual || Object.values(blindMapping).some((candidate) => candidate.rank === actual.rank)) {
-      throw new Error("The blind mapping must identify distinct candidates from this run.");
-    }
-    blindMapping[letter] = actual;
-  }
-  if (Object.keys(blindMapping).length !== run.ranked.length) throw new Error("The blind mapping must include each compared candidate.");
-  const winningCandidate = winner === "A" || winner === "B" || winner === "C" ? blindMapping[winner] : undefined;
-  if ((winner === "A" || winner === "B" || winner === "C" || params.apply) && !winningCandidate) {
-    throw new Error("Choose a candidate before applying a draft.");
-  }
-
   return withDocLock(repoRoot, `human-review-${sha256(runDir)}`, async () => {
     const previous = await readHumanReview(repoRoot, runDir);
-    if (previous) {
-      if (previous.winner === winner && previous.feedback === (params.feedback ?? "") &&
-          previous.winningCandidateRank === (winningCandidate?.rank ?? null) &&
-          (previous.appliedToDoc || !params.apply)) return previous;
-      throw new Error("This run already has a recorded human review.");
-    }
-
-    if (params.apply && winningCandidate) {
-      const target = await resolveRepoPath(repoRoot, run.target);
-      const { entry, slug } = resolveDocEntry(config, run.target);
-      if (entry.target !== run.target || !/\.mdx?$/i.test(target) || target.startsWith(".proser/")) {
-        throw new Error("The review target is no longer an eligible document.");
-      }
-      await withDocLock(repoRoot, slug, async () => {
-        const selected = await readHumanReviewCandidate(repoRoot, runDir, winningCandidate);
-        const currentRun = await loadComparableRun(repoRoot, runDir);
-        const appliedRank = currentRun?.appliedRank;
-        const [current, baseline, state] = await Promise.all([
-          readTextIfExists(path.join(repoRoot, target)),
-          typeof appliedRank === "number" && Number.isSafeInteger(appliedRank) && appliedRank > 0
-            ? readRunFile(repoRoot, runDir, `candidate-${appliedRank}.md`) : null,
-          loadState(repoRoot),
-        ]);
-        if (selected === null) throw new Error("The selected draft is missing.");
-        if (current !== selected && (baseline === null || current !== baseline)) {
-          throw new StaleHumanReviewDraftError();
-        }
-        const planContent = entry.plan
-          ? await readTextIfExists(path.join(repoRoot, await resolveRepoPath(repoRoot, entry.plan)))
-          : null;
-        await publishWriterDraft({
-          repoRoot, docSlug: slug, docConfig: entry, markdown: selected, planContent,
-          turnCount: state.docs[slug]?.writerTurnCount ?? 1,
-          consecutiveTonalRevisions: 0,
-        });
-      });
-    }
-    const winningCandidateRank = winningCandidate?.rank ?? null;
-    const record: HumanReviewRecord = {
-      runDir, target: run.target, section: run.section, winner, winningCandidateRank, blindMapping,
-      reviewedAt: params.reviewedAt ?? new Date().toISOString(),
-      appliedToDoc: params.apply === true,
-      judgeWinnerRank: run.judgeWinnerRank,
-      agreedWithJudge: winningCandidateRank === null || run.judgeWinnerRank === null ? null : winningCandidateRank === run.judgeWinnerRank,
-      feedback: params.feedback ?? "",
+    const pair = params.followUp
+      ? previous && followUpCandidates(run, previous)
+      : !previous && run.ranked.slice(0, 2);
+    if (!pair) throw new Error("This comparison round is unavailable.");
+    const find = (option: "A" | "B") => pair.find((candidate) => candidate.rank === params.blindMapping[option]?.rank);
+    const a = find("A");
+    const b = find("B");
+    if (!a || !b || a === b) throw new Error("The blind mapping must identify the two candidates in this round.");
+    const blindMapping = { A: a, B: b };
+    const drafts = {
+      A: await readHumanReviewCandidate(repoRoot, runDir, a),
+      B: await readHumanReviewCandidate(repoRoot, runDir, b),
     };
+    const seen = new Set<string>();
+    const annotations = params.annotations.map((annotation) => {
+      const draft = drafts[annotation.option];
+      if (!draft || !annotation.id || seen.has(annotation.id) || !annotation.note.trim() ||
+          !Number.isSafeInteger(annotation.startLine) || !Number.isSafeInteger(annotation.endLine) ||
+          annotation.startLine < 1 || annotation.endLine < annotation.startLine ||
+          annotation.endLine > draft.split(/\r?\n/).length) throw new Error("Invalid review annotation.");
+      seen.add(annotation.id);
+      return { ...annotation, quote: reviewExcerpt(draft, annotation.startLine, annotation.endLine) };
+    });
+    const judgeWinnerRank = params.followUp ? null : run.judgeWinnerRank;
+    const winningCandidateRank = winner === "tie" ? null : blindMapping[winner].rank;
+    const round: HumanReviewRound = {
+      winner, blindMapping, winningCandidateRank, judgeWinnerRank, feedback,
+      reviewedAt: new Date().toISOString(),
+      agreedWithJudge: params.followUp ? null : winningCandidateRank === judgeWinnerRank,
+      ...(annotations.length ? { annotations } : {}),
+    };
+    const record: HumanReviewRecord = previous
+      ? { ...previous, followUpRounds: [round] }
+      : { ...round, runDir, target: run.target, section: run.section, appliedToDoc: false };
     await saveHumanReview(repoRoot, record);
     return record;
   }, 5_000);

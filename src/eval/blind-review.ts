@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { readTextIfExists, withDocLock, writeFileAtomic } from "../workspace/fs.js";
-import type { ShadowRubricEntry } from "../types.js";
+import type { HumanReviewAnnotation, ShadowRubricEntry } from "../types.js";
 import type { EvalBattle } from "./runner.js";
 
 export interface BlindReview {
@@ -11,6 +11,7 @@ export interface BlindReview {
   human: "A" | "B" | "tie" | "skip";
   judge: "A" | "B" | "tie";
   note: string;
+  annotations?: HumanReviewAnnotation[];
 }
 
 function canonical(review: BlindReview) {
@@ -39,7 +40,7 @@ function sideBySide(a: string, b: string, width: number) {
 type InteractiveBattle = {
   battle: EvalBattle;
   swapped: boolean;
-  save(human: BlindReview["human"], note: string): Promise<void>;
+  save(human: BlindReview["human"], note: string, annotations?: HumanReviewAnnotation[]): Promise<void>;
 };
 
 export async function runBlindReview(options: {
@@ -64,8 +65,8 @@ export async function runBlindReview(options: {
     for (const battle of battles) {
       if (reviews.has(battle.id)) continue;
       const swapped = randomInt(2) === 1;
-      const save: InteractiveBattle["save"] = async (human, note) => {
-        const review: BlindReview = { battleId: battle.id, swapped, judge: battle.judgment.winner, human, note };
+      const save: InteractiveBattle["save"] = async (human, note, annotations) => {
+        const review: BlindReview = { battleId: battle.id, swapped, judge: battle.judgment.winner, human, note, ...(annotations?.length ? { annotations } : {}) };
         const next = new Map(reviews).set(battle.id, review);
         await writeFileAtomic(checkpoint, JSON.stringify([...next.values()], null, 2) + "\n");
         reviews.set(battle.id, review);

@@ -2,21 +2,25 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { initWorkspace, loadConfig } from "../src/workspace/config.js";
+import { initWorkspace } from "../src/workspace/config.js";
 import {
-  applyHumanReviewDecision,
+  saveHumanReviewRound,
+  describeReviewRound,
+  followUpCandidates,
+  pendingReviewRounds,
   findLatestComparableRun,
   listPendingHumanReviews,
+  loadHumanReview,
   markHumanReviewIngested,
   resolveCompareTarget,
 } from "../src/workspace/human-review.js";
 
-it("applies the blind pick safely and ingests its decision once", async () => {
+it("records two blind rounds without writing the draft and ingests each round once", async () => {
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-human-review-"));
   try {
-    const { config } = await initWorkspace(repoRoot, { targetDoc: "README.md" });
+    await initWorkspace(repoRoot, { targetDoc: "README.md" });
     const runDir = ".proser/runs/readme/2026-12-14-run";
-    const ranked = [1, 2].map((rank) => ({
+    const ranked = [1, 2, 3].map((rank) => ({
       rank, file: `candidate-${rank}.md`, model: "model", source: "writer", average: 4, angle: null,
     }));
     await mkdir(path.join(repoRoot, runDir), { recursive: true });
@@ -25,35 +29,48 @@ it("applies the blind pick safely and ingests its decision once", async () => {
     }));
     await writeFile(path.join(repoRoot, runDir, ranked[0].file), "# First draft\n");
     await writeFile(path.join(repoRoot, runDir, ranked[1].file), "# Second draft\n");
+    await writeFile(path.join(repoRoot, runDir, ranked[2].file), "# Third draft\n");
     const target = path.join(repoRoot, "README.md");
     await writeFile(target, "# New manual edit\n");
-    const decision = {
-      repoRoot, config, runDir, winner: "A" as const,
-      blindMapping: { A: ranked[1], B: ranked[0] },
-      apply: true, feedback: "Keep the second draft's opening.\nThe first buries the payoff.",
-    };
-    expect((await findLatestComparableRun(repoRoot))?.runDir).toBe(runDir);
-    await expect(applyHumanReviewDecision(decision)).rejects.toThrow("changed since this run");
+    const annotation = { id: "note", option: "A" as const, startLine: 1, endLine: 1, quote: "", note: "This is direct." };
+    const run = (await findLatestComparableRun(repoRoot))!;
+    const record = await saveHumanReviewRound({
+      repoRoot, runDir, winner: "A", blindMapping: { A: ranked[1], B: ranked[0] },
+      feedback: "Keep this opening.\nKeep this pacing.", annotations: [annotation],
+    });
+    expect(record).toMatchObject({ winner: "A", winningCandidateRank: 2, appliedToDoc: false, agreedWithJudge: false });
+    expect(record.annotations?.[0].quote).toBe("# Second draft");
+    expect(describeReviewRound(record)).toContain("Option A (Candidate 2) lines 1–1");
+    expect(followUpCandidates(run, record)?.map(({ rank }) => rank)).toEqual([2, 3]);
     expect(await readFile(target, "utf8")).toBe("# New manual edit\n");
-    await writeFile(target, "# First draft\n");
-    const record = await applyHumanReviewDecision(decision);
-    expect(record).toMatchObject({ winner: "A", winningCandidateRank: 2, appliedToDoc: true, agreedWithJudge: false });
-    expect(await readFile(target, "utf8")).toBe("# Second draft\n");
-    expect(await listPendingHumanReviews(repoRoot)).toEqual([record]);
     await expect(markHumanReviewIngested(repoRoot, runDir, async () => { throw new Error("Coach unavailable"); }))
       .rejects.toThrow("Coach unavailable");
-    expect(await listPendingHumanReviews(repoRoot)).toEqual([record]);
     const ingest = vi.fn(async () => {});
     await Promise.all([markHumanReviewIngested(repoRoot, runDir, ingest), markHumanReviewIngested(repoRoot, runDir, ingest)]);
     expect(ingest).toHaveBeenCalledExactlyOnceWith(record);
     expect(await listPendingHumanReviews(repoRoot)).toEqual([]);
-    expect(await applyHumanReviewDecision(decision)).toMatchObject({ ingestedAt: expect.any(String) });
+
+    const replay = await saveHumanReviewRound({
+      repoRoot, runDir, winner: "tie", blindMapping: { A: ranked[2], B: ranked[1] },
+      feedback: "Either works.", annotations: [], followUp: true,
+    });
+    expect(followUpCandidates(run, replay)).toBeUndefined();
+    expect(pendingReviewRounds(replay).map(({ index }) => index)).toEqual([1]);
+    expect((await listPendingHumanReviews(repoRoot))[0]).toEqual(replay);
+    await markHumanReviewIngested(repoRoot, runDir);
+    expect(await listPendingHumanReviews(repoRoot)).toEqual([]);
+    expect(await readFile(target, "utf8")).toBe("# New manual edit\n");
+    for (const winner of ["C", "blend", "none"] as const) {
+      const legacy = { ...record, winner, appliedToDoc: true, blindMapping: { ...record.blindMapping, C: ranked[2] } };
+      await writeFile(path.join(repoRoot, runDir, "human-review.json"), JSON.stringify(legacy));
+      expect(await loadHumanReview(repoRoot, runDir)).toMatchObject({ winner, appliedToDoc: true });
+    }
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
   }
 });
 
-it("resolves nested worktree and external paths and applies a winner in the owning checkout", async () => {
+it("resolves nested worktree and external paths and saves a review in the owning checkout", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "proser-compare-worktrees-"));
   try {
     const cwd = path.join(root, "main");
@@ -95,11 +112,12 @@ it("resolves nested worktree and external paths and applies a winner in the owni
     const resolved = await resolveCompareTarget(cwd, `${worktreeRel}/${latest}`);
     expect(resolved).not.toBeNull();
     const { repoRoot, run } = resolved!;
-    await applyHumanReviewDecision({
-      repoRoot, runDir: run.runDir, config: await loadConfig(repoRoot),
-      winner: "B", blindMapping: { A: ranked[0], B: ranked[1] }, apply: true,
+    await saveHumanReviewRound({
+      repoRoot, runDir: run.runDir, winner: "B", blindMapping: { A: ranked[0], B: ranked[1] },
+      feedback: "", annotations: [],
     });
-    expect(await readFile(path.join(worktree, "README.md"), "utf8")).toBe("# Second draft\n");
+    expect(await readFile(path.join(worktree, latest, "human-review.json"), "utf8")).toContain('"appliedToDoc": false');
+    expect(await readFile(path.join(worktree, "README.md"), "utf8")).toBe("# First draft\n");
     expect(await readFile(path.join(cwd, "README.md"), "utf8")).toBe("# Main checkout\n");
   } finally {
     await rm(root, { recursive: true, force: true });

@@ -1,20 +1,6 @@
 export type CompareViewMode = "single" | "side-by-side";
 
-export type CompareDecisionChoiceId = "option" | "tie" | "blend" | "none";
-
-export interface KeybindingHint {
-  key: string;
-  label: string;
-  shortLabel?: string;
-}
-
-export interface DecisionChoice {
-  id: string;
-  kind: CompareDecisionChoiceId;
-  optionIndex?: number;
-  label: string;
-  hint: string;
-}
+export type CompareDecisionChoiceId = "option" | "tie";
 
 export interface ProvenanceRow {
   label: string;
@@ -37,52 +23,26 @@ export const COMPARE_HEADER_COPY = {
     off: "Diff: Off",
   },
   emptyState: "No multi-candidate draft run found to compare.",
-  loadingState: "Loading candidate drafts...",
 } as const;
 
-export const COMPARE_KEYBINDINGS: readonly KeybindingHint[] = [
-  { key: "f", label: "Flow view", shortLabel: "Flow" },
-  { key: "Tab", label: "Toggle view", shortLabel: "View" },
-  { key: "<-/->", label: "Cycle options", shortLabel: "Options" },
-  { key: "j/k/PgUp/PgDn", label: "Scroll", shortLabel: "Scroll" },
-  { key: "[/]", label: "Section jump", shortLabel: "Section" },
-  { key: "d", label: "Diff lens", shortLabel: "Diff" },
-  { key: "Enter", label: "Decide", shortLabel: "Decide" },
-  { key: "q", label: "Quit", shortLabel: "Quit" },
-];
-
-export const COMPARE_FLOW_COPY = {
-  mode: "Flow",
-  allOptions: "All options",
-  controls: "1/2/3 Option · a Stack all · d Diff · f Viewport · Enter Decide · q Quit",
-  compactControls: "1-3 · a All · d Diff · f View · ↵ Decide · q",
-} as const;
-
-export const COMPARE_DRAWER_KEYBINDINGS: readonly KeybindingHint[] = [
-  { key: "Up/Down", label: "Choose outcome" },
-  { key: "Space", label: "Toggle apply to disk" },
-  { key: "Enter", label: "Save decision" },
-  { key: "Esc", label: "Back to drafts" },
-];
-
-export const COMPARE_DECISION_COPY = {
-  drawerTitle: "Record decision & feedback",
-  winnerPrompt: "Which option serves the reader best?",
-  tieLabel: "Tie",
-  tieHint: "Equally strong; no clear winner",
-  blendLabel: "Blend / Mix",
-  blendHint: "Combine elements across options in the next pass",
-  noneLabel: "None - keep current",
-  noneHint: "Leave the current document unchanged",
-  feedbackLabel: "Feedback note (optional)",
-  feedbackPlaceholder: "What worked, what missed, or what to blend next...",
-  applyToDiskLabel: "Apply selected option to disk",
-  applyToDiskOn: "[x] Apply selected option to disk",
-  applyToDiskOff: "[ ] Apply selected option to disk",
-  submitLabel: "Save decision",
-  savingLabel: "Saving decision...",
-  newLineHint: "New line",
-  cancelLabel: "Cancel",
+export const COMPARE_REVIEW_COPY = {
+  flow: "Flow",
+  stacked: "Stacked",
+  feedback: "Shared feedback",
+  annotations: "Annotations",
+  saveNote: "Save note",
+  save: "Save review",
+  cancel: "Cancel",
+  delete: "[×]",
+  tie: "Tie",
+  verdictRequired: "Choose A, B, or Tie.",
+  saving: "Saving review…",
+  ideHints: "Tab Controls · Ctrl+Enter Save · Esc Shortcuts · Click/drag lines to annotate",
+  flowHints: "1/2 Option · S Stack · D Diff · F View · I Edit · ↵ Vote · Q",
+  compactFlowHints: "1/2 S Stack D Diff F View I Edit ↵ Vote Q",
+  shortcutHints: "1/2 Option · S Stack · D Diff · I Feedback · Enter Verdict · Q Quit",
+  nextRound: "Compare winner vs next candidate",
+  nextRoundAfterTie: "Compare finalist vs next candidate",
 } as const;
 
 export const COMPARE_REVEAL_COPY = {
@@ -91,13 +51,10 @@ export const COMPARE_REVEAL_COPY = {
     agreed: "Agreed with judge",
     overrode: "Overrode judge",
     neutral: "No single winner",
-    keptCurrent: "Kept current draft",
   },
   winnerTag: "Your pick",
   judgePickTag: "Judge #1",
   savedPrefix: "Decision saved",
-  appliedToDiskSuffix: "and applied to disk",
-  keptOnDiskSuffix: "(current file kept on disk)",
   exitHint: "Press q or Enter to exit",
 } as const;
 
@@ -111,81 +68,6 @@ export function blindOptionLetter(index: number): string {
 
 export function blindOptionLabel(index: number): string {
   return `Option ${blindOptionLetter(index)}`;
-}
-
-export function formatWordCount(words: number): string {
-  const count = Math.max(0, Math.round(words));
-  return `${count} ${count === 1 ? "word" : "words"}`;
-}
-
-export function formatScrollPosition(currentLine: number, totalLines: number): string {
-  const safeTotal = Math.max(1, Math.floor(totalLines));
-  const clamped = Math.min(safeTotal, Math.max(1, Math.floor(currentLine)));
-  const percent = Math.round((clamped / safeTotal) * 100);
-  return `L${clamped}/${safeTotal} (${percent}%)`;
-}
-
-export function formatHeaderStatus(params: {
-  activeLabel: string;
-  viewMode: CompareViewMode;
-  diffLens: boolean;
-  wordCount: number;
-  currentLine: number;
-  totalLines: number;
-}): string {
-  const parts = [
-    params.activeLabel,
-    COMPARE_HEADER_COPY.viewMode[params.viewMode],
-    params.diffLens ? COMPARE_HEADER_COPY.diffLens.on : COMPARE_HEADER_COPY.diffLens.off,
-    formatWordCount(params.wordCount),
-    formatScrollPosition(params.currentLine, params.totalLines),
-  ];
-  return parts.join(" | ");
-}
-
-export function formatKeybindingLegend(
-  hints: readonly KeybindingHint[] = COMPARE_KEYBINDINGS,
-  compact = false,
-): string {
-  return hints
-    .map((hint) => `${hint.key} ${compact && hint.shortLabel ? hint.shortLabel : hint.label}`)
-    .join("  ");
-}
-
-export function buildDecisionChoices(optionCount: number): DecisionChoice[] {
-  const safeCount = Math.max(1, Math.floor(optionCount));
-  const choices: DecisionChoice[] = [];
-  for (let i = 0; i < safeCount; i++) {
-    const label = blindOptionLabel(i);
-    choices.push({
-      id: `option-${i}`,
-      kind: "option",
-      optionIndex: i,
-      label,
-      hint: `Pick ${label} as the winner`,
-    });
-  }
-  choices.push(
-    {
-      id: "tie",
-      kind: "tie",
-      label: COMPARE_DECISION_COPY.tieLabel,
-      hint: COMPARE_DECISION_COPY.tieHint,
-    },
-    {
-      id: "blend",
-      kind: "blend",
-      label: COMPARE_DECISION_COPY.blendLabel,
-      hint: COMPARE_DECISION_COPY.blendHint,
-    },
-    {
-      id: "none",
-      kind: "none",
-      label: COMPARE_DECISION_COPY.noneLabel,
-      hint: COMPARE_DECISION_COPY.noneHint,
-    },
-  );
-  return choices;
 }
 
 export function formatProvenanceLine(row: ProvenanceRow): string {
@@ -210,25 +92,10 @@ export function formatJudgeAgreement(params: {
   pickedOptionIndex?: number;
   judgeWinnerIndex?: number;
 }): string {
-  if (params.decisionKind === "none") {
-    return COMPARE_REVEAL_COPY.judgeAgreement.keptCurrent;
-  }
   if (params.decisionKind !== "option" || params.pickedOptionIndex === undefined || params.judgeWinnerIndex === undefined) {
     return COMPARE_REVEAL_COPY.judgeAgreement.neutral;
   }
   return params.pickedOptionIndex === params.judgeWinnerIndex
     ? COMPARE_REVEAL_COPY.judgeAgreement.agreed
     : COMPARE_REVEAL_COPY.judgeAgreement.overrode;
-}
-
-export function formatSavedConfirmation(params: {
-  decisionLabel: string;
-  appliedToDisk: boolean;
-  targetPath?: string;
-}): string {
-  const targetSuffix = params.targetPath ? `: ${params.targetPath}` : "";
-  if (params.appliedToDisk) {
-    return `${COMPARE_REVEAL_COPY.savedPrefix} (${params.decisionLabel}) ${COMPARE_REVEAL_COPY.appliedToDiskSuffix}${targetSuffix}.`;
-  }
-  return `${COMPARE_REVEAL_COPY.savedPrefix} (${params.decisionLabel}) ${COMPARE_REVEAL_COPY.keptOnDiskSuffix}.`;
 }

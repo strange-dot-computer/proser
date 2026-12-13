@@ -1,7 +1,8 @@
+import type { HumanReviewAnnotation, HumanReviewVerdict } from "../types.js";
 import type { ReaderMode } from "./reader-mode.js";
 import type { Key } from "ink";
 import {
-  buildDecisionChoices, type CompareViewMode, type DecisionChoice,
+  type CompareViewMode,
 } from "./copy.js";
 import { graphemes, jumpSection, terminalText } from "./reader.js";
 
@@ -18,14 +19,20 @@ export function readerMode(state: Pick<ReaderState, "modeOverride">, columns: nu
   return state.modeOverride ?? (columns < 65 ? "flow" : "viewport");
 }
 
-export function mouseWheelLines(input: string): number | undefined {
-  const report = /^(?:\x1b)?\[<(\d+);\d+;\d+([Mm])$/.exec(input);
+export function parseMouse(input: string) {
+  const report = /^(?:\x1b)?\[<(\d+);(\d+);(\d+)([Mm])$/.exec(input);
   if (!report) return undefined;
-  if (report[2] === "M") {
-    if (report[1] === "64") return -3;
-    if (report[1] === "65") return 3;
-  }
-  return 0;
+  const button = Number(report[1]);
+  const pressed = report[4] === "M";
+  return {
+    x: Number(report[2]), y: Number(report[3]),
+    kind: button === 0 ? (pressed ? "press" : "release") : "other",
+    wheel: pressed && button === 64 ? -3 : pressed && button === 65 ? 3 : 0,
+  } as const;
+}
+
+export function mouseWheelLines(input: string): number | undefined {
+  return parseMouse(input)?.wheel;
 }
 
 export function readerView(state: ReaderState, columns: number): CompareViewMode {
@@ -50,12 +57,14 @@ export function updateReader(state: ReaderState, input: string, key: Partial<Key
   if (input === "f" && !key.ctrl) {
     return { ...state, modeOverride: mode === "flow" ? "viewport" : "flow" };
   }
-  if (input === "a" && !key.ctrl) return mode === "flow" ? { ...state, stacked: !state.stacked } : state;
+  if (input === "s" && !key.ctrl) {
+    return mode === "flow" || readerView(state, status.columns) === "single" ? { ...state, stacked: !state.stacked } : state;
+  }
   if (mode === "viewport" && (key.tab || input === "v")) {
-    return { ...state, viewOverride: readerView(state, status.columns) === "single" ? "side-by-side" : "single" };
+    return { ...state, stacked: false, viewOverride: readerView(state, status.columns) === "single" ? "side-by-side" : "single" };
   }
   if (input === "d" && !key.ctrl) return { ...state, lens: !state.lens };
-  const option = /^[123]$/.test(input) ? Number(input) - 1 : undefined;
+  const option = /^[123]$/.test(input) ? Number(input) - 1 : input === "a" ? 0 : input === "b" ? 1 : undefined;
   if (key.leftArrow || key.rightArrow || (option !== undefined && option < status.optionCount)) {
     const step = key.leftArrow ? -1 : 1;
     return { ...state, stacked: false, active: option ?? (state.active + step + status.optionCount) % status.optionCount };
@@ -76,37 +85,68 @@ export function updateReader(state: ReaderState, input: string, key: Partial<Key
   return { ...state, offset: Math.max(0, Math.min(status.maxOffset, offset)) };
 }
 
-export interface DecisionState {
-  choiceIndex: number;
-  canApply: boolean;
-  apply: boolean;
-  focus: "choices" | "feedback";
+export interface TextInput {
   feedback: string;
   cursor: number;
 }
 
-export function initialDecision(active: number, canApply: boolean): DecisionState {
-  return { choiceIndex: active, canApply, apply: canApply, focus: "choices", feedback: "", cursor: 0 };
+export type ReviewFocus = "feedback" | "annotations" | "verdict" | "save";
+export type AnnotationAnchor = Pick<HumanReviewAnnotation, "option" | "startLine" | "endLine" | "quote">;
+export interface ReviewState {
+  ide: boolean;
+  focus: ReviewFocus;
+  feedback: TextInput;
+  annotations: HumanReviewAnnotation[];
+  selected: number;
+  verdict: HumanReviewVerdict | null;
+  composer?: { annotation: HumanReviewAnnotation; input: TextInput };
 }
 
-function choose(state: DecisionState, choiceIndex: number, choices: DecisionChoice[]): DecisionState {
-  const index = Math.max(0, Math.min(choices.length - 1, choiceIndex));
-  return index === state.choiceIndex ? state : {
-    ...state, choiceIndex: index, apply: state.canApply && choices[index].kind === "option",
+export const verdicts = ["A", "B", "tie"] as const;
+
+export function initialReview(columns: number, mode?: ReaderMode): ReviewState {
+  return {
+    ide: columns >= 65 && mode !== "flow", focus: "feedback",
+    feedback: { feedback: "", cursor: 0 }, annotations: [], selected: 0, verdict: null,
   };
 }
 
-export function updateDecision(state: DecisionState, input: string, key: Partial<Key>, optionCount: number, paste = false): DecisionState {
-  const choices = buildDecisionChoices(optionCount);
-  if (key.tab && !paste) return { ...state, focus: state.focus === "choices" ? "feedback" : "choices" };
-  if (state.focus === "choices" && !paste) {
-    if (key.upArrow) return choose(state, state.choiceIndex - 1, choices);
-    if (key.downArrow) return choose(state, state.choiceIndex + 1, choices);
-    if (input === " ") return state.canApply && choices[state.choiceIndex].kind === "option"
-      ? { ...state, apply: !state.apply } : state;
-    if (!input || key.ctrl || key.meta) return state;
-  }
+export function cycleReviewFocus(state: ReviewState, backwards: boolean): ReviewState {
+  const controls: ReviewFocus[] = ["feedback", ...(state.annotations.length ? ["annotations" as const] : []), "verdict", "save"];
+  const index = controls.indexOf(state.focus);
+  return { ...state, focus: controls[(index + (backwards ? -1 : 1) + controls.length) % controls.length] };
+}
 
+export function escapeReview(state: ReviewState): ReviewState {
+  return state.composer ? { ...state, composer: undefined, focus: state.annotations.length ? "annotations" : "feedback" }
+    : { ...state, ide: !state.ide, focus: "feedback" };
+}
+
+export function startAnnotation(state: ReviewState, annotation: HumanReviewAnnotation): ReviewState {
+  return { ...state, focus: "annotations", composer: {
+    annotation, input: { feedback: annotation.note, cursor: annotation.note.length },
+  } };
+}
+
+export function saveAnnotation(state: ReviewState): ReviewState {
+  if (!state.composer?.input.feedback.trim()) return state;
+  const annotation = { ...state.composer.annotation, note: state.composer.input.feedback };
+  const annotations = [...state.annotations];
+  const oldIndex = annotations.findIndex(({ id }) => id === annotation.id);
+  const selected = oldIndex < 0 ? annotations.length : oldIndex;
+  annotations[selected] = annotation;
+  return { ...state, annotations, selected, composer: undefined, focus: "annotations" };
+}
+
+export function deleteAnnotation(state: ReviewState, index: number): ReviewState {
+  const annotations = state.annotations.filter((_, i) => i !== index);
+  return {
+    ...state, annotations, composer: state.composer?.annotation.id === state.annotations[index]?.id ? undefined : state.composer,
+    selected: Math.max(0, Math.min(index, annotations.length - 1)), focus: annotations.length ? "annotations" : "feedback",
+  };
+}
+
+export function updateTextInput(state: TextInput, input: string, key: Partial<Key>, paste = false): TextInput {
   const feedback = state.feedback;
   const previous = () => [...graphemes.segment(feedback.slice(0, state.cursor))].at(-1)?.index ?? 0;
   const next = () => state.cursor + ([...graphemes.segment(feedback.slice(state.cursor))][0]?.segment.length ?? 0);
@@ -137,7 +177,6 @@ export function updateDecision(state: DecisionState, input: string, key: Partial
   const inserted = key.return ? "\n" : terminalText(input);
   return inserted ? {
     ...state,
-    focus: "feedback",
     cursor: state.cursor + inserted.length,
     feedback: feedback.slice(0, state.cursor) + inserted + feedback.slice(state.cursor),
   } : state;
