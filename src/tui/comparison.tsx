@@ -5,10 +5,10 @@ import type { HumanReviewAnnotation, HumanReviewVerdict } from "../types.js";
 import { reviewExcerpt } from "../workspace/human-review.js";
 import { COMPARE_HEADER_COPY, COMPARE_REVEAL_COPY, COMPARE_REVIEW_COPY as COPY } from "./copy.js";
 import {
-  classifyDiff, graphemes, layoutReader, parseReaderMarkdown, renderFlowDraft, terminalText, wrapRanges,
+  classifyDiff, graphemes, layoutReader, parseReaderMarkdown, renderFlowDraft, terminalText,
   type ReaderRow,
 } from "./reader.js";
-import { controlRegions, hitTest, lineRange, paneLineRegions, type HitRegion, type ReviewHit } from "./review-layout.js";
+import { controlRegions, hitTest, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout, type HitRegion, type ReviewHit } from "./review-layout.js";
 import type { ReaderMode } from "./reader-mode.js";
 import {
   cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, parseMouse, readerMode, readerPair, readerView,
@@ -69,19 +69,10 @@ function DraftLine({ line, selected, lens, changed, gutter }: {
   );
 }
 
-function inputRows(input: TextInput, width: number, height: number, focused: boolean): ReactNode[] {
-  let offset = 0;
-  const rows = input.feedback.split("\n").flatMap((line) => {
-    const startOffset = offset;
-    offset += line.length + 1;
-    return wrapRanges(line, Math.max(1, width - 3)).map(({ start, end }) => ({
-      text: line.slice(start, end), start: startOffset + start,
-    }));
-  });
-  const cursorRow = Math.max(0, rows.findLastIndex((row) => row.start <= input.cursor));
-  const first = focused ? Math.max(0, cursorRow - height + 1) : 0;
+function inputRows(input: TextInput, layout: ReturnType<typeof layoutTextInput>, focused: boolean): ReactNode[] {
+  const { rows, cursorRow, first, height } = layout;
   return Array.from({ length: height }, (_, index) => {
-    const row = rows[first + index];
+    const row = rows[index];
     const position = Math.min(row?.text.length ?? 0, input.cursor - (row?.start ?? 0));
     const cursor = focused && first + index === cursorRow
       ? graphemes.segment(row.text.slice(position))[Symbol.iterator]().next().value?.segment ?? " "
@@ -154,12 +145,12 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     leftWidth - gutter, 1, false,
   ) : undefined, [stacked, flow, reveal, markdown, rightIndex, leftIndex, leftWidth, gutter]);
   const allRows = stackedLayout ? [...layout.rows, { changed: false }, ...stackedLayout.rows] : layout.rows;
-  const feedbackHeight = flow ? 4 : 2;
-  const composerHeight = review.composer ? 4 : 0;
-  const annotationCount = Math.min(review.annotations.length, 3);
-  const hasAnnotations = annotationCount > 0 || review.composer !== undefined;
-  const dockHeight = review.ide ? feedbackHeight + 2 + composerHeight + annotationCount + Number(hasAnnotations) + Number(Boolean(error || busy)) : 0;
-  const viewport = Math.max(1, lines - dockHeight - 4);
+  const { feedbackHeight, annotationCount, hasAnnotations, noteLimit, viewportWithoutNote } = reviewDockLayout({
+    lines, flow, ide: review.ide, annotations: review.annotations.length,
+    composing: Boolean(review.composer), notice: Boolean(error || busy),
+  });
+  const noteLayout = review.composer ? layoutTextInput(review.composer.input, columns, noteLimit, true) : undefined;
+  const viewport = Math.max(0, viewportWithoutNote - (noteLayout?.height ?? 0));
   const maxOffset = Math.max(0, allRows.length - viewport);
   const offset = Math.min(reader.offset, maxOffset);
   const mainSections = reader.active === leftIndex ? layout.leftSections : layout.rightSections;
@@ -256,7 +247,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
       return;
     }
     if (review.composer) {
-      if (key.return) setReview(saveAnnotation);
+      if (key.return && !key.shift) setReview(saveAnnotation);
       else setReview((state) => state.composer
         ? { ...state, composer: { ...state.composer, input: updateTextInput(state.composer.input, input, key) } } : state);
       return;
@@ -333,13 +324,14 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     if (review.ide) {
       screen.push(<Text bold color={review.focus === "feedback" ? "cyan" : undefined}>{COPY.feedback}</Text>);
       regions.push({ x: 1, y: screen.length, width: columns, height: feedbackHeight + 1, hit: { kind: "feedback" } });
-      screen.push(...inputRows(review.feedback, columns, feedbackHeight, !review.composer && review.focus === "feedback"));
+      const feedbackFocused = !review.composer && review.focus === "feedback";
+      screen.push(...inputRows(review.feedback, layoutTextInput(review.feedback, columns, feedbackHeight, false, feedbackFocused), feedbackFocused));
       if (hasAnnotations) screen.push(<Text bold color={review.focus === "annotations" ? "cyan" : undefined}>{COPY.annotations}</Text>);
-      if (review.composer) {
+      if (review.composer && noteLayout) {
         const { annotation, input } = review.composer;
         screen.push(<Text wrap="truncate-end" bold>{annotation.option} L{annotation.startLine}–{annotation.endLine}</Text>);
         screen.push(<Text wrap="truncate-end" dimColor>{terminalText(annotation.quote).replace(/\n/g, " ")}</Text>);
-        screen.push(...inputRows(input, columns, 1, true));
+        screen.push(...inputRows(input, noteLayout, true));
         controls([{ label: `[${COPY.saveNote}]`, hit: { kind: "saveAnnotation" } }, { label: `[${COPY.cancel}]`, hit: { kind: "cancelAnnotation" } }]);
       }
       const start = Math.min(Math.max(0, review.selected - 1), review.annotations.length - annotationCount);
@@ -369,7 +361,7 @@ function Comparison({ options, target, initialMode, savedReveal, onSubmit }: Com
     screen.push(<Text dimColor wrap="truncate-end">{review.ide ? COPY.ideHints : COPY.shortcutHints}</Text>);
   }
 
-  return <Box flexDirection="column" height={flowReading ? 2 : undefined} overflow="hidden">
+  return <Box flexDirection="column" height={flowReading ? 2 : Math.min(lines, screen.length)} overflow="hidden">
     {screen.map((node, index) => <Box key={index} height={1} flexShrink={0}>{node}</Box>)}
   </Box>;
 }

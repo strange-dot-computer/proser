@@ -8,7 +8,7 @@ import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
 import { resolveComparison } from "../src/tui/compare.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
-import { controlRegions, hitTest, lineRange, paneLineRegions } from "../src/tui/review-layout.js";
+import { controlRegions, hitTest, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
 import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
 
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {
@@ -159,6 +159,32 @@ it.each([
 it("deletes forward with Ctrl+D without moving the cursor", () => {
   expect(updateTextInput({ feedback: "abc", cursor: 1 }, "d", { ctrl: true }))
     .toEqual({ feedback: "ac", cursor: 1 });
+});
+
+it.each([
+  ["Option+Delete trims a word and trailing whitespace", "foo.bar  ", 9, "", { delete: true, meta: true }, "foo.", 4],
+  ["Option+Backspace stops at the punctuation boundary", "foo.", 4, "", { backspace: true, meta: true }, "foo", 3],
+  ["Ctrl+W at a newline joins only the adjacent lines", "foo\nbar", 4, "w", { ctrl: true }, "foobar", 3],
+  ["raw Option+Delete preserves text after a mid-line cursor", "one β2_ two", 7, "\x1b\x7f", {}, "one  two", 4],
+  ["raw Option+Backspace stops at the start of an indented line", "foo\n  ", 6, "\x1b\x08", {}, "foo\n", 4],
+] as const)("%s", (_name, feedback, cursor, input, key, expected, offset) => {
+  expect(updateTextInput({ feedback, cursor }, input, key)).toEqual({ feedback: expected, cursor: offset });
+});
+
+it("grows the annotation box with wrapped lines, then scrolls within the cap", () => {
+  const options = { lines: 17, flow: false, ide: true, annotations: 0, composing: true, notice: false };
+  const layout = (feedback: string, cursor = feedback.length) => {
+    const budget = reviewDockLayout(options);
+    const editor = layoutTextInput({ feedback, cursor }, 8, budget.noteLimit, true);
+    return { editor, viewport: budget.viewportWithoutNote - editor.height };
+  };
+  expect(layout("abc")).toMatchObject({ editor: { height: 1, first: 0 }, viewport: 4 });
+  expect(layout("abc def\nghi")).toMatchObject({ editor: { height: 3, first: 0 }, viewport: 2 });
+  const overflow = layout("abc def\nghi\njkl\nmno");
+  expect(overflow).toMatchObject({ editor: { height: 4, first: 1 }, viewport: 1 });
+  expect(overflow.editor.rows.map(({ text }) => text.trim())).toEqual(["def", "ghi", "jkl", "mno"]);
+  expect(layout("abc def\nghi\njkl\nmno", 0).editor.first).toBe(0);
+  expect(reviewDockLayout({ ...options, lines: 13 }).noteLimit).toBe(1);
 });
 
 it("resolves the latest complete comparable run or the explicitly requested run", async () => {

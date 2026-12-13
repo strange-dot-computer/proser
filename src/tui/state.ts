@@ -167,7 +167,27 @@ export function updateTextInput(state: TextInput, input: string, key: Partial<Ke
       const offset = [...graphemes.segment(line)][column]?.index ?? line.length;
       return { ...state, cursor: start + offset };
     }
-    if (key.backspace || key.delete || input === "\x7f" || input === "\x08") {
+    const backward = key.backspace || key.delete;
+    if ((backward && key.meta) || (key.ctrl && input === "w") || input === "\x1b\x7f" || input === "\x1b\x08") {
+      let cursor = state.cursor;
+      if (feedback[cursor - 1] === "\n") {
+        cursor--;
+      } else {
+        const line = feedback.slice(lineStart, cursor).replace(/[ \t]+$/, "");
+        const segments = [...graphemes.segment(line)];
+        const isWord = (segment: string) => /^[\p{L}\p{N}_]/u.test(segment);
+        const last = segments.pop();
+        if (last) {
+          const word = isWord(last.segment);
+          while (segments.length && !/^[ \t]/.test(segments.at(-1)!.segment) && isWord(segments.at(-1)!.segment) === word) {
+            segments.pop();
+          }
+        }
+        cursor = lineStart + segments.reduce((length, { segment }) => length + segment.length, 0);
+      }
+      return { cursor, feedback: feedback.slice(0, cursor) + feedback.slice(state.cursor) };
+    }
+    if (backward || input === "\x7f" || input === "\x08") {
       const cursor = previous();
       return { cursor, feedback: feedback.slice(0, cursor) + feedback.slice(state.cursor) };
     }
