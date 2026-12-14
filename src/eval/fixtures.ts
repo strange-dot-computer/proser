@@ -20,14 +20,13 @@ import type {
   TurnDepthBucket,
 } from "./types.js";
 
-const REPOS: readonly CorpusRepo[] = ["verdict", "Protorip", "PuddleDB"];
 const DEFAULT_MIN_SLOP_OCCURRENCES = 3;
 const MAX_SAMPLES_PER_PATTERN = 3;
 const MAX_EXEMPLARS_PER_SURFACE = 5;
 const FALLBACK_VOICE_EXEMPLAR =
   "State what the tool does in the first two sentences using plain verbs. Show one runnable example before explaining options, and keep paragraphs under four sentences.";
 
-const repoSchema = z.enum(["verdict", "Protorip", "PuddleDB"]);
+const repoSchema = z.string().trim().min(1);
 const splitSchema = z.enum(["dev", "holdout"]);
 const trackSchema = z.enum(["A", "B"]);
 const generalizabilitySchema = z.enum(["durable_taste", "project_specific", "one_off_fact"]);
@@ -68,11 +67,7 @@ const calibrationPairSetSchema = z.object({
     total: z.number().int().nonnegative(),
     dev: z.number().int().nonnegative(),
     holdout: z.number().int().nonnegative(),
-    byRepo: z.object({
-      verdict: z.number().int().nonnegative(),
-      Protorip: z.number().int().nonnegative(),
-      PuddleDB: z.number().int().nonnegative(),
-    }).strict(),
+    byRepo: z.record(repoSchema, z.number().int().nonnegative()),
   }).strict(),
   pairs: z.array(calibrationPairSchema),
 }).strict();
@@ -163,13 +158,6 @@ const evalFixtureSchema = z.object({
   trackB: trackBConfigSchema.optional(),
   referenceExcerpt: z.string().trim().min(1).optional(),
 }).strict().superRefine((fixture, ctx) => {
-  if (fixture.repo === "PuddleDB" && fixture.split !== "holdout") {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: `Fixture "${fixture.id}" belongs to PuddleDB and must be in the holdout split.`,
-      path: ["split"],
-    });
-  }
   if (fixture.tracks.includes("B") && !fixture.trackB) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -218,9 +206,9 @@ function slugify(value: string): string {
   return slug || "general";
 }
 
-function assertValidRepoSplit(repo: CorpusRepo, split: EvalSplit, context: string): void {
-  if (repo === "PuddleDB" && split !== "holdout") {
-    throw new Error(`Invalid split assignment (${context}): PuddleDB must always be in the holdout split.`);
+function assertValidRepoSplit(repo: CorpusRepo, split: EvalSplit, context: string, holdoutRepos: ReadonlySet<CorpusRepo>): void {
+  if (holdoutRepos.has(repo) && split !== "holdout") {
+    throw new Error(`Invalid split assignment (${context}): ${repo} must be in the holdout split.`);
   }
 }
 
@@ -228,8 +216,9 @@ export function assignEvalSplit(
   repo: CorpusRepo,
   docPath: string,
   existingSplits?: ReadonlyMap<string, EvalSplit>,
+  holdoutRepos?: ReadonlySet<CorpusRepo>,
 ): EvalSplit {
-  if (repo === "PuddleDB") {
+  if (holdoutRepos?.has(repo)) {
     return "holdout";
   }
   const key = docSplitKey(repo, docPath);
@@ -239,13 +228,12 @@ export function assignEvalSplit(
   }
   const digest = sha256(key);
   const bucket = Number.parseInt(digest.slice(0, 2), 16);
-  // Protorip: 50% dev / 50% holdout; verdict: ~65% dev / ~35% holdout.
-  const devThreshold = repo === "Protorip" ? 128 : 166;
-  return bucket < devThreshold ? "dev" : "holdout";
+  return bucket < 166 ? "dev" : "holdout";
 }
 
 function parseSplitOverrides(
   overrides: Readonly<Record<string, EvalSplit>> | undefined,
+  holdoutRepos: ReadonlySet<CorpusRepo>,
 ): Map<string, EvalSplit> {
   const parsed = new Map<string, EvalSplit>();
   if (!overrides) return parsed;
@@ -256,7 +244,7 @@ function parseSplitOverrides(
     }
     const repo = repoSchema.parse(rawKey.slice(0, sep));
     const docPath = normalizeDocPath(rawKey.slice(sep + 2));
-    assertValidRepoSplit(repo, split, rawKey);
+    assertValidRepoSplit(repo, split, rawKey, holdoutRepos);
     parsed.set(docSplitKey(repo, docPath), split);
   }
   return parsed;
@@ -265,10 +253,11 @@ function parseSplitOverrides(
 function assertNoSplitLeakage(
   items: ReadonlyArray<{ id: string; repo: CorpusRepo; docPath: string; split: EvalSplit }>,
   label: string,
+  holdoutRepos: ReadonlySet<CorpusRepo>,
 ): void {
   const seen = new Map<string, EvalSplit>();
   for (const item of items) {
-    assertValidRepoSplit(item.repo, item.split, `${label} "${item.id}"`);
+    assertValidRepoSplit(item.repo, item.split, `${label} "${item.id}"`, holdoutRepos);
     const key = docSplitKey(item.repo, item.docPath);
     const prev = seen.get(key);
     if (prev && prev !== item.split) {
@@ -530,7 +519,8 @@ export async function consolidateCorpusAssets(
     throw new Error(`minSlopOccurrences must be a positive integer, received ${minSlopOccurrences}.`);
   }
 
-  const overrides = parseSplitOverrides(options.splitOverrides);
+  const holdoutRepos = new Set(options.holdoutRepos?.map((repo) => repoSchema.parse(repo)));
+  const overrides = parseSplitOverrides(options.splitOverrides, holdoutRepos);
   const outputDir = options.outputDir ?? path.join(getProserStateDir(options.repoRoot), "evals", "corpus");
 
   return withDocLock(options.repoRoot, "eval-corpus-consolidation", async () => {
@@ -547,7 +537,7 @@ export async function consolidateCorpusAssets(
         const sep = key.indexOf("::");
         if (sep > 0) {
           const repo = repoSchema.parse(key.slice(0, sep));
-          assertValidRepoSplit(repo, split, `split-manifest ${key}`);
+          assertValidRepoSplit(repo, split, `split-manifest ${key}`, holdoutRepos);
           existingSplits.set(docSplitKey(repo, key.slice(sep + 2)), split);
         }
       }
@@ -557,7 +547,7 @@ export async function consolidateCorpusAssets(
     const rawExistingPairs = await readTextIfExists(calibrationPairsPath);
     if (rawExistingPairs) {
       const parsed = calibrationPairSetSchema.parse(JSON.parse(rawExistingPairs));
-      assertNoSplitLeakage(parsed.pairs, "existing calibration-pairs.json");
+      assertNoSplitLeakage(parsed.pairs, "existing calibration-pairs.json", holdoutRepos);
       for (const pair of parsed.pairs) {
         existingPairs.push(pair);
         existingSplits.set(docSplitKey(pair.repo, pair.docPath), pair.split);
@@ -592,8 +582,7 @@ export async function consolidateCorpusAssets(
         continue;
       }
 
-      const split = assignEvalSplit(record.repo, normPath, existingSplits);
-      assertValidRepoSplit(record.repo, split, `record "${record.id}"`);
+      const split = assignEvalSplit(record.repo, normPath, existingSplits, holdoutRepos);
       existingSplits.set(docSplitKey(record.repo, normPath), split);
 
       let id = record.id;
@@ -622,14 +611,14 @@ export async function consolidateCorpusAssets(
       addedCount++;
     }
 
-    assertNoSplitLeakage(allPairs, "consolidated calibration pairs");
+    assertNoSplitLeakage(allPairs, "consolidated calibration pairs", holdoutRepos);
 
     const generatedAt = new Date().toISOString();
-    const byRepo: Record<CorpusRepo, number> = { verdict: 0, Protorip: 0, PuddleDB: 0 };
+    const byRepo = new Map<CorpusRepo, number>();
     let devCount = 0;
     let holdoutCount = 0;
     for (const pair of allPairs) {
-      byRepo[pair.repo]++;
+      byRepo.set(pair.repo, (byRepo.get(pair.repo) ?? 0) + 1);
       if (pair.split === "dev") devCount++;
       else holdoutCount++;
     }
@@ -641,7 +630,7 @@ export async function consolidateCorpusAssets(
         total: allPairs.length,
         dev: devCount,
         holdout: holdoutCount,
-        byRepo,
+        byRepo: Object.fromEntries(byRepo),
       },
       pairs: allPairs,
     };
@@ -722,7 +711,7 @@ export async function loadCalibrationPairs(
     seenKeys.add(dedupeKey);
   }
 
-  assertNoSplitLeakage(pairs, filePath);
+  assertNoSplitLeakage(pairs, filePath, new Set(options.holdoutRepos));
 
   return pairs.filter((pair) => {
     if (options.split && pair.split !== options.split) return false;
@@ -756,7 +745,7 @@ export async function loadEvalFixtures(
     loaded.push(fixture);
   }
 
-  assertNoSplitLeakage(loaded, fixturesDir);
+  assertNoSplitLeakage(loaded, fixturesDir, new Set(options.holdoutRepos));
 
   const idFilter = options.ids ? new Set(options.ids) : undefined;
   return loaded.filter((fixture) => {
@@ -772,5 +761,3 @@ export async function loadSlopPatterns(filePath: string): Promise<SlopPatternBan
   const raw = await readFile(filePath, "utf8");
   return slopPatternBankSchema.parse(JSON.parse(raw));
 }
-
-export { REPOS as EVAL_CORPUS_REPOS };

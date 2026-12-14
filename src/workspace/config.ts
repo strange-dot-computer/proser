@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +33,7 @@ export class MissingModelConfigError extends Error {
 
   constructor(role: RoleName, missing: ("provider" | "model")[]) {
     super(
-      `Missing ${missing.join(" and ")} for role "${role}". Configure defaults or roles.${role} in .proser/config.json (or ~/.config/proser/config.json), or pass --provider and --model when calling Proser.`,
+      `Missing ${missing.join(" and ")} for role "${role}". Configure defaults or roles.${role} in .proser/config.json or ~/.proser/config.json, or pass --provider and --model. Proser also loads config from $XDG_CONFIG_HOME/proser (default ~/.config/proser).`,
     );
     this.name = "MissingModelConfigError";
     this.role = role;
@@ -87,8 +88,30 @@ export function getRepoConfigPath(repoRoot: string): string {
   return path.join(getProserDir(repoRoot), "config.json");
 }
 
+export function getXdgGlobalProserDir(): string {
+  return path.join(process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config"), "proser");
+}
+
+export function getHomeGlobalProserDir(): string {
+  return path.join(os.homedir(), ".proser");
+}
+
+export function getGlobalProserDirs(): string[] {
+  return [...new Set([getXdgGlobalProserDir(), getHomeGlobalProserDir()])];
+}
+
+export function getWritableGlobalProserDir(): string {
+  const home = getHomeGlobalProserDir();
+  const xdg = getXdgGlobalProserDir();
+  return !existsSync(home) && existsSync(xdg) ? xdg : home;
+}
+
 export function getGlobalConfigPath(): string {
-  return path.join(os.homedir(), ".config", "proser", "config.json");
+  return path.join(getWritableGlobalProserDir(), "config.json");
+}
+
+function guideDirs(repoRoot: string, globalDir?: string): string[] {
+  return [...(globalDir === undefined ? getGlobalProserDirs() : [globalDir]), getProserDir(repoRoot), repoRoot];
 }
 
 function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): ProserConfig {
@@ -290,11 +313,11 @@ async function loadLayeredSlot(params: {
 export async function resolveProductGuide(
   repoRoot: string,
   config: ProserConfig,
-  globalDir = path.join(os.homedir(), ".config", "proser"),
+  globalDir?: string,
 ): Promise<string | null> {
   return loadLayeredSlot({
     repoRoot,
-    autoCandidates: [globalDir, getProserDir(repoRoot), repoRoot].map((dir) => path.join(dir, "PRODUCT.md")),
+    autoCandidates: guideDirs(repoRoot, globalDir).map((dir) => path.join(dir, "PRODUCT.md")),
     explicitPaths: normalizeGuidePaths(config.guides?.product),
     async validatePath(file) {
       const name = path.basename(await realpath(file));
@@ -308,11 +331,11 @@ export async function resolveProductGuide(
 export async function resolveTasteGuide(
   repoRoot: string,
   config: ProserConfig,
-  globalDir = path.join(os.homedir(), ".config", "proser"),
+  globalDir?: string,
 ): Promise<string | null> {
   return loadLayeredSlot({
     repoRoot,
-    autoCandidates: [globalDir, getProserDir(repoRoot), repoRoot].map((dir) => path.join(dir, "TASTE.md")),
+    autoCandidates: guideDirs(repoRoot, globalDir).map((dir) => path.join(dir, "TASTE.md")),
     explicitPaths: normalizeGuidePaths(config.guides?.taste),
   });
 }
@@ -323,22 +346,11 @@ export async function resolveLayeredGuides(
   surface: DocSurface,
   options?: { globalDir?: string },
 ): Promise<ResolvedLayeredGuides> {
-  const globalDir = options?.globalDir ?? path.join(os.homedir(), ".config", "proser");
-  const proserDir = getProserDir(repoRoot);
+  const globalDir = options?.globalDir;
+  const dirs = guideDirs(repoRoot, globalDir);
   const safeSurface = surface.replace(/[^a-zA-Z0-9_-]/g, "");
-
-  const autoNamed = (fileName: string): string[] => [
-    path.join(globalDir, fileName),
-    path.join(proserDir, fileName),
-    path.join(repoRoot, fileName),
-  ];
-
-  const surfaceCandidates = safeSurface
-    ? [
-        path.join(globalDir, "surfaces", `${safeSurface}.md`),
-        path.join(proserDir, "surfaces", `${safeSurface}.md`),
-      ]
-    : [];
+  const autoNamed = (fileName: string): string[] => dirs.map((dir) => path.join(dir, fileName));
+  const surfaceCandidates = safeSurface ? autoNamed(path.join("surfaces", `${safeSurface}.md`)) : [];
 
   const [product, taste, editorial, plan, writer, review, surfaceGuide] = await Promise.all([
     resolveProductGuide(repoRoot, config, globalDir),
@@ -407,7 +419,7 @@ export function resolvePlanLintOptions(
 
 export function resolveStaticScanOptions(config: ProserConfig): StaticScanOptions {
   return {
-    forbidEmDash: config.lint?.forbidEmDash ?? true,
+    forbidEmDash: config.lint?.forbidEmDash ?? false,
     ...(config.lint?.bannedPatterns ? { bannedPatterns: config.lint.bannedPatterns } : {}),
     coldOpenJargon: config.lint?.coldOpenJargon,
     maxParagraphWords: config.lint?.maxParagraphWords ?? 85,
@@ -426,16 +438,13 @@ export function resolveResearchMode(
 export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
   let config = createDefaultConfig();
 
-  const globalRaw = await readTextIfExists(getGlobalConfigPath());
-  if (globalRaw) {
-    const parsed = JSON.parse(globalRaw) as Partial<ProserConfig>;
-    config = mergeConfigs(config, parsed);
-  }
-
-  const repoRaw = await readTextIfExists(getRepoConfigPath(repoRoot));
-  if (repoRaw) {
-    const parsed = JSON.parse(repoRaw) as Partial<ProserConfig>;
-    config = mergeConfigs(config, parsed);
+  const configPaths = [
+    ...getGlobalProserDirs().map((dir) => path.join(dir, "config.json")),
+    getRepoConfigPath(repoRoot),
+  ];
+  for (const file of configPaths) {
+    const raw = await readTextIfExists(file);
+    if (raw) config = mergeConfigs(config, JSON.parse(raw) as Partial<ProserConfig>);
   }
 
   return config;

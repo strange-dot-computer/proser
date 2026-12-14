@@ -42,14 +42,14 @@ export async function readTextIfExists(filePath: string): Promise<string | null>
   }
 }
 
-export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+export async function writeFileAtomic(filePath: string, content: string, mode?: number): Promise<void> {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
   );
-  await writeFile(tmpPath, content, "utf8");
+  await writeFile(tmpPath, content, { encoding: "utf8", mode });
   await rename(tmpPath, filePath);
 }
 
@@ -72,8 +72,17 @@ export async function withDocLock<T>(
   waitMs = 0,
 ): Promise<T> {
   const lockDir = path.join(await ensureProserStateDir(repoRoot), "locks");
+  return withFileLock(path.join(lockDir, `${docSlug}.lock`), docSlug, fn, waitMs);
+}
+
+export async function withFileLock<T>(
+  lockPath: string,
+  docSlug: string,
+  fn: () => Promise<T>,
+  waitMs = 0,
+): Promise<T> {
+  const lockDir = path.dirname(lockPath);
   await mkdir(lockDir, { recursive: true });
-  const lockPath = path.join(lockDir, `${docSlug}.lock`);
 
   const deadline = Date.now() + waitMs;
   let handle;

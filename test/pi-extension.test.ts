@@ -162,6 +162,7 @@ describe("Proser interactive Pi extension", () => {
   it("writes allowed editorial guides in the active worktree and rejects unsafe edits", async () => {
     const root = await makeTempRepo();
     const worktree = await makeTempRepo();
+    await saveConfig(worktree, { ...await loadConfig(worktree), lint: { forbidEmDash: true } });
     const h = createHarness();
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: worktree });
     const ctx = h.makeCtx(root);
@@ -1484,6 +1485,7 @@ describe("Proser interactive Pi extension", () => {
 
   it("supports /proser-taste list, promote (TASTE.md and exemplars with hygiene guard), and dismiss", async () => {
     const repo = await makeTempRepo();
+    await saveConfig(repo, { ...await loadConfig(repo), lint: { forbidEmDash: true } });
     await saveShadowRubric(repo, [
       {
         id: "opening-register",

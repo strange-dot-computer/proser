@@ -35,17 +35,17 @@ async function nativeSessions() {
     "You are performing a READ-ONLY codebase investigation for Proser. Check README.md",
   ];
   await transcript(".codex/sessions/2026/codex.jsonl", [
-    { type: "session_meta", payload: { id: "codex", cwd: "/work/useverdict/platform/.claude/worktrees/draft" } },
+    { type: "session_meta", payload: { id: "codex", cwd: "/work/Atlas/.claude/worktrees/draft" } },
     ...[...turns, ...noise.map((message) => ["user", message])].map(([role, message]) => ({
       type: "response_item", payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text: message }] },
     })),
   ]);
   await transcript(".gemini/antigravity-cli/brain/agy/.system_generated/logs/transcript.jsonl",
     turns.map(([role, message], index) => role === "user"
-      ? { type: "USER_INPUT", source: "USER_EXPLICIT", content: `<USER_REQUEST>${message}</USER_REQUEST>${index === 0 ? "<ADDITIONAL_METADATA>/work/Protorip/protorip</ADDITIONAL_METADATA>" : ""}` }
+      ? { type: "USER_INPUT", source: "USER_EXPLICIT", content: `<USER_REQUEST>${message}</USER_REQUEST>${index === 0 ? "<ADDITIONAL_METADATA>/work/Birch</ADDITIONAL_METADATA>" : ""}` }
       : index === 5 ? { type: "PLANNER_RESPONSE", response: message } : { type: "PLANNER_RESPONSE", content: message }));
   await transcript(".pi/agent/sessions/repo/pi.jsonl", [
-    { type: "session", id: "pi", cwd: "/work/PuddleDB/docs" },
+    { type: "session", id: "pi", cwd: "/work/Cedar" },
     ...turns.map(([role, content]) => ({ type: "message", message: { role, content } })),
   ]);
 }
@@ -54,9 +54,11 @@ it("indexes all three native schemas while excluding automated turns", async () 
   await nativeSessions();
   const index = await indexCorpus({ repoRoot: root, homeDir: root });
   expect(index.sessions.map(({ repo, userTurns }) => [repo, userTurns])).toEqual([
-    ["verdict", 3], ["Protorip", 3], ["PuddleDB", 3],
+    ["Atlas", 3], ["Birch", 3], ["Cedar", 3],
   ]);
   expect(JSON.parse(await readFile(path.join(root, ".proser/state/evals/corpus/index.json"), "utf8"))).toEqual(index);
+  const filtered = await indexCorpus({ repoRoot: root, homeDir: root, repos: ["Atlas", "Cedar"] });
+  expect(filtered.sessions.map(({ repo }) => repo)).toEqual(["Atlas", "Cedar"]);
   const windows = await sliceFeedbackWindows(index.sessions);
   expect(windows).toHaveLength(3);
   for (const window of windows) expect(window).toMatchObject({

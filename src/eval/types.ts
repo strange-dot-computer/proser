@@ -1,6 +1,6 @@
 import type { DraftDispatchStrategy, LlmClient, LlmMessage, ModelOverrideOptions, PeerDocManifest, ShadowRubricEntry } from "../types.js";
 
-export type CorpusRepo = "verdict" | "Protorip" | "PuddleDB";
+export type CorpusRepo = string;
 export type TranscriptSource = "codex" | "antigravity" | "pi";
 export type MiningTier = "S" | "M" | "L";
 export type EvalSplit = "dev" | "holdout";
@@ -185,8 +185,9 @@ export interface ConsolidateCorpusOptions {
   outputDir?: string;
   /** Extracted records to consolidate. If omitted, reads `<repoRoot>/.proser/state/evals/corpus/extracted.jsonl`. */
   records?: readonly ExtractedRecord[];
-  /** Optional explicit split overrides keyed by `<repo>::<normalizedDocPath>`. Cannot assign PuddleDB to `dev`. */
+  /** Optional explicit split overrides keyed by `<repo>::<normalizedDocPath>`.  */
   splitOverrides?: Readonly<Record<string, EvalSplit>>;
+  holdoutRepos?: readonly string[];
   /** Minimum dev-split occurrences for a failure tag to enter `slop-patterns.json` (default: 3). */
   minSlopOccurrences?: number;
 }
@@ -209,6 +210,7 @@ export interface ConsolidationResult {
 }
 
 export interface LoadEvalFixturesOptions {
+  holdoutRepos?: readonly string[];
   split?: EvalSplit;
   repo?: CorpusRepo;
   track?: EvalTrack;
@@ -216,6 +218,7 @@ export interface LoadEvalFixturesOptions {
 }
 
 export interface LoadCalibrationPairsOptions {
+  holdoutRepos?: readonly string[];
   split?: EvalSplit;
   repo?: CorpusRepo;
 }

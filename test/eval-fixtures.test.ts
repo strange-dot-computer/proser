@@ -39,7 +39,7 @@ function makeRecord(overrides: Partial<ExtractedRecord> & { id: string }): Extra
   };
 }
 
-function findDocsForSplit(repo: "verdict" | "Protorip", targetSplit: "dev" | "holdout", count: number): string[] {
+function findDocsForSplit(repo: string, targetSplit: "dev" | "holdout", count: number): string[] {
   const docs: string[] = [];
   for (let i = 1; docs.length < count && i < 200; i++) {
     const candidate = `docs/doc-${i}.md`;
@@ -118,13 +118,14 @@ describe("consolidateCorpusAssets", () => {
       repoRoot: tempDir,
       outputDir,
       records,
+      holdoutRepos: ["PuddleDB"],
     });
 
     // 8 input records, 1 duplicate removed -> 7 unique pairs
     expect(result.deduplicatedCount).toBe(1);
     expect(result.pairs).toHaveLength(7);
 
-    // PuddleDB is always holdout; held-out verdict doc is holdout
+    // The configured holdout repo and the hash-assigned holdout document stay in holdout
     const puddlePairs = result.pairs.filter((p) => p.repo === "PuddleDB");
     expect(puddlePairs).toHaveLength(3);
     expect(puddlePairs.every((p) => p.split === "holdout")).toBe(true);
@@ -189,6 +190,7 @@ describe("consolidateCorpusAssets", () => {
       repoRoot: tempDir,
       outputDir,
       records: tierSRecords,
+      holdoutRepos: ["PuddleDB"],
       // Explicitly pin one verdict doc to holdout to verify split preservation on re-run
       splitOverrides: {
         [`verdict::${devVerdictDocs[1]}`]: "holdout",
@@ -249,34 +251,35 @@ describe("consolidateCorpusAssets", () => {
     expect(loadedFixtures.length).toBe(6);
   });
 
-  it("rejects splitOverrides that try to assign PuddleDB to dev", async () => {
+  it("rejects splitOverrides that assign a configured holdout repo to dev", async () => {
     await expect(
       consolidateCorpusAssets({
         repoRoot: tempDir,
         outputDir: path.join(tempDir, "leak"),
-        records: [makeRecord({ id: "p1", repo: "PuddleDB", docPath: "docs/index.md" })],
-        splitOverrides: { "PuddleDB::docs/index.md": "dev" },
+        records: [makeRecord({ id: "p1", repo: "NewRepo", docPath: "docs/index.md" })],
+        holdoutRepos: ["NewRepo"],
+        splitOverrides: { "NewRepo::docs/index.md": "dev" },
       }),
-    ).rejects.toThrow(/PuddleDB.*holdout/i);
+    ).rejects.toThrow(/NewRepo.*holdout/i);
   });
 });
 
 describe("loadCalibrationPairs and loadEvalFixtures validation", () => {
-  it("rejects PuddleDB in dev, cross-split document leakage, and Track B fixtures missing critiqueTurns", async () => {
+  it("rejects a configured holdout repo in dev, cross-split document leakage, and Track B fixtures missing critiqueTurns", async () => {
     const pairsPath = path.join(tempDir, "bad-pairs.json");
     const quoteHash = computeQuoteHash("old", "new");
 
-    // 1. PuddleDB marked as dev
+    // 1. A configured holdout repo is marked as dev
     await writeFile(
       pairsPath,
       JSON.stringify({
         version: 1,
         generatedAt: new Date().toISOString(),
-        counts: { total: 1, dev: 1, holdout: 0, byRepo: { verdict: 0, Protorip: 0, PuddleDB: 1 } },
+        counts: { total: 1, dev: 1, holdout: 0, byRepo: { NewRepo: 1 } },
         pairs: [
           {
             id: "p1",
-            repo: "PuddleDB",
+            repo: "NewRepo",
             docPath: "docs/index.md",
             surface: "landing",
             split: "dev",
@@ -290,7 +293,8 @@ describe("loadCalibrationPairs and loadEvalFixtures validation", () => {
         ],
       }),
     );
-    await expect(loadCalibrationPairs(pairsPath)).rejects.toThrow(/PuddleDB.*holdout/i);
+    expect(await loadCalibrationPairs(pairsPath)).toMatchObject([{ repo: "NewRepo", split: "dev" }]);
+    await expect(loadCalibrationPairs(pairsPath, { holdoutRepos: ["NewRepo"] })).rejects.toThrow(/NewRepo.*holdout/i);
 
     // 2. Same (repo, docPath) in both dev and holdout
     await writeFile(

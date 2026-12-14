@@ -1,4 +1,3 @@
-import { chmod, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -7,12 +6,13 @@ import type {
   CredentialInfo,
   CredentialStore,
 } from "@earendil-works/pi-ai";
+import { getGlobalProserDirs, getWritableGlobalProserDir } from "../workspace/config.js";
 import { readTextIfExists, writeFileAtomic } from "../workspace/fs.js";
 
 type AuthFileShape = Record<string, Credential>;
 
 export function getProserAuthPath(): string {
-  return path.join(os.homedir(), ".config", "proser", "auth.json");
+  return path.join(getWritableGlobalProserDir(), "auth.json");
 }
 
 export function getPiFallbackAuthPath(): string {
@@ -33,32 +33,23 @@ async function readAuthFile(filePath: string): Promise<AuthFileShape> {
   return {};
 }
 
-/**
- * File-backed CredentialStore for Proser.
- * Primary store: ~/.config/proser/auth.json
- * Read-only fallback: ~/.pi/agent/auth.json (so existing pi OAuth sessions work seamlessly).
- */
 export class FileCredentialStore implements CredentialStore {
-  private readonly primaryPath: string;
-  private readonly fallbackPath: string;
-  private readonly chains = new Map<string, Promise<unknown>>();
+  private pendingWrite: Promise<unknown> = Promise.resolve();
 
-  constructor(options?: { primaryPath?: string; fallbackPath?: string }) {
-    this.primaryPath = options?.primaryPath ?? getProserAuthPath();
-    this.fallbackPath = options?.fallbackPath ?? getPiFallbackAuthPath();
+  constructor(private readonly options?: { primaryPath?: string; fallbackPath?: string }) {}
+
+  private proserPaths(): string[] {
+    const primary = this.options?.primaryPath;
+    return primary ? [primary] : getGlobalProserDirs().reverse().map((dir) => path.join(dir, "auth.json"));
   }
 
-  private enqueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.chains.get(key) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    this.chains.set(
-      key,
-      next.finally(() => {
-        if (this.chains.get(key) === next) {
-          this.chains.delete(key);
-        }
-      }),
-    );
+  private readPaths(): string[] {
+    return [...new Set([...this.proserPaths(), this.options?.fallbackPath ?? getPiFallbackAuthPath()])];
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.pendingWrite.then(fn, fn);
+    this.pendingWrite = next.catch(() => {});
     return next;
   }
 
@@ -66,18 +57,15 @@ export class FileCredentialStore implements CredentialStore {
     providerId: string,
     _options?: AuthOperationOptions,
   ): Promise<Credential | undefined> {
-    const primary = await readAuthFile(this.primaryPath);
-    if (primary[providerId]) {
-      return primary[providerId];
+    for (const file of this.readPaths()) {
+      const credentials = await readAuthFile(file);
+      if (Object.hasOwn(credentials, providerId)) return credentials[providerId];
     }
-    const fallback = await readAuthFile(this.fallbackPath);
-    return fallback[providerId];
   }
 
   async list(_options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-    const fallback = await readAuthFile(this.fallbackPath);
-    const primary = await readAuthFile(this.primaryPath);
-    const merged: AuthFileShape = { ...fallback, ...primary };
+    const layers = await Promise.all(this.readPaths().reverse().map(readAuthFile));
+    const merged: AuthFileShape = Object.assign(Object.create(null), ...layers);
     return Object.entries(merged).map(([providerId, cred]) => ({
       providerId,
       type: cred.type,
@@ -89,18 +77,15 @@ export class FileCredentialStore implements CredentialStore {
     fn: (current: Credential | undefined) => Promise<Credential | undefined>,
     _options?: AuthOperationOptions,
   ): Promise<Credential | undefined> {
-    return this.enqueue(providerId, async () => {
-      const primary = await readAuthFile(this.primaryPath);
-      const fallback = await readAuthFile(this.fallbackPath);
-      const current = primary[providerId] ?? fallback[providerId];
+    return this.enqueue(async () => {
+      const current = await this.read(providerId);
       const updated = await fn(current);
       if (updated === undefined) {
         return current;
       }
-      primary[providerId] = updated;
-      await mkdir(path.dirname(this.primaryPath), { recursive: true });
-      await writeFileAtomic(this.primaryPath, `${JSON.stringify(primary, null, 2)}\n`);
-      await chmod(this.primaryPath, 0o600).catch(() => {});
+      const primaryPath = this.options?.primaryPath ?? getProserAuthPath();
+      const primary = { ...await readAuthFile(primaryPath), [providerId]: updated };
+      await writeFileAtomic(primaryPath, `${JSON.stringify(primary, null, 2)}\n`, 0o600);
       return updated;
     });
   }
@@ -109,11 +94,12 @@ export class FileCredentialStore implements CredentialStore {
     providerId: string,
     _options?: AuthOperationOptions,
   ): Promise<void> {
-    await this.enqueue(providerId, async () => {
-      const primary = await readAuthFile(this.primaryPath);
-      if (providerId in primary) {
-        delete primary[providerId];
-        await writeFileAtomic(this.primaryPath, `${JSON.stringify(primary, null, 2)}\n`);
+    await this.enqueue(async () => {
+      for (const file of this.proserPaths().reverse()) {
+        const credentials = await readAuthFile(file);
+        if (!Object.hasOwn(credentials, providerId)) continue;
+        delete credentials[providerId];
+        await writeFileAtomic(file, `${JSON.stringify(credentials, null, 2)}\n`, 0o600);
       }
     });
   }

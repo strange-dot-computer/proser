@@ -57,7 +57,7 @@ export async function handleEval(
 ): Promise<void> {
   const [command, arg, ...extra] = positionals;
   const allowed = command === "mine" && arg === "index" ? ["repos"]
-    : command === "mine" && arg === "extract" ? ["repos", "tier", "model", "max-sessions", "max-windows", "max-tokens"]
+    : command === "mine" && arg === "extract" ? ["repos", "holdout-repos", "tier", "model", "max-sessions", "max-windows", "max-tokens"]
     : command === "calibrate" && !arg ? ["pairs", "judges", "generators", "max-tokens", "via-pi"]
     : command === "run" && !arg ? ["fixtures", "variants", "track", "max-fixtures", "max-tokens", "run-id", "judges", "generators", "model", "adapters", "via-pi", "allow-uncalibrated", "judge-rubric"]
     : command === "blind" && arg ? ["export-shadow", "flow", "viewport"]
@@ -98,7 +98,11 @@ export async function handleEval(
     const miningModel = flag("model");
     const override: Partial<EvalModel> = miningModel ? model(miningModel) : {};
     assertMiningProvider(override.provider);
-    const repos = flag("repos") ? list(flag("repos")!) : undefined;
+    const reposFlag = flag("repos");
+    const holdoutFlag = flag("holdout-repos");
+    const repos = reposFlag === undefined ? undefined : list(reposFlag);
+    const holdoutRepos = holdoutFlag === undefined ? undefined : list(holdoutFlag);
+    if (holdoutRepos?.includes("")) throw new Error("--holdout-repos requires nonempty repository names.");
     const { sessions } = await indexCorpus({ repoRoot, repos });
     const windows = await sliceFeedbackWindows(sessions);
     if (arg === "index") {
@@ -108,7 +112,7 @@ export async function handleEval(
       });
     } else {
       const extraction = await extractCorpus({ repoRoot, windows, repos, tier, ...override, ...limits });
-      const corpus = await consolidateCorpusAssets({ repoRoot });
+      const corpus = await consolidateCorpusAssets({ repoRoot, holdoutRepos });
       print({
         attemptedWindows: extraction.attemptedWindows, skippedInvalidWindows: extraction.skippedInvalidWindows,
         reservedInputTokens: extraction.reservedInputTokens,

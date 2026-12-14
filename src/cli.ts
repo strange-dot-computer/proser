@@ -98,8 +98,8 @@ Usage:
   proser pi [doc] [--paseo] [-- <extra pi CLI flags>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
   proser mcp [--cwd <repo-root>]
-  proser eval mine index [--repos verdict,protorip,puddle]
-  proser eval mine extract [--repos <list>] [--tier S|M|L] [--model <provider/model>] [--max-sessions N] [--max-windows N] [--max-tokens N]
+  proser eval mine index [--repos <repo1,repo2>]
+  proser eval mine extract [--repos <repo1,repo2>] [--holdout-repos <repo1,repo2>] [--tier S|M|L] [--model <provider/model>] [--max-sessions N] [--max-windows N] [--max-tokens N]
   proser eval calibrate [--pairs <path>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--max-tokens N] [--via-pi]
   proser eval run [--fixtures <dir>] [--variants v0,v1,v2,v3,v4,v4_shadow_in_writer] [--track A|B|both] [--max-fixtures N] [--max-tokens N]
                   [--run-id <id>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--model <provider/model>] [--adapters <module>] [--via-pi]
@@ -114,6 +114,9 @@ Compare opens a 1:1 blind review and annotation workspace (saving verdicts
 and feedback without modifying target files) for a run directory, doc-slug
 directory, or repo/worktree root (defaulting to the latest run). Pass --flow
 for native scrollback (auto on narrow terminals) or --viewport for the split-pane TUI.
+
+Use ~/.proser/ for global configuration, guides, and credentials. Proser also
+loads $XDG_CONFIG_HOME/proser (default ~/.config/proser/).
 
 Global options:
   --cwd <dir>   Target repository root (defaults to current working directory)

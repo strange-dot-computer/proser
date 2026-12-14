@@ -11,7 +11,6 @@ import type {
   FeedbackWindow, IndexCorpusOptions, IndexedSession, MiningLimits, TranscriptSource,
 } from "./types.js";
 
-const REPOS: readonly CorpusRepo[] = ["verdict", "Protorip", "PuddleDB"];
 const DOC_PATH = /[\w.@+-][\w.@+/\\-]*\.(?:mdx?|astro)\b(?![/\\-]|\.\w)/gi;
 const WRITE_SIGNAL = /\b(?:writ(?:e|ing)|rewrit\w*|draft\w*|revis\w*|polish\w*|edit\w*|prose|copy|wording|voice|tone|pacing|structure|readme)\b/i;
 const CRITIQUE = /\b(?:prose|wording|voice|tone|pacing|rhythm|structure|framing|headline|paragraph|jargon|stiff|verbose|terse|staccato|rewrite|rephrase|shorten|tighten|reads? like|too (?:long|short|dry|formal|wordy))\b/i;
@@ -59,19 +58,29 @@ function corpusPath(repoRoot: string, file: string): string {
   return path.join(getProserStateDir(repoRoot), "evals", "corpus", file);
 }
 
-function repoFromPath(value: string): CorpusRepo | undefined {
-  const segments = value.toLowerCase().split(/[/\\]/);
-  return REPOS.find((repo) => segments.includes(repo.toLowerCase()))
-    ?? (segments.includes("useverdict") ? "verdict" : undefined);
+function matchRepoPath(value: string, repos: readonly CorpusRepo[]): CorpusRepo | undefined {
+  const normalized = `/${value.replaceAll("\\", "/").toLowerCase()}/`;
+  return repos.find((repo) => normalized.includes(`/${repo.toLowerCase()}/`));
 }
 
-function requestedRepos(repos: readonly string[] = REPOS): Set<CorpusRepo> {
-  return new Set(repos.map((name) => {
-    const normalized = name.trim().toLowerCase();
-    const repo = normalized === "puddle" ? "PuddleDB" : REPOS.find((item) => item.toLowerCase() === normalized);
-    if (!repo) throw new Error(`Unknown corpus repository: ${name}`);
+function repoFromPath(value: string, repos: readonly CorpusRepo[]): CorpusRepo | undefined {
+  const segments = value.replaceAll("\\", "/").split("/").filter(Boolean);
+  const worktree = segments.findIndex((segment, index) => segment === ".claude" && segments[index + 1] === "worktrees");
+  if (worktree >= 0) segments.splice(worktree);
+  if (/\.(?:mdx?|astro)$/i.test(segments.at(-1) ?? "")) {
+    segments.pop();
+    const docs = segments.lastIndexOf("docs");
+    if (docs > 0) segments.splice(docs);
+  }
+  return matchRepoPath(segments.join("/"), repos) ?? segments.at(-1);
+}
+
+function requestedRepos(repos: readonly string[] = []): CorpusRepo[] {
+  return [...new Set(repos.map((name) => {
+    const repo = name.trim();
+    if (!repo) throw new Error("Corpus repository names must be nonempty.");
     return repo;
-  }));
+  }))];
 }
 
 async function* transcriptFiles(dir: string): AsyncGenerator<string> {
@@ -223,15 +232,15 @@ function parseTurn(source: TranscriptSource, row: Record<string, unknown>, index
   }
 }
 
-function pathEvidence(text: string): CorpusRepo[] {
+function pathEvidence(text: string, repos: readonly CorpusRepo[]): CorpusRepo[] {
   return [...text.matchAll(/(?:^|[\s"'`(=>])((?:file:\/\/)?\/[\w.@+/\\-]+)/g)]
     .flatMap((match) => {
-      const repo = repoFromPath(match[1]);
+      const repo = repoFromPath(match[1], repos);
       return repo ? [repo] : [];
     });
 }
 
-async function readTranscript(file: string, source: TranscriptSource) {
+async function readTranscript(file: string, source: TranscriptSource, repos: readonly CorpusRepo[]) {
   let nativeId = "";
   let cwd = "";
   const inferredRepos = new Set<CorpusRepo>();
@@ -256,15 +265,15 @@ async function readTranscript(file: string, source: TranscriptSource) {
       cwd ||= string(row.cwd);
     } else if (source === "antigravity") {
       cwd ||= string(row.cwd);
-      for (const repo of pathEvidence(string(row.content))) inferredRepos.add(repo);
+      for (const repo of pathEvidence(string(row.content), repos)) inferredRepos.add(repo);
       for (const call of Array.isArray(row.tool_calls) ? row.tool_calls : []) {
-        for (const repo of pathEvidence(JSON.stringify(call))) inferredRepos.add(repo);
+        for (const repo of pathEvidence(JSON.stringify(call), repos)) inferredRepos.add(repo);
       }
     }
     const edits = transcriptEdits(source, row);
     if (source === "antigravity") {
       for (const edit of edits) {
-        const repo = repoFromPath(edit.docPath);
+        const repo = edit.docPath.startsWith("/") ? repoFromPath(edit.docPath, repos) : undefined;
         if (!repo) continue;
         const paths = editedRepos.get(repo) ?? new Set<string>();
         paths.add(edit.docPath);
@@ -283,7 +292,7 @@ async function readTranscript(file: string, source: TranscriptSource) {
   const rankedRepos = [...editedRepos].sort((a, b) => b[1].size - a[1].size);
   const primaryEditedRepo = rankedRepos[0] && rankedRepos[0][1].size > (rankedRepos[1]?.[1].size ?? 0)
     ? rankedRepos[0][0] : undefined;
-  const repo = cwd ? repoFromPath(cwd) : primaryEditedRepo ?? (inferredRepos.size === 1 ? [...inferredRepos][0] : undefined);
+  const repo = cwd ? repoFromPath(cwd, repos) : primaryEditedRepo ?? (inferredRepos.size === 1 ? [...inferredRepos][0] : undefined);
   const fallbackId = source === "antigravity" ? path.basename(path.resolve(file, "..", "..", "..")) : path.basename(file);
   return { repo, sessionId: `${source}:${nativeId || fallbackId}`, turns };
 }
@@ -304,8 +313,8 @@ export async function indexCorpus(options: IndexCorpusOptions): Promise<CorpusIn
   for (const source of ["codex", "antigravity", "pi"] as const) {
     for await (const transcriptPath of transcriptFiles(roots[source])) {
       if (source === "antigravity" && !transcriptPath.endsWith(path.join("", ".system_generated", "logs", "transcript.jsonl"))) continue;
-      const { repo, sessionId, turns } = await readTranscript(transcriptPath, source);
-      if (!repo || !repos.has(repo)) continue;
+      const { repo, sessionId, turns } = await readTranscript(transcriptPath, source, repos);
+      if (!repo || (options.repos && !repos.includes(repo))) continue;
       const users = turns.filter((turn) => turn.role === "user");
       const docMentions = turns.reduce((sum, turn) => sum + docPaths(turn.text).length + (turn.edits?.length ?? 0), 0);
       if (users.length < 3 || docMentions < 2) continue;
@@ -313,7 +322,7 @@ export async function indexCorpus(options: IndexCorpusOptions): Promise<CorpusIn
       sessions.push({ repo, sessionId, source, transcriptPath, userTurns: users.length, docMentions, writeSignalDensity });
     }
   }
-  sessions.sort((a, b) => REPOS.indexOf(a.repo) - REPOS.indexOf(b.repo)
+  sessions.sort((a, b) => a.repo.localeCompare(b.repo)
     || b.writeSignalDensity - a.writeSignalDensity || b.userTurns - a.userTurns
     || a.sessionId.localeCompare(b.sessionId) || a.transcriptPath.localeCompare(b.transcriptPath));
   const index = { sessions };
@@ -372,8 +381,9 @@ function latestDraft(drafts: Map<string, string>, docPath: string): string | und
 
 export async function sliceFeedbackWindows(sessions: readonly IndexedSession[]): Promise<FeedbackWindow[]> {
   const windows: FeedbackWindow[] = [];
+  const repos = [...new Set(sessions.map(({ repo }) => repo))];
   for (const session of sessions) {
-    const { turns } = await readTranscript(session.transcriptPath, session.source);
+    const { turns } = await readTranscript(session.transcriptPath, session.source, repos);
     let activeDoc: string | undefined;
     const drafts = new Map<string, string>();
     for (const [index, turn] of turns.entries()) {
@@ -385,7 +395,7 @@ export async function sliceFeedbackWindows(sessions: readonly IndexedSession[]):
       if (turn.role !== "user") continue;
       const response = responseTo(turns, index);
       const localEdits = response.edits.filter(({ docPath }) => {
-        const editRepo = docPath.startsWith("/") ? repoFromPath(docPath) : undefined;
+        const editRepo = docPath.startsWith("/") ? matchRepoPath(docPath, repos) : undefined;
         return !editRepo || editRepo === session.repo;
       });
       const mentioned = docPaths(turn.text);
@@ -477,7 +487,7 @@ function* rotate<T>(groups: readonly T[][]): Generator<T> {
   }
 }
 
-function extractionOrder(windows: readonly FeedbackWindow[], repos: Set<CorpusRepo>, maxSessions: number) {
+function extractionOrder(windows: readonly FeedbackWindow[], repos: readonly CorpusRepo[], maxSessions: number) {
   const byRepo = new Map<CorpusRepo, Map<string, FeedbackWindow[]>>();
   for (const repo of repos) byRepo.set(repo, new Map());
   for (const window of windows) {
@@ -518,7 +528,9 @@ export async function extractCorpus(options: ExtractCorpusOptions): Promise<Extr
   const provider = options.provider ?? "openai-codex";
   assertMiningProvider(provider);
   const limits = resolveMiningLimits(options);
-  const repos = requestedRepos(options.repos);
+  const requested = requestedRepos(options.repos);
+  const repos = [...new Set(options.windows.map(({ repo }) => repo))].filter((repo) =>
+    !options.repos || requested.some((name) => name.toLowerCase() === repo.toLowerCase()));
   const windows = extractionOrder(options.windows, repos, limits.maxSessions);
   return withDocLock(options.repoRoot, "eval-corpus-extraction", async () => {
     const state = await loadExtractionState(options.repoRoot);

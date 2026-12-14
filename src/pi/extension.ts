@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -92,6 +91,7 @@ import {
   resolveTasteGuide,
   slugifyDoc,
   updateRepoDocConfig,
+  getWritableGlobalProserDir,
 } from "../workspace/config.js";
 import {
   appendGuideBlock,
@@ -99,7 +99,7 @@ import {
   validateAndWriteProserGuide,
   writeRepoTasteRule,
 } from "../workspace/editorial-guides.js";
-import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, withFileLock, writeFileAtomic } from "../workspace/fs.js";
 import {
   captureManualIdeDiff,
   dismissShadowEntry,
@@ -3157,7 +3157,7 @@ export function registerProserPiExtension(
         target: {
           type: "string",
           enum: ["taste", "global_taste", "exemplar"],
-          description: "Where to commit a promoted preference (default: taste -> .proser/TASTE.md; global_taste -> ~/.proser/TASTE.md).",
+          description: "Use taste for .proser/TASTE.md (default) or global_taste for ~/.proser/TASTE.md. Proser also loads $XDG_CONFIG_HOME/proser (default ~/.config/proser) and writes there if only that directory exists.",
         },
         surface: {
           type: "string",
@@ -3314,8 +3314,8 @@ export function registerProserPiExtension(
           }
 
           if (promoteTarget === "global_taste") {
-            return withDocLock(os.homedir(), "TASTE.md", async () => {
-              const globalPath = path.join(os.homedir(), ".proser", "TASTE.md");
+            const globalPath = path.join(getWritableGlobalProserDir(), "TASTE.md");
+            return withFileLock(`${globalPath}.lock`, "TASTE.md", async () => {
               const existing = await readTextIfExists(globalPath);
               const block = formatTasteRule(finalTitle, finalRule);
               const nextContent = appendGuideBlock(existing, "# Taste", block);
