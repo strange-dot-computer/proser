@@ -63,7 +63,7 @@ The v0.2 vertical slice refactors the v0.1 core around the two-agent clean-room 
 1. **Optional, freeform editorial briefs:** `<doc>.plan.md` is optional and freeform by default. The deterministic plan linter keeps the anti-graveyard invariant always on while making rigid H2/H3/takeaway/frontmatter checks strictly opt-in.
 2. **Host-yield & pluggable code exploration:** In `researchMode: "host"`, the Editorial agent can return `mode: "needs_research"` with `researchQuestions` for the host coding agent. Local exploration defaults to read-only Pi and falls back to the built-in `pi-ai` researcher if Pi is unavailable. Set `investigator.type` to `"pi-ai"`, `"paseo"`, or `"command"` to select another backend. Delegates return Markdown, and Proser constructs and persists fact cards from their replies.
 3. **Interactive Pi TUI extension (`proser pi`):** The extension runs the Editorial agent with a dedicated system prompt and uses Pi's authenticated model registry. `coding_agent` delegates coding, build, test, snippet verification, and git tasks to a separate regular Pi session by default (with Paseo and custom commands as optional backends), while `exploration_agent` uses the read-only exploration path.
-4. **Steerable, managed-lifecycle Writer:** Persists the active Writer session (`.proser/sessions/<doc-slug>.writer.jsonl`) and session telemetry (`writerTurnCount`, `consecutiveTonalRevisions`, `lastReviewFlags`) in `.proser/state.json`. Supports `continue`, `fresh_section`, `fresh_doc` (anchored or clean-slate), human overrides (`--continue`, `--fresh`, `--clean-slate`), rich `background`, `peerDocs`, `steerPrompt`, and opt-in `writer.allowCodeRead`.
+4. **Steerable, managed-lifecycle Writer:** Persists the active Writer session (`.proser/state/sessions/<doc-slug>.writer.jsonl`) and session telemetry (`writerTurnCount`, `consecutiveTonalRevisions`, `lastReviewFlags`) in `.proser/state/state.json`. Supports `continue`, `fresh_section`, `fresh_doc` (anchored or clean-slate), human overrides (`--continue`, `--fresh`, `--clean-slate`), rich `background`, `peerDocs`, `steerPrompt`, and opt-in `writer.allowCodeRead`.
 5. **Non-blocking review passes and 3rd-party editorial critic:** `runStaticScan` supports configurable `lint.bannedPatterns` on output prose. `critiqueDocument` (`proser critique`) runs a cross-family 3rd-party senior editorial critic (capped at 3 high-leverage findings, blind to Curator chat history and brief). `reviseDocument` returns post-write review findings without silently auto-rewriting `<doc>.md` unless `autoRepair: true` is explicitly requested.
 6. **Section-splicer normalization:** `normalizeHeading` strips leading `#` characters so `targetSection` values such as `"## One container, one bucket"` splice in place instead of appending duplicates.
 
@@ -101,23 +101,23 @@ The Curator chooses the Writer lifecycle on each revision using objective sessio
 
 ## 4. Authority vs. derived projections
 
-All harness state lives under `.proser/` (or custom per-doc plan paths configured in `.proser/config.json`).
+Runtime state lives under `.proser/state/`. Proser writes `.proser/state/.gitignore` to keep runtime files out of Git. Durable configuration, editorial guides, and optional plans live under `.proser/`. Per-document plans can also use paths configured in `.proser/config.json`.
 
 | Artifact | Path | Authority status | Owner |
 | :--- | :--- | :--- | :--- |
 | **Harness config** | `.proser/config.json` (+ `~/.config/proser/config.json`) | Authoritative configuration | Human / repo |
 | **Editorial brief / plan** *(optional)* | `<doc.plan>` (default `.proser/plans/<doc-slug>.plan.md`, or omitted/ephemeral) | Authoritative editorial intent when present | Curator (human-editable) |
 | **Target document** | `<doc.target>` (e.g. `README.md`) | Authoritative prose on disk (reconciled on manual edits) | Writer + Human |
-| **Curator session log** | `.proser/sessions/<doc-slug>.jsonl` | Stateful editorial memory across rounds | Curator |
-| **Active Writer session** | `.proser/sessions/<doc-slug>.writer.jsonl` | Short-lived session; rotated on `fresh_*` directives | Writer |
-| **Workspace state & telemetry** | `.proser/state.json` | Authoritative compile hashes and Writer session telemetry | Harness |
-| **Scan & fact snapshots** | `.proser/facts/<doc-slug>.{scan,facts}.json` | Derived repo evidence | Static Scanner / Researcher / Host |
-| **Review verdicts** | `.proser/verdicts/<doc-slug>.json` | Derived post-write critique snapshot | Cold-Reader / Verifier |
+| **Curator session log** | `.proser/state/sessions/<doc-slug>.jsonl` | Stateful editorial memory across rounds | Curator |
+| **Active Writer session** | `.proser/state/sessions/<doc-slug>.writer.jsonl` | Short-lived session; rotated on `fresh_*` directives | Writer |
+| **Workspace state & telemetry** | `.proser/state/state.json` | Authoritative compile hashes and Writer session telemetry | Harness |
+| **Scan & fact snapshots** | `.proser/state/facts/<doc-slug>.{scan,facts}.json` | Derived repo evidence | Static Scanner / Researcher / Host |
+| **Review verdicts** | `.proser/state/verdicts/<doc-slug>.json` | Derived post-write critique snapshot | Cold-Reader / Verifier |
 
 ### Reconciliation rules
 
 - **Plans are optional:** If no plan file exists, the Curator may create one (persisted or ephemeral) or skip writing a plan and drive the Writer directly via `steerPrompt`, `background`, and the existing `<doc>.md`.
-- **Direct human edits are preserved:** The harness hashes the last Writer output in `.proser/state.json`. If `<doc>.md` changed on disk since the last write, Proser flags `manualEditDetected: true`, passes that signal to the Curator, and retires any stale Writer session so the next pass reads the human-edited file rather than overwriting it from stale memory.
+- **Direct human edits are preserved:** The harness hashes the last Writer output in `.proser/state/state.json`. If `<doc>.md` changed on disk since the last write, Proser flags `manualEditDetected: true`, passes that signal to the Curator, and retires any stale Writer session so the next pass reads the human-edited file rather than overwriting it from stale memory.
 
 ## 5. Execution envelope and failure treatment
 
@@ -125,7 +125,7 @@ All harness state lives under `.proser/` (or custom per-doc plan paths configure
 
 ```text
 proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"]
-  1. Acquire per-doc lock (.proser/locks/<doc-slug>.lock)
+  1. Acquire per-doc lock (.proser/state/locks/<doc-slug>.lock)
   2. Detect manual edits against lastCompiledHash; load Writer session telemetry
   3. Run Static Scanner (0 tokens: doc inventory, links, headings, em dashes, bannedPatterns)
   4. Invoke Curator / Editorial Planner (stateful session)
@@ -141,13 +141,13 @@ proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"]
        release lock and return directive, planDiff, researchQuestions, and openQuestions without touching <doc>.md
   6. Apply any caller lifecycle override (--continue | --fresh | --clean-slate) and invoke Writer:
        6a. `continue` (when an active Writer session exists and no manual edit occurred):
-           append follow-up message to `.proser/sessions/<doc-slug>.writer.jsonl`
+           append follow-up message to `.proser/state/sessions/<doc-slug>.writer.jsonl`
        6b. `fresh_doc` / `fresh_section`:
            rotate to a new Writer session with style guide, optional brief, steerPrompt,
            background, peerDocs, exemplar, and existing doc (when anchored) or frozen neighbors
        6c. If Writer returns `proser-needs-info`, route gaps once to Curator (which may answer,
            call `research_code`, or yield `needs_research` / `openQuestions` without modifying <doc>.md)
-       6d. Atomically write `<doc>.md` and update `.proser/state.json` telemetry
+       6d. Atomically write `<doc>.md` and update `.proser/state/state.json` telemetry
   7. Run post-write checks:
        7a. Deterministic Static Scanner on updated `<doc>.md` (always on, 0 tokens)
        7b. Optional Blind Cold-Reader / Factual Verifier per config/flags
@@ -165,7 +165,7 @@ proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"]
 | Curator requests `continue` when no Writer session exists or after a manual edit | Automatically upgrade to `fresh_doc` (`anchored: true`) so the Writer sees the current file on disk |
 | Curator needs repo facts in `researchMode: "host"` | Return `mode: "needs_research"` with `researchQuestions` without touching `<doc>.md`; host coding agent answers and re-invokes with `verified_facts` |
 | Writer flags blocking `proser-needs-info` | Leave `<doc>.md` untouched; route gaps to Curator once; if unresolved, return `researchQuestions` / `openQuestions` |
-| Post-write review flags banned patterns, cold-read friction, or stale claims | Record in `postScan.lintIssues` and `.proser/verdicts/<doc-slug>.json`; return cleanly for human/Curator follow-up without silent rewrite |
+| Post-write review flags banned patterns, cold-read friction, or stale claims | Record in `postScan.lintIssues` and `.proser/state/verdicts/<doc-slug>.json`; return cleanly for human/Curator follow-up without silent rewrite |
 
 ## 6. Provider and configuration model
 

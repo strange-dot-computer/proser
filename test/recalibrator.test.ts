@@ -57,7 +57,7 @@ describe("Recalibrator editorial handoff", () => {
         transcript: [],
         llm: { complete: async () => ({ text, toolCalls: [], stopReason: "stop" }) },
       })).rejects.toThrow(/no usable handoff/i);
-      await expect(readdir(path.join(repoRoot, ".proser", "handoffs")))
+      await expect(readdir(path.join(repoRoot, ".proser", "state", "handoffs")))
         .rejects.toMatchObject({ code: "ENOENT" });
     },
   );
@@ -128,10 +128,10 @@ describe("Recalibrator editorial handoff", () => {
     expect(result.handoff).toContain("Tonal whiplash");
 
     expect(result.relativeHandoffPath).toBe(
-      ".proser/handoffs/docs-getting-started-20261213-083000.md",
+      ".proser/state/handoffs/docs-getting-started-20261213-083000.md",
     );
     expect(result.handoffPath).toBe(
-      path.join(repoRoot, ".proser/handoffs/docs-getting-started-20261213-083000.md"),
+      path.join(repoRoot, ".proser/state/handoffs/docs-getting-started-20261213-083000.md"),
     );
     const saved = await readFile(result.handoffPath!, "utf8");
     expect(saved.trim()).toBe(result.handoff.trim());

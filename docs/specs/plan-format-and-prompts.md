@@ -41,7 +41,7 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
 ### Role 0: Static Output Scanner (deterministic, 0 LLM tokens)
 
 - **Inputs:** Repo root, `.proser/config.json` (`lint.forbidEmDash`, `lint.bannedPatterns`), target `<doc>.md`.
-- **Outputs:** `.proser/facts/<doc-slug>.scan.json` containing git HEAD/dirty state, `package.json` summary, markdown doc + anchor inventory, and deterministic `lintIssues` on `<doc>.md`:
+- **Outputs:** `.proser/state/facts/<doc-slug>.scan.json` containing git HEAD/dirty state, `package.json` summary, markdown doc + anchor inventory, and deterministic `lintIssues` on `<doc>.md`:
   - `broken-link`: Missing relative file or heading anchor.
   - `duplicate-heading`: Repeated heading slug in the document.
   - `em-dash`: Unicode `U+2014` outside code fences (when `lint.forbidEmDash` is enabled, or reported as advisory).
@@ -49,7 +49,7 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
 
 ### Role 1: Curator / Editorial Planner (stateful per document)
 
-- **Session lifecycle:** Persistent JSONL session (`.proser/sessions/<doc-slug>.jsonl`) per document.
+- **Session lifecycle:** Persistent JSONL session (`.proser/state/sessions/<doc-slug>.jsonl`) per document.
 - **Allowed tools:** `read_plan`, `write_plan`, `read_doc`, `read_peer_doc(path)`, `read_facts`, `read_verdicts`, and (only when `researchMode !== "host"`) `research_code(question)`.
 - **Forbidden tools:** Any write tool targeting `<doc>.md`.
 - **Inputs per turn:** Verbatim user feedback, optional `verified_facts` supplied by the host, Writer session telemetry (`writerTurnCount`, `consecutiveTonalRevisions`, `lastReviewFlags`, `manualEditDetected`), and current static scan lint issues.
@@ -72,7 +72,7 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
 
 ### Role 2: Managed-Lifecycle Writer
 
-- **Session lifecycle:** Persisted in `.proser/sessions/<doc-slug>.writer.jsonl` with counters in `.proser/state.json`.
+- **Session lifecycle:** Persisted in `.proser/state/sessions/<doc-slug>.writer.jsonl` with counters in `.proser/state/state.json`.
   - **`continue`:** Appends a focused follow-up user turn (`steerPrompt`, updated facts/brief delta) to the active Writer session. Automatically upgrades to `fresh_doc` (`anchored: true`) if no Writer session exists or if a manual edit occurred on disk.
   - **`fresh_doc`:** Starts a brand-new Writer session with the style guide, optional brief, `steerPrompt`, `background`, `exemplar`, `peerDocs`, and (when `anchored !== false`) the current `<doc>.md`. Setting `anchored: false` (`--clean-slate`) omits `<doc>.md` for a full re-synthesis.
   - **`fresh_section`:** Starts a brand-new Writer session for `targetSection`, providing frozen preceding and following sections for voice continuity and splicing the result in place.
@@ -85,7 +85,7 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
 
 - **Blind Cold-Reader (`coldReader`):** Receives `<doc>.md` only (blind to brief, code, and chat history). Flags `blocking-friction`, `unearned-jargon`, `cadence-drop`, `dead-weight`, or `ok`.
 - **Factual Verifier (`verifier`):** Receives `<doc>.md`, `.scan.json`, `.facts.json`, and read-only repo tools. Checks stated claims, commands, flags, defaults, and links (`verified`, `stale`, `unshipped`, `broken-link`, `uncertain`) without critiquing voice.
-- **Non-blocking default:** `reviseDocument` records review verdicts in `.proser/verdicts/<doc-slug>.json` and returns them alongside `postScan.lintIssues` without auto-mutating `<doc>.md`. Setting `review.autoRepair: true` enables a single bounded factual repair cycle.
+- **Non-blocking default:** `reviseDocument` records review verdicts in `.proser/state/verdicts/<doc-slug>.json` and returns them alongside `postScan.lintIssues` without auto-mutating `<doc>.md`. Setting `review.autoRepair: true` enables a single bounded factual repair cycle.
 
 ## 3. Host integration contract (MCP and Coordinator Skill)
 

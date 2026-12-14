@@ -20,7 +20,8 @@ it("records two blind rounds without writing the draft and ingests each round on
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-human-review-"));
   try {
     await initWorkspace(repoRoot, { targetDoc: "README.md" });
-    const runDir = ".proser/runs/readme/2026-12-14-run";
+    expect(await readFile(path.join(repoRoot, ".proser/state/.gitignore"), "utf8")).toBe("*\n");
+    const runDir = ".proser/state/runs/readme/2026-12-14-run";
     const ranked = [1, 2, 3].map((rank) => ({
       rank, file: `candidate-${rank}.md`, model: "model", source: "writer", average: 4, angle: null,
     }));
@@ -75,7 +76,7 @@ it("records two blind rounds without writing the draft and ingests each round on
 it("closes a skipped follow-up without reopening ingestion or allowing a stale vote", async () => {
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-human-review-skip-"));
   try {
-    const runDir = ".proser/runs/readme/review";
+    const runDir = ".proser/state/runs/readme/review";
     const ranked = [1, 2, 3].map((rank) => ({
       rank, file: `candidate-${rank}.md`, model: null, source: null, average: null, angle: null,
     }));
@@ -105,7 +106,7 @@ it("resolves nested worktree and external paths and saves a review in the owning
     const worktreeRel = ".claude/worktrees/docs-refresh";
     const worktree = path.join(cwd, worktreeRel);
     const external = path.join(root, "external");
-    const slug = ".proser/runs/readme";
+    const slug = ".proser/state/runs/readme";
     const older = `${slug}/older`;
     const latest = `${slug}/latest`;
     const ranked = [1, 2].map((rank) => ({
@@ -116,7 +117,7 @@ it("resolves nested worktree and external paths and saves a review in the owning
     await writeFile(path.join(worktree, "README.md"), "# First draft\n");
     for (const [owner, runDir, timestamp] of [
       [worktree, older, "2026-12-12"], [worktree, latest, "2026-12-13"],
-      [worktree, ".proser/runs/guide/newest", "2026-12-14"], [external, latest, "2026-12-13"],
+      [worktree, ".proser/state/runs/guide/newest", "2026-12-14"], [external, latest, "2026-12-13"],
     ]) {
       const abs = path.join(owner, runDir);
       await mkdir(abs, { recursive: true });
@@ -130,7 +131,7 @@ it("resolves nested worktree and external paths and saves a review in the owning
       [`${worktreeRel}/${older}`, worktree, older],
       [path.join(external, latest), external, latest],
       [`${worktreeRel}/${slug}`, worktree, latest],
-      ...["", "/.proser", "/.proser/runs"].map((suffix) => [worktreeRel + suffix, worktree, ".proser/runs/guide/newest"]),
+      ...["", "/.proser", "/.proser/state/runs"].map((suffix) => [worktreeRel + suffix, worktree, ".proser/state/runs/guide/newest"]),
     ]) {
       expect(await resolveCompareTarget(cwd, input)).toMatchObject({ repoRoot: owner, run: { runDir } });
     }

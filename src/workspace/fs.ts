@@ -3,6 +3,21 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/prom
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+export function getProserStateDir(repoRoot: string): string {
+  return path.join(repoRoot, ".proser", "state");
+}
+
+export async function ensureProserStateDir(repoRoot: string): Promise<string> {
+  const stateDir = getProserStateDir(repoRoot);
+  await mkdir(stateDir, { recursive: true });
+  try {
+    await writeFile(path.join(stateDir, ".gitignore"), "*\n", { flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  return stateDir;
+}
+
 export function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
@@ -56,7 +71,7 @@ export async function withDocLock<T>(
   fn: () => Promise<T>,
   waitMs = 0,
 ): Promise<T> {
-  const lockDir = path.join(repoRoot, ".proser", "locks");
+  const lockDir = path.join(await ensureProserStateDir(repoRoot), "locks");
   await mkdir(lockDir, { recursive: true });
   const lockPath = path.join(lockDir, `${docSlug}.lock`);
 

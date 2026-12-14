@@ -14,7 +14,7 @@ import type {
   ResolvedRoleModelConfig,
   RoleName,
 } from "../types.js";
-import { readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
+import { ensureProserStateDir, readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
 
 export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   researcher: "medium",
@@ -442,17 +442,7 @@ export async function loadConfig(repoRoot: string): Promise<ProserConfig> {
 }
 
 export function isForbiddenDocPath(rel: string): boolean {
-  return [
-    ".proser/config.json",
-    ".proser/state.json",
-    ".proser/shadow-rubric.json",
-    ".proser/shadow-rubric.md",
-    ".proser/coach-log.jsonl",
-    ".proser/runs",
-    ".proser/snapshots",
-    ".proser/locks",
-    ".proser/facts",
-  ].some((p) => rel === p || rel.startsWith(`${p}/`));
+  return rel === ".proser/config.json" || rel === ".proser/state" || rel.startsWith(".proser/state/");
 }
 
 export async function resolveRepoPath(repoRoot: string, value: string): Promise<string> {
@@ -610,10 +600,7 @@ export async function initWorkspace(
 ): Promise<{ config: ProserConfig; docSlug?: string }> {
   const proserDir = getProserDir(repoRoot);
   await mkdir(path.join(proserDir, "plans"), { recursive: true });
-  await mkdir(path.join(proserDir, "facts"), { recursive: true });
-  await mkdir(path.join(proserDir, "sessions"), { recursive: true });
-  await mkdir(path.join(proserDir, "verdicts"), { recursive: true });
-  await mkdir(path.join(proserDir, "locks"), { recursive: true });
+  await ensureProserStateDir(repoRoot);
 
   const existingRaw = await readTextIfExists(getRepoConfigPath(repoRoot));
   let config = existingRaw

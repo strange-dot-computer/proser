@@ -107,7 +107,7 @@ describe("Proser interactive Pi extension", () => {
     const saved = JSON.parse(await readFile(path.join(repo, ".proser/config.json"), "utf8"));
     expect(saved).toEqual({ custom: true, docs: { readme: { target: "README.md", surface: "guide", plan: "docs/brief.md", peerDocs: ["README.md"] } } });
     expect((await call("configure_doc", { plan: "README.md" })).details.ok).toBe(false);
-    expect((await call("configure_doc", { plan: ".proser/shadow-rubric.json" })).details.ok).toBe(false);
+    expect((await call("configure_doc", { plan: ".proser/state/shadow-rubric.json" })).details.ok).toBe(false);
     expect((await call("configure_doc", { plan: "../outside.md" })).details.ok).toBe(false);
     expect((await call("configure_doc", { plan: "" })).details.ok).toBe(false);
     await h.handlers.get("session_start")![0]({}, ctx);
@@ -244,7 +244,7 @@ describe("Proser interactive Pi extension", () => {
       await toolCallHandlers[0]({ toolName: "edit", input: { path: "README.md" } }, ctx),
     ).toMatchObject({ block: true });
     expect(
-      await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/shadow-rubric.json" } }, ctx),
+      await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/state/shadow-rubric.json" } }, ctx),
     ).toMatchObject({ block: true });
     const blockedProse = await toolCallHandlers[0](
       { toolName: "bash", input: { command: "echo hi > README.md" } },
@@ -306,7 +306,7 @@ describe("Proser interactive Pi extension", () => {
         },
       },
     };
-    await writeFile(path.join(repo, ".proser", "shadow-rubric.json"), JSON.stringify([{
+    await writeFile(path.join(repo, ".proser", "state", "shadow-rubric.json"), JSON.stringify([{
       id: "voice", title: "Voice", status: "active", evidenceCount: 3, confidence: 1,
       rule: "REVIEWER_ONLY_TOKEN", updatedAt: "2026-12-12",
     }]));
@@ -655,7 +655,7 @@ describe("Proser interactive Pi extension", () => {
 
   it("feeds every saved blind round to Editorial and the Coach once, with verdicts and verbatim feedback", async () => {
     const repo = await makeTempRepo();
-    const runDir = ".proser/runs/readme/2026-12-14-review";
+    const runDir = ".proser/state/runs/readme/2026-12-14-review";
     await mkdir(path.join(repo, runDir), { recursive: true });
     const ranked = [1, 2, 3].map((rank) => ({ rank, file: `candidate-${rank}.md`, model: "mock", source: "writer", average: 4, angle: null }));
     await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked, appliedCandidate: 1 }));
@@ -699,7 +699,7 @@ describe("Proser interactive Pi extension", () => {
     expectReview(next.message.content);
     expect((await hook({ prompt: "" }, ctx)).message).toBeUndefined();
     expect(complete).toHaveBeenCalledTimes(1);
-    const log = JSON.parse((await readFile(path.join(repo, ".proser/coach-log.jsonl"), "utf8")).trim());
+    const log = JSON.parse((await readFile(path.join(repo, ".proser/state/coach-log.jsonl"), "utf8")).trim());
     expect(log).toMatchObject({ trigger: "human_review", rounds: [{ feedback }, { feedback: followUpFeedback }] });
   });
 
@@ -1276,7 +1276,7 @@ describe("Proser interactive Pi extension", () => {
       "utf8",
     );
     await writeFile(
-      path.join(repo, ".proser", "shadow-rubric.md"),
+      path.join(repo, ".proser", "state", "shadow-rubric.md"),
       "- Axis: tone (too dry <-> too essayistic); sweet spot: direct peer voice.\n",
       "utf8",
     );
@@ -1346,7 +1346,7 @@ describe("Proser interactive Pi extension", () => {
     expect(compactResult?.compaction?.details?.mode).toBe("neutral");
 
     const handoffPath = compactResult?.compaction?.details?.handoffPath as string;
-    expect(handoffPath).toContain(path.join(repo, ".proser", "handoffs", "readme-"));
+    expect(handoffPath).toContain(path.join(repo, ".proser", "state", "handoffs", "readme-"));
     const saved = await readFile(handoffPath, "utf8");
     expect(saved.trim()).toBe(compactResult.compaction.summary.trim());
     emptyResponse = true;
@@ -1422,7 +1422,7 @@ describe("Proser interactive Pi extension", () => {
     const directCtx = h.makeCtx(repo);
     await h.commands.get("proser-recalibrate").handler("keep CLI example", directCtx);
     expect(llmCalls.at(-1)?.systemPrompt).toMatch(/DIAGNOSTIC/i);
-    expect(h.notices.some((n) => n.includes(".proser/handoffs/readme-"))).toBe(true);
+    expect(h.notices.some((n) => n.includes(".proser/state/handoffs/readme-"))).toBe(true);
 
     await h.commands.get("proser-recalibrate").handler("", ctxWithCompact);
     const diagnostic = await h.handlers.get("session_before_compact")![0]({}, ctxWithCompact);
@@ -1773,7 +1773,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(beforeOut.message?.customType).toBe("editorial_alignment");
 
-    const coachLog = (await readFile(path.join(repo, ".proser", "coach-log.jsonl"), "utf8"))
+    const coachLog = (await readFile(path.join(repo, ".proser", "state", "coach-log.jsonl"), "utf8"))
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
@@ -1831,7 +1831,7 @@ describe("Proser interactive Pi extension", () => {
     expect(writeRes.details.candidates[0]).toMatchObject({ rank: 1, applied: true, average: 4.5 });
     expect(writeRes.details.candidates[1]).toMatchObject({ rank: 2, applied: false, average: 3.5 });
 
-    expect(writeRes.details.runDir).toMatch(/^\.proser\/runs\/readme\//);
+    expect(writeRes.details.runDir).toMatch(/^\.proser\/state\/runs\/readme\//);
     const runAbs = path.join(repo, writeRes.details.runDir);
     expect(await readFile(path.join(runAbs, "candidate-1.md"), "utf8")).toContain("Forked draft");
     expect(await readFile(path.join(runAbs, "candidate-2.md"), "utf8")).toContain("Fresh draft");

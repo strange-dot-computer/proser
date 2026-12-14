@@ -52,21 +52,21 @@ it("snapshots the full spliced document without exposing the rubric in normal Wr
   const hypothesis = applyShadowMutations([], [openingHypothesis]);
   await saveShadowRubric(repoRoot, applyShadowMutations(hypothesis, [{ kind: "reinforce", id: "opening" }]));
   expect(await captureManualIdeDiff(repoRoot, "guide", "guide.md")).toBe("");
-  await symlink(".proser/shadow-rubric.md", path.join(repoRoot, "local-style.md"));
+  await symlink(".proser/state/shadow-rubric.md", path.join(repoRoot, "local-style.md"));
   await expect(runZeroContextWriter({
     ...params,
     docConfig: { ...params.docConfig, plan: "local-style.md" },
   })).rejects.toThrow("shadow rubric cannot be configured");
   const result = await runZeroContextWriter({ ...params, peerDocs: ["local-style.md"] });
   expect(result.after).toContain("## Usage\n\nRun it.");
-  expect(await readFile(path.join(repoRoot, ".proser/snapshots/guide.last.md"), "utf8"))
+  expect(await readFile(path.join(repoRoot, ".proser/state/snapshots/guide.last.md"), "utf8"))
     .toBe(await readFile(target, "utf8"));
   expect(JSON.stringify(requests[0])).not.toContain("connected prose");
   expect(await captureManualIdeDiff(repoRoot, "guide", "guide.md")).toBe("");
 
   await writeFile(target, result.after.replace("Run it.\n", "Run the tool."));
   const diff = await captureManualIdeDiff(repoRoot, "guide", "guide.md");
-  expect(diff).toContain("--- a/.proser/snapshots/guide.last.md");
+  expect(diff).toContain("--- a/.proser/state/snapshots/guide.last.md");
   expect(diff).toContain("+++ b/guide.md");
   expect(diff).toContain("-Run it.\n+Run the tool.\n\\ No newline at end of file");
 
@@ -125,7 +125,7 @@ it("renders watch items and the 15 strongest active checks while preserving evid
   const entries = [watch, ...active];
   await saveShadowRubric(repoRoot, entries);
   expect(await loadShadowRubric(repoRoot)).toEqual(entries);
-  const markdown = await readFile(path.join(repoRoot, ".proser/shadow-rubric.md"), "utf8");
+  const markdown = await readFile(path.join(repoRoot, ".proser/state/shadow-rubric.md"), "utf8");
   expect(markdown.match(/^- \*\*Axis /gm)).toHaveLength(15);
   expect(markdown).not.toContain("**Axis 0**");
   expect(markdown).toContain("## Observed once (watch)\n\n- **Opening register**");

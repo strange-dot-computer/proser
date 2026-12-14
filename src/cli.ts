@@ -27,6 +27,7 @@ import type {
   ResearchMode,
   WriterLifecycleMode,
 } from "./types.js";
+import { ensureProserStateDir } from "./workspace/fs.js";
 import { initWorkspace, loadConfig } from "./workspace/config.js";
 
 function parseArgs(argv: string[]): {
@@ -249,7 +250,7 @@ async function main(): Promise<void> {
     const targetDoc = piPositionals[1];
     const thisDir = path.dirname(fileURLToPath(import.meta.url));
     const extPath = path.join(thisDir, "pi", "extension.js");
-    const sessionDir = path.join(repoRoot, ".proser", "pi-sessions");
+    const sessionDir = path.join(await ensureProserStateDir(repoRoot), "pi-sessions");
     const piArgs = [
       "--tools",
       "+grep,+find,+ls",

@@ -19,8 +19,8 @@ import type {
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
-import { getProserDir, resolveDocEntry, resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
-import { readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
+import { resolveDocEntry, resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
+import { ensureProserStateDir, getProserStateDir, readTextIfExists, sha256, writeFileAtomic } from "../workspace/fs.js";
 import {
   appendSessionMessages,
   getWriterSessionName,
@@ -180,7 +180,7 @@ export async function isShadowRubricPath(
   candidate: string,
   includeDirectory = false,
 ): Promise<boolean> {
-  const dir = path.resolve(getProserDir(repoRoot));
+  const dir = path.resolve(getProserStateDir(repoRoot));
   const matches = (file: string, root: string) =>
     (includeDirectory && file === root) ||
     file === path.join(root, "shadow-rubric.json") ||
@@ -938,6 +938,7 @@ export async function publishWriterDraft(params: {
   const { repoRoot, docSlug, docConfig, markdown } = params;
   if (!params.sessionId) await resetSession(repoRoot, getWriterSessionName(docSlug));
   await writeFileAtomic(path.resolve(repoRoot, docConfig.target), markdown);
+  await ensureProserStateDir(repoRoot);
   await writeFileAtomic(getWriterSnapshotPath(repoRoot, docSlug), markdown);
   const state = await loadState(repoRoot);
   state.docs[docSlug] = {

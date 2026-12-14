@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { LlmClient, ProserConfig, ReasoningEffort } from "../types.js";
 import { resolveRoleConfig, slugifyDoc } from "../workspace/config.js";
-import { writeFileAtomic } from "../workspace/fs.js";
+import { ensureProserStateDir, writeFileAtomic } from "../workspace/fs.js";
 
 export type RecalibrationMode = "diagnostic" | "neutral";
 
@@ -513,8 +513,9 @@ export async function buildRecalibrationHandoff(
       targetDoc?.slug ??
       (targetDoc?.path ? slugifyDoc(targetDoc.path) : "workspace");
     const ts = formatHandoffTimestamp(params.now ?? new Date());
-    relativeHandoffPath = `.proser/handoffs/${slug}-${ts}.md`;
-    handoffPath = path.resolve(params.repoRoot, relativeHandoffPath);
+    const stateDir = await ensureProserStateDir(params.repoRoot);
+    handoffPath = path.resolve(stateDir, "handoffs", `${slug}-${ts}.md`);
+    relativeHandoffPath = path.relative(params.repoRoot, handoffPath).split(path.sep).join("/");
     await writeFileAtomic(handoffPath, `${handoff.trimEnd()}\n`);
   }
 

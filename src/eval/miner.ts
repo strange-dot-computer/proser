@@ -5,7 +5,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { PiAiClient } from "../llm/pi-ai-client.js";
-import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { ensureProserStateDir, getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import type {
   CorpusIndex, CorpusRepo, ExtractCorpusOptions, ExtractedRecord, ExtractionResult,
   FeedbackWindow, IndexCorpusOptions, IndexedSession, MiningLimits, TranscriptSource,
@@ -56,7 +56,7 @@ interface DocEdit {
 }
 
 function corpusPath(repoRoot: string, file: string): string {
-  return path.join(repoRoot, ".proser", "evals", "corpus", file);
+  return path.join(getProserStateDir(repoRoot), "evals", "corpus", file);
 }
 
 function repoFromPath(value: string): CorpusRepo | undefined {
@@ -317,6 +317,7 @@ export async function indexCorpus(options: IndexCorpusOptions): Promise<CorpusIn
     || b.writeSignalDensity - a.writeSignalDensity || b.userTurns - a.userTurns
     || a.sessionId.localeCompare(b.sessionId) || a.transcriptPath.localeCompare(b.transcriptPath));
   const index = { sessions };
+  await ensureProserStateDir(options.repoRoot);
   await writeFileAtomic(corpusPath(options.repoRoot, "index.json"), JSON.stringify(index, null, 2) + "\n");
   return index;
 }

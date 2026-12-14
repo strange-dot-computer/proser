@@ -16,8 +16,9 @@ describe("exploreWording", () => {
       await writeFile(path.join(repoRoot, ".proser/WRITER.md"), "# Writer\nLead with mechanism.\n");
       await writeFile(path.join(repoRoot, ".proser/REVIEW.md"), "# Review\nPenalize slogans.\n");
       await writeFile(path.join(repoRoot, ".proser/surfaces/landing.md"), "# Landing\nConcrete proof early.\n");
+      await mkdir(path.join(repoRoot, ".proser/state"));
       await writeFile(
-        path.join(repoRoot, ".proser/shadow-rubric.json"),
+        path.join(repoRoot, ".proser/state/shadow-rubric.json"),
         JSON.stringify([
           {
             id: "no-hype",
@@ -167,9 +168,10 @@ describe("exploreWording", () => {
         "REVIEW.md",
         "TASTE.md",
         "WRITER.md",
-        "shadow-rubric.json",
+        "state",
         "surfaces",
       ]);
+      expect(await readdir(path.join(repoRoot, ".proser/state"))).toEqual(["shadow-rubric.json"]);
       const rootEntries = (await readdir(repoRoot)).sort();
       expect(rootEntries).toEqual([".proser"]);
     } finally {

@@ -25,7 +25,7 @@ export const COMPARE_HEADER_COPY = {
     on: "Diff: On",
     off: "Diff: Off",
   },
-  emptyState: "No multi-candidate draft run found to compare.",
+  emptyState: "No multi-candidate draft run found under .proser/state/runs.",
 } as const;
 
 export const COMPARE_REVIEW_COPY = {

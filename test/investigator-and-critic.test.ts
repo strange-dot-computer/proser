@@ -325,9 +325,9 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
       "## Locked invariants\n- PLAN_INVARIANT: First-time engineer decides fit in 60 seconds.\n",
       "utf8",
     );
-    await mkdir(path.join(repo, ".proser/sessions"), { recursive: true });
+    await mkdir(path.join(repo, ".proser/state/sessions"), { recursive: true });
     await writeFile(
-      path.join(repo, ".proser/sessions/readme.jsonl"),
+      path.join(repo, ".proser/state/sessions/readme.jsonl"),
       JSON.stringify({ role: "user", content: "SECRET_CHAT_HISTORY_TOKEN" }) + "\n",
       "utf8",
     );

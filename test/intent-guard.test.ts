@@ -96,7 +96,7 @@ describe("Proser Pi tool_call intent guard", () => {
       // Internal .proser/ state files and source code are always blocked
       expect(
         await guard.evaluate(
-          { toolName: "edit", input: { path: ".proser/shadow-rubric.json", oldText: "a", newText: "b" } },
+          { toolName: "edit", input: { path: ".proser/state/shadow-rubric.json", oldText: "a", newText: "b" } },
           config,
           { ...draftingCtx, cwd: repoRoot },
           { ...target, latestUserTurn: "Edit the shadow rubric directly." },
@@ -162,7 +162,7 @@ describe("Proser Pi tool_call intent guard", () => {
       const guard = createToolCallIntentGuard();
       const configured = createDefaultConfig();
       configured.docs = { readme: { target: "README.md", surface: "readme", plan: "docs/brief.md" }, bad: { target: "target.md", surface: "guide", plan: "target.md" } };
-      configured.guides = { product: "docs/product.md", taste: "docs/taste.md", surfaces: { guide: ["docs/guide.md"] } };
+      configured.guides = { product: "docs/product.md", taste: "docs/taste.md", surfaces: { guide: ["docs/guide.md", ".proser/state/arbitrary/deep.md"] } };
       await mkdir(path.join(repoRoot, ".proser"));
       await writeFile(path.join(repoRoot, ".proser/CURATOR.md"), "# Legacy Editorial guide");
       const check = (file: string, toolName = "edit") => guard.evaluate({ toolName, input: { path: file } }, configured, { cwd: repoRoot }, { repoRoot });
@@ -185,16 +185,19 @@ describe("Proser Pi tool_call intent guard", () => {
       for (const file of [
         "README.md",
         "target.md",
-        ".proser/state.json",
-        ".proser/shadow-rubric.json",
-        ".proser/shadow-rubric.md",
-        ".proser/coach-log.jsonl",
-        ".proser/runs/readme/review.json",
-        ".proser/snapshots/readme.md",
-        ".proser/locks/config.json.lock",
-        ".proser/facts/readme.json",
+        ".proser/state",
+        ".proser/state/arbitrary/deep.md",
+        ".proser/state/state.json",
+        ".proser/state/shadow-rubric.json",
+        ".proser/state/shadow-rubric.md",
+        ".proser/state/coach-log.jsonl",
+        ".proser/state/runs/readme/review.json",
+        ".proser/state/snapshots/readme.md",
+        ".proser/state/locks/config.json.lock",
+        ".proser/state/facts/readme.json",
       ]) {
-        expect(await check(file)).toMatchObject({ block: true });
+        expect(await check(file), file).toMatchObject({ block: true });
+        expect(await check(file, "write"), file).toMatchObject({ block: true });
       }
       expect((await check("docs/unbound.md"))?.reason).toContain("configure_doc");
     } finally { await rm(repoRoot, { recursive: true, force: true }); }

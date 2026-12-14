@@ -445,6 +445,11 @@ async function evaluateDirectEditPath(
   const realRel = path.relative(realRepo, realTarget).split(path.sep).join("/");
   const insideRepo = Boolean(realRel) && realRel !== ".." && !realRel.startsWith("../") && !path.isAbsolute(realRel);
 
+  const isConfigFile = relPosix === ".proser/config.json" && realRel === relPosix;
+  if (!isConfigFile && (isForbiddenDocPath(relPosix) || isForbiddenDocPath(realRel))) {
+    return { allowed: false, reason: "Direct edit/write is blocked on internal .proser/state paths." };
+  }
+
   const realPaths = async (values: string[]) => Promise.all(values.filter((v) => {
     if (!v || path.isAbsolute(v)) return false;
     const rel = path.relative(resolvedRepo, path.resolve(resolvedRepo, v));
@@ -456,18 +461,16 @@ async function evaluateDirectEditPath(
   const guideValues = guides ? [guides.taste, ...(guides.editorial !== undefined ? [guides.editorial] : [guides.curator, guides.planner]), guides.plan, guides.writer, guides.review, guides.coldReader, ...Object.values(guides.surfaces ?? {})].flatMap((v) => v ? (Array.isArray(v) ? v : [v]) : []) : [];
   const productPaths = [guides?.product].flatMap((value) => value ?? []).filter((value) => /\.mdx?$/i.test(value));
   const guidePaths = await realPaths([...guideValues, ...productPaths]);
-  const isConfigFile = relPosix === ".proser/config.json" && realRel === ".proser/config.json";
-  const forbidden = !isConfigFile && (isForbiddenDocPath(relPosix) || isForbiddenDocPath(realRel));
   const isTarget = targets.includes(realTarget);
-  if (insideRepo && !forbidden && !isTarget && (plans.includes(realTarget) || guidePaths.includes(realTarget))) return { allowed: true };
-  if (forbidden || (isTarget && matchesAllowed)) return { allowed: false, reason: "Direct edit/write is blocked on document targets and internal .proser/ state files." };
+  if (insideRepo && !isTarget && (plans.includes(realTarget) || guidePaths.includes(realTarget))) return { allowed: true };
+  if (isTarget && matchesAllowed) return { allowed: false, reason: "Direct edit/write is blocked on document targets." };
 
   if (!matchesAllowed) {
     if (relPosix === ".proser" || relPosix.startsWith(".proser/")) {
       return {
         allowed: false,
         reason:
-          "Direct edit/write is blocked on internal .proser/ state files. Only .proser/config.json, .proser/plans/**/*.md, and editorial guides (.proser/PRODUCT.md, TASTE.md, PLANS.md, PLAN.md, EDITORIAL.md, WRITER.md, REVIEW.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
+          "Only .proser/config.json, .proser/plans/**/*.md, and editorial guides (.proser/PRODUCT.md, TASTE.md, PLANS.md, PLAN.md, EDITORIAL.md, WRITER.md, REVIEW.md, surfaces/*.md, exemplars/*.md) may be edited directly.",
       };
     }
     const isTargetMarkdownDoc =

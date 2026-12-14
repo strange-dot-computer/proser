@@ -4,7 +4,7 @@ import { builtinEvalExecutor, builtinEvalRoles, DEFAULT_EVAL_VARIANTS, evalBrief
 import type { EvalRuntime } from "./adapters.js";
 import type { LlmClient, LlmResponse, ProserConfig, ProseTelemetryReport } from "../types.js";
 import { resolveLayeredGuides, resolveRoleConfig } from "../workspace/config.js";
-import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import { eligibleJudges, JUDGE_CALIBRATION_THRESHOLD, judgePairwise, judgePanelKey } from "./judge.js";
 import type { calibrateJudge, PairwiseOptions } from "./judge.js";
 import type { EvalDraft, EvalFixture, EvalModel, EvalTrack, EvalVariantId, FixtureCritiqueTurn, TurnDepthBucket } from "./types.js";
@@ -224,7 +224,7 @@ export async function runEvalMatrix(options: RunEvalOptions) {
   const track = options.track ?? "both";
   const fixtures = options.fixtures.filter((fixture) => track === "both" || fixture.tracks.includes(track))
     .slice(0, nonnegativeLimit(options.maxFixtures, "maxFixtures", Number.MAX_SAFE_INTEGER));
-  const runDir = path.join(repoRoot, ".proser", "evals", runId);
+  const runDir = path.join(getProserStateDir(repoRoot), "evals", runId);
   const cacheDir = path.join(runDir, "cache");
   const budget = createEvalBudget(options.llm, options.maxTokens);
   return withDocLock(repoRoot, `eval-${runId}`, async () => {

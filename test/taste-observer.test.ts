@@ -317,7 +317,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     const diffRes = await observeManualIdeDiff({
       repoRoot,
       unifiedDiff: [
-        "--- a/.proser/snapshots/readme.last.md",
+        "--- a/.proser/state/snapshots/readme.last.md",
         "+++ b/README.md",
         "@@ -3,4 +3,2 @@",
         "-Note: this example disables authentication for local development only.",

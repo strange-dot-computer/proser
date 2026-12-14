@@ -99,7 +99,7 @@ import {
   validateAndWriteProserGuide,
   writeRepoTasteRule,
 } from "../workspace/editorial-guides.js";
-import { fileExists, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import {
   captureManualIdeDiff,
   dismissShadowEntry,
@@ -626,13 +626,13 @@ export function registerProserPiExtension(
           const details = message?.details;
           if (message?.role !== "toolResult" || message.toolName !== "draft_doc" || typeof details?.target !== "string" || typeof details.runDir !== "string") continue;
           if (path.resolve(repoRoot, details.target) !== path.resolve(repoRoot, targetDoc)) continue;
-          const runsRoot = await realpath(path.join(repoRoot, ".proser", "runs"));
+          const runsRoot = await realpath(path.join(getProserStateDir(repoRoot), "runs"));
           const candidate = await realpath(resolveSafeRepoFile(repoRoot, details.runDir)).catch(() => undefined);
           if (candidate?.startsWith(runsRoot + path.sep)) { runDir = candidate; break; }
         }
         if (!runDir) return undefined;
       }
-      const runsDir = path.join(repoRoot, ".proser", "runs", slugifyDoc(targetDoc));
+      const runsDir = path.join(getProserStateDir(repoRoot), "runs", slugifyDoc(targetDoc));
       const entries = runDir ? [] : await readdir(runsDir);
       entries.sort();
       const latest = runDir ? path.basename(runDir) : entries[entries.length - 1];
@@ -708,9 +708,9 @@ export function registerProserPiExtension(
     path.resolve(repoRootOverride ?? ctx.cwd);
 
   const loadShadowRubricText = async (repoRoot: string): Promise<string | null> => {
-    const md = await readTextIfExists(path.join(repoRoot, ".proser", "shadow-rubric.md"));
+    const md = await readTextIfExists(path.join(getProserStateDir(repoRoot), "shadow-rubric.md"));
     if (md && md.trim()) return md;
-    const json = await readTextIfExists(path.join(repoRoot, ".proser", "shadow-rubric.json"));
+    const json = await readTextIfExists(path.join(getProserStateDir(repoRoot), "shadow-rubric.json"));
     if (json && json.trim()) return json;
     return null;
   };
@@ -1070,10 +1070,9 @@ export function registerProserPiExtension(
 
     const appendCoachLog = async (record: Record<string, unknown>): Promise<void> => {
       try {
-        const proserDir = path.join(repoRoot, ".proser");
-        await mkdir(proserDir, { recursive: true });
+        const stateDir = await ensureProserStateDir(repoRoot);
         await appendFile(
-          path.join(proserDir, "coach-log.jsonl"),
+          path.join(stateDir, "coach-log.jsonl"),
           `${JSON.stringify({ timestamp: new Date().toISOString(), ...record })}\n`,
           "utf8",
         );
@@ -2503,7 +2502,7 @@ export function registerProserPiExtension(
         let runDirRel: string | undefined;
         const savedFiles: string[] = [];
         try {
-          const runsParent = path.join(repoRoot, ".proser", "runs", slugifyDoc(entry.target));
+          const runsParent = path.join(await ensureProserStateDir(repoRoot), "runs", slugifyDoc(entry.target));
           await mkdir(runsParent, { recursive: true });
           const stamp = new Date().toISOString().replace(/[:.]/g, "-");
           const runAbs = await mkdtemp(path.join(runsParent, `${stamp}-`));
@@ -2733,7 +2732,7 @@ export function registerProserPiExtension(
         },
         run_dir: {
           type: "string",
-          description: "Repo-relative run directory returned by draft_doc (e.g. .proser/runs/readme/...).",
+          description: "Repo-relative run directory returned by draft_doc (e.g. .proser/state/runs/readme/...).",
         },
         candidate: {
           type: "integer",
@@ -2770,12 +2769,12 @@ export function registerProserPiExtension(
         };
       }
 
-      const runsRoot = path.resolve(repoRoot, ".proser", "runs");
+      const runsRoot = path.resolve(getProserStateDir(repoRoot), "runs");
       const runAbs = path.resolve(repoRoot, runDirArg);
       const relToRuns = path.relative(runsRoot, runAbs);
-      if (!relToRuns || relToRuns === ".." || relToRuns.startsWith(`..${path.sep}`) || path.isAbsolute(relToRuns)) {
+      if (relToRuns.split(path.sep).length !== 2 || relToRuns.startsWith(`..${path.sep}`) || path.isAbsolute(relToRuns)) {
         return {
-          content: [{ type: "text", text: "run_dir must be inside .proser/runs/." }],
+          content: [{ type: "text", text: "run_dir must identify a run under .proser/state/runs/<slug>/<run-id>." }],
           details: { error: "invalid_run_dir" },
         };
       }
@@ -2842,9 +2841,9 @@ export function registerProserPiExtension(
         }
 
         try {
-          await mkdir(path.join(repoRoot, ".proser"), { recursive: true });
+          const stateDir = await ensureProserStateDir(repoRoot);
           await appendFile(
-            path.join(repoRoot, ".proser", "coach-log.jsonl"),
+            path.join(stateDir, "coach-log.jsonl"),
             `${JSON.stringify({
               timestamp: new Date().toISOString(),
               trigger: "candidate_selection",

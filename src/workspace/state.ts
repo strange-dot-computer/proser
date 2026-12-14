@@ -5,23 +5,22 @@ import type {
   ScanSnapshot,
   VerdictRecord,
 } from "../types.js";
-import { getProserDir } from "./config.js";
-import { readTextIfExists, writeFileAtomic } from "./fs.js";
+import { ensureProserStateDir, getProserStateDir, readTextIfExists, writeFileAtomic } from "./fs.js";
 
 export function getStatePath(repoRoot: string): string {
-  return path.join(getProserDir(repoRoot), "state.json");
+  return path.join(getProserStateDir(repoRoot), "state.json");
 }
 
 export function getScanPath(repoRoot: string, docSlug: string): string {
-  return path.join(getProserDir(repoRoot), "facts", `${docSlug}.scan.json`);
+  return path.join(getProserStateDir(repoRoot), "facts", `${docSlug}.scan.json`);
 }
 
 export function getFactsPath(repoRoot: string, docSlug: string): string {
-  return path.join(getProserDir(repoRoot), "facts", `${docSlug}.facts.json`);
+  return path.join(getProserStateDir(repoRoot), "facts", `${docSlug}.facts.json`);
 }
 
 export function getVerdictsPath(repoRoot: string, docSlug: string): string {
-  return path.join(getProserDir(repoRoot), "verdicts", `${docSlug}.json`);
+  return path.join(getProserStateDir(repoRoot), "verdicts", `${docSlug}.json`);
 }
 
 export async function loadState(repoRoot: string): Promise<ProserState> {
@@ -33,6 +32,7 @@ export async function loadState(repoRoot: string): Promise<ProserState> {
 }
 
 export async function saveState(repoRoot: string, state: ProserState): Promise<void> {
+  await ensureProserStateDir(repoRoot);
   await writeFileAtomic(getStatePath(repoRoot), `${JSON.stringify(state, null, 2)}\n`);
 }
 
@@ -49,6 +49,7 @@ export async function saveScanSnapshot(
   docSlug: string,
   snapshot: ScanSnapshot,
 ): Promise<void> {
+  await ensureProserStateDir(repoRoot);
   await writeFileAtomic(
     getScanPath(repoRoot, docSlug),
     `${JSON.stringify(snapshot, null, 2)}\n`,
@@ -68,6 +69,7 @@ export async function saveFactCards(
   docSlug: string,
   facts: FactCard[],
 ): Promise<void> {
+  await ensureProserStateDir(repoRoot);
   await writeFileAtomic(
     getFactsPath(repoRoot, docSlug),
     `${JSON.stringify(facts, null, 2)}\n`,
@@ -108,6 +110,7 @@ export async function saveVerdicts(
   docSlug: string,
   verdicts: VerdictRecord,
 ): Promise<void> {
+  await ensureProserStateDir(repoRoot);
   await writeFileAtomic(
     getVerdictsPath(repoRoot, docSlug),
     `${JSON.stringify(verdicts, null, 2)}\n`,

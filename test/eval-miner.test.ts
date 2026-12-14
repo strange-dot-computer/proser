@@ -56,7 +56,7 @@ it("indexes all three native schemas while excluding automated turns", async () 
   expect(index.sessions.map(({ repo, userTurns }) => [repo, userTurns])).toEqual([
     ["verdict", 3], ["Protorip", 3], ["PuddleDB", 3],
   ]);
-  expect(JSON.parse(await readFile(path.join(root, ".proser/evals/corpus/index.json"), "utf8"))).toEqual(index);
+  expect(JSON.parse(await readFile(path.join(root, ".proser/state/evals/corpus/index.json"), "utf8"))).toEqual(index);
   const windows = await sliceFeedbackWindows(index.sessions);
   expect(windows).toHaveLength(3);
   for (const window of windows) expect(window).toMatchObject({
@@ -110,7 +110,7 @@ it("checks the full input budget before dispatch and resumes completed and empty
   await extractCorpus({ ...options, tier: "M" });
   await extractCorpus({ ...options, tier: "M" });
   expect(complete).toHaveBeenCalledTimes(3);
-  const rows = (await readFile(path.join(root, ".proser/evals/corpus/extracted.jsonl"), "utf8")).trim().split("\n");
+  const rows = (await readFile(path.join(root, ".proser/state/evals/corpus/extracted.jsonl"), "utf8")).trim().split("\n");
   expect(rows.map((row) => JSON.parse(row))).toEqual([expect.objectContaining({
     id: "window-0", userCritiqueVerbatim: critique, acceptedExcerpt: "your first project",
   })]);
@@ -228,7 +228,7 @@ it("checkpoints invalid JSON, invalid schema, and non-verbatim excerpts before e
   const options = { repoRoot: root, windows, llm: { complete } };
   const result = await extractCorpus(options);
   expect(result).toMatchObject({ attemptedWindows: 4, skippedInvalidWindows: 3, records: [{ id: windows[3].id }] });
-  const checkpoint = await readFile(path.join(root, ".proser/evals/corpus/checkpoint.json"), "utf8");
+  const checkpoint = await readFile(path.join(root, ".proser/state/evals/corpus/checkpoint.json"), "utf8");
   expect(JSON.parse(checkpoint).processedWindowIds).toEqual(windows.slice(0, 3).map(({ id }) => id));
   expect(await extractCorpus(options)).toMatchObject({ attemptedWindows: 0, skippedInvalidWindows: 0 });
   expect(complete).toHaveBeenCalledTimes(4);

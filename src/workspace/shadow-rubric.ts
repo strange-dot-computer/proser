@@ -2,8 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { DocSurface, ShadowRubricEntry, ShadowRubricMutation } from "../types.js";
-import { getProserDir } from "./config.js";
-import { readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
+import { getProserStateDir, readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_ACTIVE_CHECKS = 15;
@@ -292,7 +291,7 @@ export function renderShadowRubric(entries: readonly ShadowRubricEntry[]): strin
 }
 
 export async function loadShadowRubric(repoRoot: string): Promise<ShadowRubricEntry[]> {
-  const raw = await readTextIfExists(path.join(getProserDir(repoRoot), "shadow-rubric.json"));
+  const raw = await readTextIfExists(path.join(getProserStateDir(repoRoot), "shadow-rubric.json"));
   return raw === null ? [] : JSON.parse(raw) as ShadowRubricEntry[];
 }
 
@@ -303,7 +302,7 @@ export async function withShadowRubricUpdate<T>(
     save: (entries: readonly ShadowRubricEntry[]) => Promise<void>,
   ) => Promise<T>,
 ): Promise<T> {
-  const dir = getProserDir(repoRoot);
+  const dir = getProserStateDir(repoRoot);
   return withDocLock(repoRoot, "shadow-rubric.json", async () => {
     const current = await loadShadowRubric(repoRoot);
     return update(current, async (entries) => {
@@ -334,7 +333,7 @@ export async function mutateShadowRubric(
 
 export function getWriterSnapshotPath(repoRoot: string, docSlug: string): string {
   if (!docSlug || /[/\\]/.test(docSlug)) throw new Error(`Invalid document slug: ${docSlug}`);
-  return path.join(getProserDir(repoRoot), "snapshots", `${docSlug}.last.md`);
+  return path.join(getProserStateDir(repoRoot), "snapshots", `${docSlug}.last.md`);
 }
 
 export async function captureManualIdeDiff(

@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import type {
   CalibrationPair,
   CalibrationPairSet,
@@ -281,7 +281,7 @@ function assertNoSplitLeakage(
 }
 
 async function readExtractedJsonl(repoRoot: string): Promise<ExtractedRecord[]> {
-  const filePath = path.join(repoRoot, ".proser", "evals", "corpus", "extracted.jsonl");
+  const filePath = path.join(getProserStateDir(repoRoot), "evals", "corpus", "extracted.jsonl");
   const raw = await readTextIfExists(filePath);
   if (!raw) return [];
   const records: ExtractedRecord[] = [];
@@ -531,7 +531,7 @@ export async function consolidateCorpusAssets(
   }
 
   const overrides = parseSplitOverrides(options.splitOverrides);
-  const outputDir = options.outputDir ?? path.join(options.repoRoot, ".proser", "evals", "corpus");
+  const outputDir = options.outputDir ?? path.join(getProserStateDir(options.repoRoot), "evals", "corpus");
 
   return withDocLock(options.repoRoot, "eval-corpus-consolidation", async () => {
     const calibrationPairsPath = path.join(outputDir, "calibration-pairs.json");

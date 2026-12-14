@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PiAiClient } from "../llm/pi-ai-client.js";
 import type { LlmClient, ProserConfig } from "../types.js";
 import { loadConfig, resolveRoleConfig } from "../workspace/config.js";
-import { withDocLock, writeFileAtomic } from "../workspace/fs.js";
+import { getProserStateDir, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import { builtinEvalRoles, DEFAULT_EVAL_VARIANTS } from "./adapters.js";
 import type { EvalRuntime } from "./adapters.js";
 import { parseReaderModeFlags } from "../tui/reader-mode.js";
@@ -89,7 +89,7 @@ export async function handleEval(
   const resolve = (value: string) => path.resolve(repoRoot, value);
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
   const maxTokens = count("max-tokens");
-  const evalDir = resolve(".proser/evals");
+  const evalDir = path.join(getProserStateDir(repoRoot), "evals");
 
   if (command === "mine") {
     const tier = flag("tier") ?? "S";
@@ -181,7 +181,7 @@ export async function handleEval(
   const calibrationPath = path.join(evalDir, "judge-calibration.json");
 
   if (command === "calibrate") {
-    const pairs = await loadCalibrationPairs(resolve(flag("pairs") ?? ".proser/evals/corpus/calibration-pairs.json"));
+    const pairs = await loadCalibrationPairs(resolve(flag("pairs") ?? path.join(evalDir, "corpus", "calibration-pairs.json")));
     await withDocLock(repoRoot, "eval-judge-calibration", async () => {
       const budget = createEvalBudget(llm, maxTokens);
       try {

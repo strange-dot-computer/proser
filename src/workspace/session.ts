@@ -2,12 +2,11 @@ import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { LlmMessage } from "../types.js";
-import { getProserDir } from "./config.js";
-import { readTextIfExists } from "./fs.js";
+import { ensureProserStateDir, getProserStateDir, readTextIfExists } from "./fs.js";
 
 /**
  * Pi-compatible JSONL session entry format so interactive `pi` extensions
- * can attach to `.proser/sessions/<name>.jsonl` and use /tree & /fork.
+ * can attach to `.proser/state/sessions/<name>.jsonl` and use /tree & /fork.
  */
 export interface SessionHeaderEntry {
   type: "session";
@@ -29,7 +28,7 @@ export interface SessionMessageEntry {
 export type SessionEntry = SessionHeaderEntry | SessionMessageEntry;
 
 export function getSessionPath(repoRoot: string, sessionName: string): string {
-  return path.join(getProserDir(repoRoot), "sessions", `${sessionName}.jsonl`);
+  return path.join(getProserStateDir(repoRoot), "sessions", `${sessionName}.jsonl`);
 }
 
 export function getWriterSessionName(docSlug: string): string {
@@ -83,6 +82,7 @@ export async function appendSessionMessages(
   parentId: string | null,
 ): Promise<{ leafId: string | null; sessionId: string }> {
   const sessionPath = getSessionPath(repoRoot, sessionName);
+  await ensureProserStateDir(repoRoot);
   await mkdir(path.dirname(sessionPath), { recursive: true });
 
   const existing = await readTextIfExists(sessionPath);

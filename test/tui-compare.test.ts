@@ -24,7 +24,7 @@ function roundScreen(screen: ComparisonScreen) {
 
 async function withComparisonRun(count: number, exercise: (repo: string, runDir: string) => Promise<void>) {
   const repo = await mkdtemp(path.join(os.tmpdir(), "proser-compare-"));
-  const runDir = ".proser/runs/readme/review";
+  const runDir = ".proser/state/runs/readme/review";
   try {
     await mkdir(path.join(repo, runDir), { recursive: true });
     const ranked = Array.from({ length: count }, (_, index) => ({
@@ -476,9 +476,9 @@ it("hit-tests the rendered right edge of form actions, including after wrapping"
 it("resolves the latest complete comparable run or the explicitly requested run", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "proser-compare-"));
   try {
-    const old = ".proser/runs/readme/old";
-    const newest = ".proser/runs/readme/new";
-    const incomplete = ".proser/runs/readme/incomplete";
+    const old = ".proser/state/runs/readme/old";
+    const newest = ".proser/state/runs/readme/new";
+    const incomplete = ".proser/state/runs/readme/incomplete";
     const ranked = [1, 2].map((rank) => ({ rank, file: `candidate-${rank}.md` }));
     for (const [index, runDir] of [old, newest, incomplete].entries()) {
       const abs = path.join(root, runDir);

@@ -1,7 +1,7 @@
 import { readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { HumanReviewAnnotation, HumanReviewCandidate, HumanReviewRecord, HumanReviewRound, HumanReviewVerdict } from "../types.js";
-import { readTextIfExists, sha256, withDocLock, writeFileAtomic } from "./fs.js";
+import { getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "./fs.js";
 
 export interface ComparableRun {
   runDir: string;
@@ -21,26 +21,30 @@ async function directories(dir: string): Promise<string[]> {
   }
 }
 
+const runsPathFromRoot = `${getProserStateDir(".").split(path.sep).join("/")}/runs`;
+
 async function listRuns(repoRoot: string, onlySlug?: string): Promise<string[]> {
-  const base = ".proser/runs";
-  const basePath = path.join(repoRoot, base);
+  const basePath = path.join(repoRoot, runsPathFromRoot);
   const runsPath = await realpath(basePath).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
   if (runsPath === null) return [];
-  if (runsPath !== path.join(await realpath(repoRoot), base)) {
+  if (runsPath !== path.join(await realpath(repoRoot), runsPathFromRoot)) {
     throw new Error("Run directories cannot use symbolic links.");
   }
   const slugs = (await directories(runsPath)).filter((slug) => onlySlug === undefined || slug === onlySlug);
   return (await Promise.all(slugs.map(async (slug) =>
-    (await directories(path.join(runsPath, slug))).map((run) => `${base}/${slug}/${run}`)))).flat();
+    (await directories(path.join(runsPath, slug))).map((run) => `${runsPathFromRoot}/${slug}/${run}`)))).flat();
 }
 
 async function resolveRun(repoRoot: string, runDir: string): Promise<string> {
   const root = await realpath(repoRoot);
   const relative = path.relative(path.resolve(repoRoot), path.resolve(repoRoot, runDir)).split(path.sep).join("/");
-  if (!/^\.proser\/runs\/[^/]+\/[^/]+$/.test(relative)) throw new Error("Expected a directory under .proser/runs.");
+  const prefix = `${runsPathFromRoot}/`;
+  if (!relative.startsWith(prefix) || relative.slice(prefix.length).split("/").length !== 2) {
+    throw new Error(`Expected a directory under ${runsPathFromRoot}.`);
+  }
   const resolved = await realpath(path.join(root, relative));
   if (resolved !== path.join(root, relative)) throw new Error("Run directories cannot use symbolic links.");
   return relative;
@@ -99,16 +103,19 @@ export async function resolveCompareTarget(cwd: string, inputPath?: string): Pro
 } | null> {
   const absolute = path.resolve(cwd, inputPath ?? ".");
   const parts = absolute.split(path.sep);
-  const proserIndex = inputPath === undefined ? -1 : parts.lastIndexOf(".proser");
+  const proserIndex = parts.lastIndexOf(".proser");
   const subpath = proserIndex < 0 ? [] : parts.slice(proserIndex + 1);
-  const insideRuns = proserIndex >= 0 && (subpath.length === 0 || (subpath[0] === "runs" && subpath.length <= 3));
+  const insideRuns = proserIndex >= 0 && (
+    subpath.length === 0 ||
+    (subpath[0] === "state" && (subpath.length === 1 || (subpath[1] === "runs" && subpath.length <= 4)))
+  );
   let repoRoot = absolute;
   if (insideRuns) {
     for (let depth = 0; depth <= subpath.length; depth++) repoRoot = path.dirname(repoRoot);
   }
 
   let run: ComparableRun | null;
-  if (insideRuns && subpath.length === 3) {
+  if (insideRuns && subpath.length === 4) {
     run = await loadComparableRun(repoRoot, absolute);
   } else {
     if (insideRuns) {
@@ -120,7 +127,7 @@ export async function resolveCompareTarget(cwd: string, inputPath?: string): Pro
       if (resolved === null) return null;
       if (resolved !== expected) throw new Error("Run directories cannot use symbolic links.");
     }
-    run = await findLatestComparableRun(repoRoot, insideRuns ? subpath[1] : undefined);
+    run = await findLatestComparableRun(repoRoot, insideRuns ? subpath[2] : undefined);
   }
   return run ? { repoRoot, run } : null;
 }

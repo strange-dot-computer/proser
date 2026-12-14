@@ -181,9 +181,9 @@ export interface EvalFixture {
 
 export interface ConsolidateCorpusOptions {
   repoRoot: string;
-  /** Output directory for consolidated assets. Defaults to `<repoRoot>/.proser/evals/corpus`. */
+  /** Output directory for consolidated assets. Defaults to `<repoRoot>/.proser/state/evals/corpus`. */
   outputDir?: string;
-  /** Extracted records to consolidate. If omitted, reads `<repoRoot>/.proser/evals/corpus/extracted.jsonl`. */
+  /** Extracted records to consolidate. If omitted, reads `<repoRoot>/.proser/state/evals/corpus/extracted.jsonl`. */
   records?: readonly ExtractedRecord[];
   /** Optional explicit split overrides keyed by `<repo>::<normalizedDocPath>`. Cannot assign PuddleDB to `dev`. */
   splitOverrides?: Readonly<Record<string, EvalSplit>>;
