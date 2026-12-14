@@ -109,6 +109,9 @@ const SURFACE_PACING: Record<string, string> = {
 
 const DEFAULT_WRITER_CRAFT = `Writing craft:
 - Write as a capable engineer speaking to a peer: calm, concrete, and direct.
+- Keep high-altitude opening sentences clean and value-led: name what the tool is and why it matters without parenthetical clutter or premature implementation mechanics.
+- Lead section headings with concrete value or mechanism rather than generic signposts ("How X works", "Where X fits") or marketing clichés ("One X, every Y").
+- Frame capabilities positively without straw-manning alternatives or putting readers on the defensive by characterizing their existing codebase as messy or disorganized ("replaces scattered/tangled...").
 - Keep the document focused on its scope and link out to neighboring docs for deferred topics; preserve required anchors (frontmatter, logos, legal notices, or required snippets).
 - Let code blocks, commands, and tables carry technical proof early. Use surrounding prose to orient the reader to the principle or consequence the artifact cannot show on its own.
 - Write connected paragraphs with natural sentence rhythm, using cause, mechanism, and contrast to link ideas.
@@ -223,7 +226,9 @@ export interface ReviewerPromptOptions {
 }
 
 const REVIEWER_ANTI_SLOP_CRITERIA = `Concrete prose defects to check for:
-- Throat-clearing openers: abstract scene-setting instead of orienting the reader directly on what the tool does and why it matters.
+- Throat-clearing or cluttered openers: abstract scene-setting, parenthetical interjections, or premature implementation mechanics muddying Sentence 1 before the reader knows what the tool is and why it matters.
+- Generic or cliché headings: signpost headings ("How X works", "Where X fits") or formulaic slogans ("One X, every Y") instead of concrete value or mechanism.
+- Defensive codebase framing: pitching a tool by calling the reader's existing code messy, scattered, or tangled, or straw-manning bespoke alternatives instead of stating capabilities positively.
 - Synthetic antithesis: formulaic contrast frames substituted for concrete explanation of mechanism.
 - Uniform choppy rhythm: stacked single-beat declarative sentences stripped of causal linkage, contrast, or natural flow.
 - Jargon before payoff: internal terms, file extensions, or architecture labels introduced before the reader sees what they buy.

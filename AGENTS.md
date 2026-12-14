@@ -1,6 +1,6 @@
 # Proser agent guidance
 
-Proser is a lightweight writing harness built on `pi-ai` that separates editorial curation (a stateful Curator with clean taste and host-yieldable code verification) from prose drafting (a managed-lifecycle Writer running in a clean room without coding-agent scaffolding) and non-blocking post-write review passes.
+Proser is a writing harness built on `pi-ai` and `pi` that separates an interactive Editorial agent (grounded in the repository and backed by an altitude-counterweight Coach), read-only wording exploration (`explore_wording`), multi-candidate drafting (`draft_doc`), blind human comparison (`proser compare`), and standalone `coding_agent` / `exploration_agent` delegation.
 
 ## Architecture references
 
@@ -11,14 +11,18 @@ Read these specifications before designing or modifying core behavior:
 
 ## Core boundaries
 
-- Preserve the clean-room boundaries defined in [Architecture specification](./docs/specs/architecture.md): neither the Curator nor the Writer loads coding-agent system prompts or Simplified Technical English (STE) reference rules, the Curator never edits target `<doc>.md` directly, and post-write review passes return structured findings without mutating `<doc>.md` unless `autoRepair` is explicitly opted in.
-- Keep `.proser/` file state inspectable and resumable across CLI, MCP, and interactive `pi` invocations. Plans (`<doc>.plan.md`) are optional and freeform by default; only negative-constraint feedback graveyards are rejected unconditionally.
-- Respect the Writer lifecycle framework: allow short follow-up turns (`continue`) for surgical polishes while rotating to a fresh Writer session (`fresh_section` / `fresh_doc`) on manual edits, structural pivots, stacked tonal corrections, or explicit `--fresh` overrides.
-- Support all `pi-ai` providers (including `openai-codex` OAuth, `vercel-ai-gateway`, API keys, and local endpoints) with user-configured per-role model and reasoning-effort routing. Do not hardcode a single model vendor or default model.
-- Forward user feedback verbatim from host coordinator prompts to the Curator, and support yielding mechanical repo lookups (`needs_research`) back up to the driving coding agent.
+- Strip coding-agent system prompts, coding skills, and Simplified Technical English (STE) reference rules from the Editorial and Writer contexts.
+- Keep durable configuration and editorial guides at top-level `.proser/` (`config.json`, `PRODUCT.md`, `TASTE.md`, `EDITORIAL.md`, `PLANS.md`, `WRITER.md`, `REVIEW.md`, `surfaces/`, `exemplars/`, optional `plans/`), and store all ephemeral runtime state under `.proser/state/` (self-ignored via `.proser/state/.gitignore`).
+- Load global configuration, credentials, and guides from both `$XDG_CONFIG_HOME/proser` (`~/.config/proser/`) and `~/.proser/`, treating `~/.proser/` as canonical when both exist.
+- Enforce direct-edit boundaries in `src/pi/intent-guard.ts`: allow direct `edit`/`write` on `.proser/config.json`, `.proser/` guides and plans, and bound in-repo editorial briefs; route documentation prose drafting through `draft_doc` (except explicit turn-scoped surgical edits); block direct edits under `.proser/state/**`.
+- Support all `pi-ai` providers (OAuth subscriptions, API keys, gateways, and local endpoints) with user-configured per-role model and reasoning-effort routing. Do not hardcode a model vendor, default model, or repository names in `src/`.
+- Keep `lint.forbidEmDash` opt-in (`false` by default) for public users while omitting Unicode `U+2014` em dashes in Proser's own prompts, UI copy, documentation, and specifications.
+
+## Verification
+
+- Run `npm run typecheck`, `npm run build`, and `npm test` after code changes, and verify `dist/cli.js` remains executable.
 
 ## Documentation register
 
-- Use `writing-specs` and `writing-persistent-content` (`references/internal-technical.md`) when editing files under `docs/specs/`.
-- Use `writing-product-docs` (when available) rather than STE reference rules when editing consumer-facing documentation such as root `README.md` or user guides.
-- Omit Unicode `U+2014` em dashes in repository documentation and specifications.
+- Load `writing-specs` and `writing-persistent-content` (`references/internal-technical.md`) if available when editing files under `docs/specs/`.
+- Load `writing-product-docs` if available (rather than STE reference rules) when editing consumer-facing documentation such as root `README.md` or user guides.
