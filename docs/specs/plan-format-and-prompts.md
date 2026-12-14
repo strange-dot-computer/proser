@@ -38,6 +38,8 @@ Guidance files map 1-to-1 to the shared taste layer, each agent lifecycle, and d
 
 ## 2. Role contracts
 
+The Curator and Writer use the same exploration target as `exploration_agent` when they delegate local research. See [Subagent configuration](./architecture.md#subagent-configuration) for backend selection and inheritance.
+
 ### Role 0: Static Output Scanner (deterministic, 0 LLM tokens)
 
 - **Inputs:** Repo root, `.proser/config.json` (`lint.forbidEmDash`, `lint.bannedPatterns`), target `<doc>.md`.

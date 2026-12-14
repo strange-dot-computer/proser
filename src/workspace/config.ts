@@ -172,14 +172,6 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
-  const mergedPaseo =
-    base.paseo || override.paseo
-      ? {
-          ...(base.paseo ?? {}),
-          ...(override.paseo ?? {}),
-        }
-      : undefined;
-
   const mergedIntentGuard =
     base.intentGuard || override.intentGuard
       ? {
@@ -188,18 +180,16 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
         }
       : undefined;
 
-  const mergedInvestigator =
-    base.investigator || override.investigator
+  const mergedSubagents =
+    base.subagents || override.subagents
       ? {
-          ...(base.investigator ?? {}),
-          ...(override.investigator ?? {}),
-          ...(base.investigator?.paseo || override.investigator?.paseo
-            ? {
-                paseo: {
-                  ...(base.investigator?.paseo ?? {}),
-                  ...(override.investigator?.paseo ?? {}),
-                },
-              }
+          ...base.subagents,
+          ...override.subagents,
+          ...(base.subagents?.coding || override.subagents?.coding
+            ? { coding: { ...base.subagents?.coding, ...override.subagents?.coding } }
+            : {}),
+          ...(base.subagents?.exploration || override.subagents?.exploration
+            ? { exploration: { ...base.subagents?.exploration, ...override.subagents?.exploration } }
             : {}),
         }
       : undefined;
@@ -217,11 +207,7 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
       ...(override.docs ?? {}),
     },
     ...(researchMode ? { researchMode } : {}),
-    ...(mergedInvestigator ? { investigator: mergedInvestigator } : {}),
-    ...(base.codingAgent || override.codingAgent
-      ? { codingAgent: { ...base.codingAgent, ...override.codingAgent } }
-      : {}),
-    ...(mergedPaseo ? { paseo: mergedPaseo } : {}),
+    ...(mergedSubagents ? { subagents: mergedSubagents } : {}),
     ...(mergedIntentGuard ? { intentGuard: mergedIntentGuard } : {}),
     ...(mergedReview ? { review: mergedReview } : {}),
     ...(mergedWriter ? { writer: mergedWriter } : {}),

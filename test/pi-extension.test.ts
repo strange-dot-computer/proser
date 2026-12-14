@@ -361,7 +361,7 @@ describe("Proser interactive Pi extension", () => {
     await writeFile(path.join(repo, "peer1.md"), "# Peer 1\n\nPEER_ONE_DETAIL.\n", "utf8");
     await writeFile(path.join(repo, "peer2.md"), "# Peer 2\n\nPEER_TWO_DETAIL.\n", "utf8");
     const config = await loadConfig(repo);
-    config.investigator = { type: "pi-ai" };
+    config.subagents = { exploration: { type: "pi-ai" } };
     await saveConfig(repo, config);
     const h = createHarness();
     const calls: LlmRequest[] = [];
@@ -755,7 +755,7 @@ describe("Proser interactive Pi extension", () => {
     };
 
     const config = await loadConfig(repo);
-    config.investigator = { type: "pi-ai" };
+    config.subagents = { exploration: { type: "pi-ai" } };
     await saveConfig(repo, config);
     const h = createHarness();
     registerProserPiExtension(h.fakePi, {
@@ -892,7 +892,12 @@ describe("Proser interactive Pi extension", () => {
   it("exposes read-only markdown git diff and interactive read_only/write Paseo delegation", async () => {
     const repo = await makeTempRepo();
     const config = await loadConfig(repo);
-    config.investigator = { type: "paseo" };
+    config.subagents = {
+      type: "pi",
+      host: "paseo.example",
+      coding: { thinking: "high" },
+      exploration: { thinking: "low" },
+    };
     await saveConfig(repo, config);
     const calls: Array<{ command: string; args: string[] }> = [];
 
@@ -964,7 +969,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(nonMdDiff.content[0].text).toContain("markdown");
 
-    // An explicitly configured Paseo explorer returns Markdown.
+    // The runtime override selects Paseo for exploration and coding.
     const roRes = await h.tools.get("exploration_agent").execute(
       "tc-ro",
       { prompt: "Check default port" },
@@ -974,6 +979,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(roRes.content[0].text).toBe("**Listens on 8080.**");
     const roCall = calls.find((c) => c.command === "paseo" && c.args[0] === "run");
+    expect(roCall?.args).toEqual(expect.arrayContaining(["--host", "paseo.example", "--thinking", "low"]));
     expect(roCall?.args).not.toContain("--output-schema");
     expect(roCall?.args.at(-1)).toContain("Do not edit, create, or delete files");
 
@@ -987,6 +993,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(writeRes.content[0].text).toContain("Committed README.md as abc1234");
     const writeCall = calls.filter((c) => c.command === "paseo").at(-1);
+    expect(writeCall?.args).toEqual(expect.arrayContaining(["--host", "paseo.example", "--thinking", "high"]));
     expect(writeCall?.args).not.toContain("--output-schema");
     expect(writeCall?.args.at(-1)).toContain("Commit README.md on the current branch");
     expect(writeCall?.args.at(-1)).not.toContain("Do not edit, create, or delete files");
@@ -1238,7 +1245,7 @@ describe("Proser interactive Pi extension", () => {
 
     // Repository task delegation reads configured Paseo settings and refuses self-delegation to proser
     const cfgSelf = await loadConfig(worktreeDir);
-    cfgSelf.paseo = { enabled: true, provider: "proser" };
+    cfgSelf.subagents = { type: "paseo", provider: "proser" };
     await h.commands.get("proser-paseo").handler("on", ctx);
     await saveConfig(worktreeDir, cfgSelf);
     const selfDelegate = await h.tools.get("coding_agent").execute(
@@ -1250,7 +1257,7 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(selfDelegate.content[0].text).toContain("coding provider");
 
-    cfgSelf.paseo = { enabled: true, provider: "codex", model: "gpt-5.4", thinking: "high" };
+    cfgSelf.subagents = { type: "paseo", provider: "codex", model: "gpt-5.4", thinking: "high" };
     await saveConfig(worktreeDir, cfgSelf);
     await h.tools.get("coding_agent").execute(
       "tc-paseo-model",

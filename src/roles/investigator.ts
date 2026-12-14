@@ -1,19 +1,16 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import type {
   FactCard,
   LlmClient,
   PiDelegationModel,
   ProserConfig,
-  ProserPaseoConfig,
+  ProserSubagentTargetConfig,
   ScanSnapshot,
 } from "../types.js";
 import { createFactCard, upsertFactCard } from "../workspace/state.js";
 import { runCodeResearcher } from "./researcher.js";
-
-const execFileAsync = promisify(execFile);
 
 export type CommandExecutor = (
   command: string,
@@ -21,19 +18,50 @@ export type CommandExecutor = (
   options: { cwd: string },
 ) => Promise<{ stdout: string; stderr: string }>;
 
-const defaultExec: CommandExecutor = async (command, args, options) => {
-  const res = await execFileAsync(command, args, {
+const defaultExec: CommandExecutor = (command, args, options) => new Promise((resolve, reject) => {
+  const child = spawn(command, args, {
     cwd: options.cwd,
     ...(command === "paseo" && args[0] === "run"
       ? { env: { ...process.env, PASEO_WORKSPACE_ID: undefined } }
       : {}),
-    maxBuffer: 10 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  return {
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-  };
-};
+  const maxBuffer = 10 * 1024 * 1024;
+  let bufferExceeded = false;
+  const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+
+  child.once("error", reject);
+  for (const stream of ["stdout", "stderr"] as const) {
+    let size = 0;
+    child[stream].on("data", (chunk: Buffer) => {
+      if (bufferExceeded) return;
+      size += chunk.length;
+      if (size > maxBuffer) {
+        bufferExceeded = true;
+        child.kill("SIGKILL");
+        reject(Object.assign(new Error(`${command} exceeded the 10 MB ${stream} limit.`), {
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        }));
+        return;
+      }
+      output[stream].push(chunk);
+    });
+  }
+  child.once("close", (code, signal) => {
+    if (bufferExceeded) return;
+    const stdout = Buffer.concat(output.stdout).toString("utf8");
+    const stderr = Buffer.concat(output.stderr).toString("utf8");
+    if (code !== 0) {
+      const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+      const detail = stderr.trim();
+      reject(Object.assign(new Error(`${command} failed with ${reason}${detail ? `: ${detail}` : ""}`), {
+        code, signal, stdout, stderr,
+      }));
+      return;
+    }
+    resolve({ stdout, stderr });
+  });
+});
 
 export type DelegationAccess = "read_only" | "write";
 
@@ -212,7 +240,7 @@ export async function runPaseoDelegation(params: {
   question: string;
   access?: DelegationAccess;
   title?: string;
-  paseoConfig?: ProserPaseoConfig;
+  paseoConfig?: ProserSubagentTargetConfig;
   exec?: CommandExecutor;
 }): Promise<{ rawOutput: string }> {
   const exec = params.exec ?? defaultExec;
@@ -280,11 +308,28 @@ export async function runPaseoDelegation(params: {
   return { rawOutput: requireReply(rawOutput ?? stdout, "Paseo") };
 }
 
+export function getPaseoEnvOverride(): true | undefined {
+  const value = process.env.PROSER_ENABLE_PASEO;
+  return value === "1" || value === "true" ? true : undefined;
+}
+
+function resolveSubagentType(
+  target: ProserSubagentTargetConfig,
+  paseoOverride: boolean | undefined = getPaseoEnvOverride(),
+): NonNullable<ProserSubagentTargetConfig["type"]> {
+  if (paseoOverride) return "paseo";
+  if (target.type && !(target.type === "paseo" && paseoOverride === false)) return target.type;
+  return target.command?.length ? "command" : "pi";
+}
+
 export function resolveCodingAgentBackend(config: ProserConfig, paseoOverride?: boolean): "paseo" | "pi" | "command" {
-  if (paseoOverride ?? (config.codingAgent?.type === "paseo" || config.paseo?.enabled === true ||
-      process.env.PROSER_ENABLE_PASEO === "1" || process.env.PROSER_ENABLE_PASEO === "true")) return "paseo";
-  if (config.codingAgent?.type === "command" || config.codingAgent?.command?.length) return "command";
-  return "pi";
+  const target = { ...config.subagents, ...config.subagents?.coding };
+  const type = resolveSubagentType(target, paseoOverride);
+  return type === "pi-ai" ? "pi" : type;
+}
+
+export function resolveExplorationBackend(config: ProserConfig, paseoOverride?: boolean) {
+  return resolveSubagentType({ ...config.subagents, ...config.subagents?.exploration }, paseoOverride);
 }
 
 async function runDelegationCommand(params: {
@@ -317,14 +362,15 @@ export async function runCodingAgent(params: {
   exec?: CommandExecutor;
 }): Promise<{ rawOutput: string }> {
   const { config, backend, modelOverride } = params;
+  const target = { ...config.subagents, ...config.subagents?.coding };
   assertCodingProvider(modelOverride ?? {});
   if (backend === "paseo") {
     return runPaseoDelegation({
-      ...params, question: params.prompt, paseoConfig: { ...config.paseo, ...config.codingAgent, ...modelOverride },
+      ...params, question: params.prompt, paseoConfig: { ...target, ...modelOverride },
     });
   }
-  if (backend === "command") return runDelegationCommand({ ...params, command: config.codingAgent?.command });
-  return runPiDelegation({ ...params, ...config.codingAgent, ...modelOverride });
+  if (backend === "command") return runDelegationCommand({ ...params, command: target.command });
+  return runPiDelegation({ ...params, ...target, ...modelOverride });
 }
 
 export async function runInvestigator(params: {
@@ -335,30 +381,31 @@ export async function runInvestigator(params: {
   scan: ScanSnapshot | null;
   llm?: LlmClient;
   exec?: CommandExecutor;
+  paseoOverride?: boolean;
 }): Promise<FactCard> {
   const { config, question, repoRoot, docSlug } = params;
-  const investigator = config.investigator;
-  const type = investigator?.type ?? (investigator?.paseo && investigator.paseo.enabled !== false ? "paseo" : "pi");
+  const target = { ...config.subagents, ...config.subagents?.exploration };
+  const type = resolveExplorationBackend(config, params.paseoOverride);
   const runBuiltIn = () => {
     if (!params.llm) throw new Error("Built-in exploration requires an LlmClient instance.");
-    return runCodeResearcher({ ...params, llm: params.llm });
+    return runCodeResearcher({ ...params, llm: params.llm, modelOverride: target });
   };
   if (type === "pi-ai") return runBuiltIn();
 
   let response: { rawOutput: string; provenance?: string[] };
   if (type === "paseo") {
     response = await runPaseoDelegation({
-      ...params, access: "read_only", paseoConfig: { ...config.paseo, ...investigator, ...investigator?.paseo },
+      ...params, access: "read_only", paseoConfig: target,
     });
   } else if (type === "command") {
-    response = await runDelegationCommand({ ...params, prompt: question, access: "read_only", command: investigator?.command });
+    response = await runDelegationCommand({ ...params, prompt: question, access: "read_only", command: target.command });
   } else {
     try {
       response = await runPiDelegation({
         ...params, prompt: question, access: "read_only",
-        provider: investigator?.provider ?? config.roles.researcher?.provider ?? config.defaults.provider,
-        model: investigator?.model ?? config.roles.researcher?.model ?? config.defaults.model,
-        thinking: investigator?.thinking ?? config.roles.researcher?.reasoning,
+        provider: target.provider ?? config.roles.researcher?.provider ?? config.defaults.provider,
+        model: target.model ?? config.roles.researcher?.model ?? config.defaults.model,
+        thinking: target.thinking ?? config.roles.researcher?.reasoning,
       });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !params.llm) throw error;

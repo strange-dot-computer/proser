@@ -75,23 +75,18 @@ export interface PiDelegationModel {
   thinking?: string;
 }
 
-export interface ProserPaseoConfig extends PiDelegationModel {
-  enabled?: boolean;
+export interface ProserSubagentTargetConfig extends PiDelegationModel {
+  type?: "pi" | "pi-ai" | "paseo" | "command";
+  command?: string[];
   mode?: string;
   workspace?: string;
   host?: string;
   waitTimeout?: string;
 }
 
-export interface ProserCodingAgentConfig extends PiDelegationModel {
-  type?: "pi" | "paseo" | "command";
-  command?: string[];
-}
-
-export interface ProserInvestigatorConfig extends PiDelegationModel {
-  type?: "pi" | "pi-ai" | "paseo" | "command";
-  command?: string[];
-  paseo?: ProserPaseoConfig;
+export interface ProserSubagentsConfig extends ProserSubagentTargetConfig {
+  coding?: Omit<ProserSubagentTargetConfig, "type"> & { type?: "pi" | "paseo" | "command" };
+  exploration?: ProserSubagentTargetConfig;
 }
 
 export interface ProserWriterConfig {
@@ -149,9 +144,7 @@ export interface ProserConfig {
   roles: Record<RoleName, RoleModelConfig>;
   docs: Record<string, DocConfig>;
   researchMode?: ResearchMode;
-  investigator?: ProserInvestigatorConfig;
-  codingAgent?: ProserCodingAgentConfig;
-  paseo?: ProserPaseoConfig;
+  subagents?: ProserSubagentsConfig;
   intentGuard?: ProserIntentGuardConfig;
   alignmentCoach?: ProserAlignmentCoachConfig;
   review?: ProserReviewConfig;

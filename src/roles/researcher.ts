@@ -2,6 +2,7 @@ import type {
   FactCard,
   LlmClient,
   LlmMessage,
+  PiDelegationModel,
   ProserConfig,
   ScanSnapshot,
 } from "../types.js";
@@ -19,8 +20,24 @@ export async function runCodeResearcher(params: {
   config: ProserConfig;
   scan: ScanSnapshot | null;
   llm: LlmClient;
+  modelOverride?: PiDelegationModel;
 }): Promise<FactCard> {
-  const roleCfg = resolveRoleConfig(params.config, "researcher");
+  const { config, modelOverride } = params;
+  const researcher = config.roles.researcher;
+  const thinking = modelOverride?.thinking;
+  const roleCfg = resolveRoleConfig({
+    ...config,
+    roles: {
+      ...config.roles,
+      researcher: {
+        provider: modelOverride?.provider ?? researcher?.provider,
+        model: modelOverride?.model ?? researcher?.model,
+        reasoning: thinking === "none" || thinking === "low" || thinking === "medium" || thinking === "high"
+          ? thinking
+          : researcher?.reasoning,
+      },
+    },
+  }, "researcher");
   const messages: LlmMessage[] = [
     {
       role: "user",

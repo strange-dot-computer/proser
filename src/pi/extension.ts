@@ -29,7 +29,9 @@ import {
   runForkDrafter,
 } from "../roles/fork-drafter.js";
 import {
+  getPaseoEnvOverride,
   resolveCodingAgentBackend,
+  resolveExplorationBackend,
   runCodingAgent,
   runInvestigator,
   type CommandExecutor,
@@ -556,11 +558,7 @@ export function registerProserPiExtension(
     options?.defaultRepoRoot?.trim() || process.env.PROSER_REPO_ROOT?.trim() || undefined;
   const defaultDoc =
     options?.defaultDoc?.trim() || process.env.PROSER_DOC?.trim() || undefined;
-  const defaultPaseoEnabled =
-    options?.enablePaseo ??
-    (process.env.PROSER_ENABLE_PASEO === "1" || process.env.PROSER_ENABLE_PASEO === "true"
-      ? true
-      : undefined);
+  const defaultPaseoEnabled = options?.enablePaseo ?? getPaseoEnvOverride();
 
   let repoRootOverride = defaultRepoRoot;
   let focusedDoc = defaultDoc;
@@ -788,7 +786,9 @@ export function registerProserPiExtension(
     const rawConfig = await loadConfig(repoRoot);
     const config = applyActivePiModelDefaults(rawConfig, ctx);
     const codingAgentBackend = resolveCodingAgentBackend(config, paseoEnabledOverride);
-    return { repoRoot, config, codingAgentBackend, paseoEnabled: codingAgentBackend === "paseo" };
+    const explorationBackend = resolveExplorationBackend(config, paseoEnabledOverride);
+    const paseoEnabled = codingAgentBackend === "paseo" || explorationBackend === "paseo";
+    return { repoRoot, config, codingAgentBackend, paseoEnabled };
   };
 
   const resolveTargetDoc = async (
@@ -1812,6 +1812,7 @@ export function registerProserPiExtension(
         scan,
         llm: getLlm(ctx),
         exec: options?.execOverride,
+        paseoOverride: paseoEnabledOverride,
       });
       return {
         content: [{ type: "text", text: card.answer }],
@@ -3560,7 +3561,7 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-paseo", {
-    description: "Toggle the Paseo backend for coding_agent (/proser-paseo on|off)",
+    description: "Toggle the Paseo backend for delegated agents (/proser-paseo on|off)",
     async handler(args, ctx) {
       const clean = args.trim().toLowerCase();
       if (clean === "on" || clean === "true") {
@@ -3577,7 +3578,7 @@ export function registerProserPiExtension(
       const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
       ctx.ui?.notify?.(
-        `Paseo coding-agent backend ${paseoEnabled ? "enabled" : "disabled"}.`,
+        `Paseo delegation ${paseoEnabled ? "enabled" : "disabled"}.`,
         "info",
       );
     },

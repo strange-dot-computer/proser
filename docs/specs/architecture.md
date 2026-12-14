@@ -61,7 +61,7 @@ Proser addresses all three by operating as a clean-room writing harness built on
 The v0.2 vertical slice refactors the v0.1 core around the two-agent clean-room harness:
 
 1. **Optional, freeform editorial briefs:** `<doc>.plan.md` is optional and freeform by default. The deterministic plan linter keeps the anti-graveyard invariant always on while making rigid H2/H3/takeaway/frontmatter checks strictly opt-in.
-2. **Host-yield & pluggable code exploration:** In `researchMode: "host"`, the Editorial agent can return `mode: "needs_research"` with `researchQuestions` for the host coding agent. Local exploration defaults to read-only Pi and falls back to the built-in `pi-ai` researcher if Pi is unavailable. Set `investigator.type` to `"pi-ai"`, `"paseo"`, or `"command"` to select another backend. Delegates return Markdown, and Proser constructs and persists fact cards from their replies.
+2. **Host-yield & pluggable code exploration:** In `researchMode: "host"`, the Editorial agent can return `mode: "needs_research"` with `researchQuestions` for the host coding agent. Local exploration defaults to read-only Pi and falls back to the built-in `pi-ai` researcher if Pi is unavailable. The [subagent configuration](#subagent-configuration) selects the delegation backend. Delegates return Markdown, and Proser constructs and persists fact cards from their replies.
 3. **Interactive Pi TUI extension (`proser pi`):** The extension runs the Editorial agent with a dedicated system prompt and uses Pi's authenticated model registry. `coding_agent` delegates coding, build, test, snippet verification, and git tasks to a separate regular Pi session by default (with Paseo and custom commands as optional backends), while `exploration_agent` uses the read-only exploration path.
 4. **Steerable, managed-lifecycle Writer:** Persists the active Writer session (`.proser/state/sessions/<doc-slug>.writer.jsonl`) and session telemetry (`writerTurnCount`, `consecutiveTonalRevisions`, `lastReviewFlags`) in `.proser/state/state.json`. Supports `continue`, `fresh_section`, `fresh_doc` (anchored or clean-slate), human overrides (`--continue`, `--fresh`, `--clean-slate`), rich `background`, `peerDocs`, `steerPrompt`, and opt-in `writer.allowCodeRead`.
 5. **Non-blocking review passes and 3rd-party editorial critic:** `runStaticScan` supports configurable `lint.bannedPatterns` on output prose. `critiqueDocument` (`proser critique`) runs a cross-family 3rd-party senior editorial critic (capped at 3 high-leverage findings, blind to Curator chat history and brief). `reviseDocument` returns post-write review findings without silently auto-rewriting `<doc>.md` unless `autoRepair: true` is explicitly requested.
@@ -211,6 +211,21 @@ Indicative `.proser/config.json`:
   }
 }
 ```
+
+### Subagent configuration
+
+The `subagents` block supplies shared defaults for `coding_agent` and `exploration_agent`, including local exploration invoked by the Curator or Writer. Supported fields are `type`, `provider`, `model`, `thinking`, `command`, `mode`, `workspace`, `host`, and `waitTimeout`. Each role inherits the shared fields and can override individual values under `subagents.coding` or `subagents.exploration`.
+
+Proser merges configuration from the XDG Proser directory, `~/.proser/`, and the repository's `.proser/` directory, in that order. Later files override earlier values at each level of `subagents`. Proser resolves role-specific fields against the shared defaults after merging the files. A configured command array replaces the previous array.
+
+| Backend | Delegation behavior |
+| :--- | :--- |
+| `pi` | Starts a standalone Pi session. Exploration uses read-only tools and can fall back to the built-in researcher if the Pi executable is missing. |
+| `pi-ai` | Selects the built-in researcher for exploration. A shared `pi-ai` type leaves coding on Pi unless `subagents.coding.type` selects another backend. |
+| `paseo` | Uses Paseo. The target can supply `mode`, `workspace`, `host`, and `waitTimeout`. |
+| `command` | Runs the configured argument array. A command array also selects this backend when the target has no explicit type. |
+
+Pi is the default when no backend or command is configured. Setting `PROSER_ENABLE_PASEO=1` or `PROSER_ENABLE_PASEO=true` forces the Paseo backend and preserves the resolved target's other fields. `proser pi --paseo` applies the same override for the interactive session.
 
 ## 7. Core invariants
 

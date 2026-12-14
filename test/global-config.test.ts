@@ -30,19 +30,35 @@ it("merges XDG, home, and repo config in order and makes em-dash lint opt-in", a
   expect(resolveStaticScanOptions(await loadConfig(dir("repo"))).forbidEmDash).toBe(false);
   await put("xdg/proser/config.json", JSON.stringify({
     defaults: { provider: "openai", model: "xdg" },
+    subagents: {
+      type: "paseo",
+      provider: "codex",
+      coding: { mode: "code", model: "xdg" },
+      exploration: { mode: "plan", thinking: "low" },
+    },
   }));
   await put("home/.proser/config.json", JSON.stringify({
     defaults: { model: "home" }, lint: { forbidEmDash: true },
+    subagents: { host: "home.example", coding: { model: "home" } },
   }));
   const config = await loadConfig(dir("repo"));
   expect(config.defaults).toEqual({ provider: "openai", model: "home" });
   expect(resolveStaticScanOptions(config).forbidEmDash).toBe(true);
   await put("repo/.proser/config.json", JSON.stringify({
     defaults: { model: "repo" }, lint: { forbidEmDash: false },
+    subagents: { waitTimeout: "2m", exploration: { thinking: "high" } },
   }));
   const repoConfig = await loadConfig(dir("repo"));
   expect(repoConfig.defaults).toEqual({ provider: "openai", model: "repo" });
   expect(resolveStaticScanOptions(repoConfig).forbidEmDash).toBe(false);
+  expect(repoConfig.subagents).toEqual({
+    type: "paseo",
+    provider: "codex",
+    host: "home.example",
+    waitTimeout: "2m",
+    coding: { mode: "code", model: "home" },
+    exploration: { mode: "plan", thinking: "high" },
+  });
 });
 
 it("layers named and surface guides from XDG through the repo root", async () => {

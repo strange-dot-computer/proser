@@ -178,7 +178,7 @@ describe("Proser v0.2 writing harness engine", () => {
   it("feeds built-in local exploration to the planner as Markdown and persists read provenance", async () => {
     const repo = await makeTempRepo();
     const config = await loadConfig(repo);
-    config.investigator = { type: "pi-ai" };
+    config.subagents = { exploration: { type: "pi-ai" } };
     await saveConfig(repo, config);
     const current = "# Original\n";
     await writeFile(path.join(repo, "README.md"), current);

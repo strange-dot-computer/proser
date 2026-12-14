@@ -105,6 +105,8 @@ Usage:
                   [--run-id <id>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--model <provider/model>] [--adapters <module>] [--via-pi]
   proser eval blind <run-dir> [--export-shadow <path>] [--flow|--viewport]
 
+For proser pi, --paseo selects Paseo for both coding and exploration.
+
 Eval defaults to V0–V2 on both tracks. Select V3, V4, or the Writer ablation with
 --variants. Override any variant with --adapters and a local executors map.
 Use the same --judges and --generators for calibration

@@ -37,17 +37,41 @@ afterEach(async () => {
 });
 
 describe("pluggable coding-agent investigator", () => {
+  it("delivers stdin EOF to a standalone delegate", async () => {
+    const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    const script = `
+      const timeout = setTimeout(() => {
+        console.error("Delegate did not receive stdin EOF");
+        process.exit(1);
+      }, 2000);
+      process.stdin.once("end", () => {
+        clearTimeout(timeout);
+        console.log("Reached EOF");
+      });
+      process.stdin.resume();
+    `;
+    config.subagents = {
+      type: "command",
+      command: [process.execPath, "-e", script, "--", "{question}"],
+    };
+
+    const card = await runInvestigator({
+      repoRoot: repo, docSlug: "readme", question: "Check stdin", config, scan: null,
+    });
+
+    expect(card.answer).toBe("Reached EOF");
+  });
+
   it("delegates read-only exploration to Paseo and persists its Markdown", async () => {
     const repo = await makeTempRepo();
     const cfg = await loadConfig(repo);
-    cfg.investigator = {
+    cfg.subagents = {
       type: "paseo",
-      paseo: {
-        provider: "codex/gpt-5.4",
-        mode: "plan",
-        waitTimeout: "2m",
-        workspace: "wks_demo",
-      },
+      provider: "codex/gpt-5.4",
+      waitTimeout: "2m",
+      workspace: "wks_demo",
+      exploration: { mode: "plan" },
     };
     await saveConfig(repo, cfg);
 
@@ -133,12 +157,12 @@ describe("pluggable coding-agent investigator", () => {
     };
 
     const config = await loadConfig(repo);
-    config.investigator = { type: "paseo", paseo: { host: "example.test:7777" } };
+    config.subagents = { type: "paseo", host: "example.test:7777" };
     const card = await runInvestigator({
       repoRoot: repo, docSlug: "readme", question: "Default port?", config, scan: null, exec,
     });
     const delegation = await runPaseoDelegation({
-      repoRoot: repo, question: "Default port?", paseoConfig: config.investigator.paseo, exec,
+      repoRoot: repo, question: "Default port?", paseoConfig: config.subagents, exec,
     });
     expect(card.answer).toBe(reply);
     expect(delegation.rawOutput).toBe(reply);
@@ -153,7 +177,7 @@ describe("pluggable coding-agent investigator", () => {
   it("runs regular Pi and extracts only the final assistant text from exploration events", async () => {
     const repo = await makeTempRepo();
     const config = await loadConfig(repo);
-    config.investigator = { provider: "anthropic", model: "sonnet", thinking: "low" };
+    config.subagents = { type: "pi", provider: "anthropic", model: "default", exploration: { model: "sonnet", thinking: "low" } };
     const prompt = "How does startup work?\nWhich environment variables change it?";
     const stdout = [
       { type: "session", id: "standalone" },
@@ -230,7 +254,7 @@ describe("pluggable coding-agent investigator", () => {
   it("supports custom command investigator templates", async () => {
     const repo = await makeTempRepo();
     const cfg = await loadConfig(repo);
-    cfg.investigator = {
+    cfg.subagents = {
       type: "command",
       command: ["my-agent", "--read-only", "{prompt}"],
     };
