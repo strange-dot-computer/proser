@@ -78,6 +78,7 @@ export function appendGuideBlock(existing: string | null, header: string, block:
 
 const REPO_GUIDE_META: Record<RepoGuidePromotionTarget, { relativeFile: string; header: string }> = {
   taste: { relativeFile: "TASTE.md", header: "# Taste" },
+  writer: { relativeFile: "WRITER.md", header: "# Writer" },
   review: { relativeFile: "REVIEW.md", header: "# Review" },
   product: { relativeFile: "PRODUCT.md", header: "# Product" },
 };

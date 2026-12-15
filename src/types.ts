@@ -506,7 +506,7 @@ export interface ReviseResult {
   suggestedGuidance: SuggestedGuidance[];
 }
 
-export type RepoGuidePromotionTarget = "taste" | "review" | "product";
+export type RepoGuidePromotionTarget = "taste" | "writer" | "review" | "product";
 
 export interface ShadowRubricEntry {
   id: string;
