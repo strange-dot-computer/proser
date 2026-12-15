@@ -10,6 +10,7 @@ import type {
   PreferenceSignal,
   ProserConfig,
   ProseTelemetryReport,
+  ReviewerLintWarning,
   ReviewerPillar,
   ReviewerPillarScores,
   RubricTier,
@@ -35,6 +36,7 @@ import {
 } from "./structured-output.js";
 
 const MAX_CRITIC_FINDINGS = 3;
+const MAX_LINT_WARNINGS = 5;
 
 const REVIEWER_PILLARS: readonly ReviewerPillar[] = [
   "altitude",
@@ -87,6 +89,7 @@ interface RawCriticResponse {
   pillars?: Partial<Record<ReviewerPillar, unknown>>;
   summary?: unknown;
   findings?: unknown;
+  lintWarnings?: unknown;
   preferenceSignals?: unknown;
 }
 
@@ -96,6 +99,7 @@ interface RawPairwisePassResponse {
   scoresB?: Partial<Record<ReviewerPillar, unknown>>;
   rationale?: unknown;
   remainingDefects?: unknown;
+  lintWarnings?: unknown;
   preferenceAttribution?: unknown;
 }
 
@@ -112,7 +116,7 @@ function stripInlineMarkdown(text: string): string {
   return text.replace(/[*_`~]/g, "");
 }
 
-function isQuoteGroundedInDoc(quote: string, docContent: string): boolean {
+export function isQuoteGroundedInDoc(quote: string, docContent: string): boolean {
   const normalizedQuote = normalizeForQuoteMatch(quote);
   if (!normalizedQuote) return false;
 
@@ -507,6 +511,54 @@ function deduplicateFindings(findings: EditorialCritiqueFinding[]): EditorialCri
   return unique;
 }
 
+function normalizeLintWarnings(
+  rawWarnings: unknown,
+  docContent: string,
+): ReviewerLintWarning[] {
+  if (!Array.isArray(rawWarnings)) return [];
+
+  const results: ReviewerLintWarning[] = [];
+  for (const raw of rawWarnings) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const quote = typeof item.quote === "string" ? item.quote.trim() : "";
+    const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+    const suggestion = typeof item.suggestion === "string" ? item.suggestion.trim() : "";
+    if (!quote || !detail || !suggestion || !isQuoteGroundedInDoc(quote, docContent)) continue;
+
+    const rule = typeof item.rule === "string" ? item.rule.trim() : "";
+    const section = typeof item.section === "string" ? item.section.trim() : "";
+    results.push({
+      ...(rule ? { rule } : {}),
+      ...(section ? { section } : {}),
+      quote,
+      detail,
+      suggestion,
+    });
+  }
+  return results;
+}
+
+function deduplicateLintWarnings(
+  warnings: readonly ReviewerLintWarning[],
+  excludedFindings: readonly EditorialCritiqueFinding[] = [],
+): ReviewerLintWarning[] {
+  const seen = new Set<string>();
+  for (const finding of excludedFindings) {
+    const key = normalizeForQuoteMatch(finding.quote || finding.detail);
+    if (key) seen.add(key);
+  }
+  const unique: ReviewerLintWarning[] = [];
+  for (const warning of warnings) {
+    const key = normalizeForQuoteMatch(warning.quote);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(warning);
+    if (unique.length >= MAX_LINT_WARNINGS) break;
+  }
+  return unique;
+}
+
 export async function runEditorialCritic(
   params: EditorialCriticParams,
 ): Promise<EditorialCritique> {
@@ -584,6 +636,10 @@ export async function runEditorialCritic(
 
   const status: "pass" | "critique" = hasLowPillar ? "critique" : "pass";
   const findings = status === "pass" ? [] : groundedFindings;
+  const lintWarnings = deduplicateLintWarnings(
+    normalizeLintWarnings(parsed.lintWarnings, docContent),
+    findings,
+  );
 
   const preferenceSignals = normalizePreferenceSignals(parsed.preferenceSignals);
 
@@ -597,6 +653,7 @@ export async function runEditorialCritic(
           ? "Draft holds up cleanly on anchored editorial review."
           : "Editorial Reviewer flagged high-leverage rubric failures.",
     findings,
+    ...(lintWarnings.length > 0 ? { lintWarnings } : {}),
     ...(preferenceSignals.length > 0 ? { preferenceSignals } : {}),
   };
 }
@@ -715,6 +772,17 @@ export async function runPairwiseReviewer(
   }
   const remainingDefects = deduplicateFindings(candidateDefects);
 
+  const forwardLintWarnings = normalizeLintWarnings(forwardParsed.lintWarnings, winningDraftText);
+  const swappedLintWarnings = normalizeLintWarnings(swappedParsed.lintWarnings, winningDraftText);
+  const candidateLintWarnings: ReviewerLintWarning[] = [];
+  if (winner === "tie") {
+    candidateLintWarnings.push(...forwardLintWarnings, ...swappedLintWarnings);
+  } else {
+    if (forwardWinner === winner) candidateLintWarnings.push(...forwardLintWarnings);
+    if (swappedWinner === winner) candidateLintWarnings.push(...swappedLintWarnings);
+  }
+  const lintWarnings = deduplicateLintWarnings(candidateLintWarnings, remainingDefects);
+
   const forwardRationale =
     typeof forwardParsed.rationale === "string" ? forwardParsed.rationale.trim() : "";
   const swappedRationale =
@@ -764,6 +832,7 @@ export async function runPairwiseReviewer(
     averageB: reconciledB.average,
     rationale,
     remainingDefects,
+    ...(lintWarnings.length > 0 ? { lintWarnings } : {}),
     ...(preferenceAttribution.length > 0 ? { preferenceAttribution } : {}),
   };
 }

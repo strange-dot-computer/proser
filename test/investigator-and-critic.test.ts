@@ -700,4 +700,122 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
     expect(result.winner).toBe("tie");
     expect(result.averageA).toBe(result.averageB);
   });
+
+  it("preserves grounded reviewer lintWarnings on passing single-draft and pairwise reviews while rejecting ungrounded quotes", async () => {
+    const repo = await makeTempRepo();
+    const docText = "# Demo\n\nDemo compiles your rules into SQL that runs against those tables.\n";
+    await writeFile(path.join(repo, "README.md"), docText, "utf8");
+    const cfg = await loadConfig(repo);
+    const docConfig = cfg.docs.readme;
+
+    const singleResult = await runEditorialCritic({
+      repoRoot: repo,
+      docConfig,
+      config: cfg,
+      llm: {
+        async complete(): Promise<LlmResponse> {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [
+              {
+                id: "tc-pass-lint",
+                name: "submit_review",
+                arguments: {
+                  status: "pass",
+                  pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                  summary: "Clean overall, with one distal-demonstrative tic.",
+                  findings: [],
+                  lintWarnings: [
+                    {
+                      rule: "distal-backrefs",
+                      section: "__lead__",
+                      quote: "runs against those tables.",
+                      detail: "Swaps 'your tables' to distal 'those tables'.",
+                      suggestion: "Write 'runs against your tables.'",
+                    },
+                    {
+                      rule: "hallucinated",
+                      quote: "this quote does not exist anywhere in the draft",
+                      detail: "Should be dropped because the quote is ungrounded.",
+                      suggestion: "Ignore.",
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    expect(singleResult.status).toBe("pass");
+    expect(singleResult.findings).toEqual([]);
+    expect(singleResult.lintWarnings).toEqual([
+      {
+        rule: "distal-backrefs",
+        section: "__lead__",
+        quote: "runs against those tables.",
+        detail: "Swaps 'your tables' to distal 'those tables'.",
+        suggestion: "Write 'runs against your tables.'",
+      },
+    ]);
+
+    const pairwiseResult = await runPairwiseReviewer({
+      repoRoot: repo,
+      docConfig,
+      config: cfg,
+      draftA: "# Demo\n\nIn today's landscape, Demo leverages workflows.\n",
+      draftB: docText,
+      llm: {
+        async complete(req): Promise<LlmResponse> {
+          const prompt = req.messages[0].content;
+          const draftASection = prompt.slice(prompt.indexOf("## Draft A"), prompt.indexOf("## Draft B"));
+          const bInSlotA = draftASection.includes("those tables");
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [
+              {
+                id: "tc-pair-lint",
+                name: "submit_pairwise_review",
+                arguments: {
+                  winner: bInSlotA ? "A" : "B",
+                  scoresA: bInSlotA
+                    ? { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 }
+                    : { altitude: 2, voice_anti_slop: 2, grounding: 2, concision: 3 },
+                  scoresB: bInSlotA
+                    ? { altitude: 2, voice_anti_slop: 2, grounding: 2, concision: 3 }
+                    : { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                  rationale: "Winning draft is direct and concrete.",
+                  remainingDefects: [],
+                  lintWarnings: [
+                    {
+                      rule: "distal-backrefs",
+                      section: "__lead__",
+                      quote: "runs against those tables.",
+                      detail: "Swaps 'your tables' to distal 'those tables'.",
+                      suggestion: "Write 'runs against your tables.'",
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    expect(pairwiseResult.winner).toBe("B");
+    expect(pairwiseResult.remainingDefects).toEqual([]);
+    expect(pairwiseResult.lintWarnings).toEqual([
+      {
+        rule: "distal-backrefs",
+        section: "__lead__",
+        quote: "runs against those tables.",
+        detail: "Swaps 'your tables' to distal 'those tables'.",
+        suggestion: "Write 'runs against your tables.'",
+      },
+    ]);
+  });
 });

@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { lintPlan } from "../plan/linter.js";
-import type { ProserConfig } from "../types.js";
+import type { ProserConfig, RepoGuidePromotionTarget } from "../types.js";
 import { resolveStaticScanOptions } from "./config.js";
 import { readTextIfExists, writeFileAtomic } from "./fs.js";
 
@@ -76,24 +76,70 @@ export function appendGuideBlock(existing: string | null, header: string, block:
   return `${current}${separator}${block}`;
 }
 
-export async function writeRepoTasteRule(
+const REPO_GUIDE_META: Record<RepoGuidePromotionTarget, { relativeFile: string; header: string }> = {
+  taste: { relativeFile: "TASTE.md", header: "# Taste" },
+  review: { relativeFile: "REVIEW.md", header: "# Review" },
+  product: { relativeFile: "PRODUCT.md", header: "# Product" },
+};
+
+export function getRepoGuideRelativeFile(target: RepoGuidePromotionTarget): string {
+  return REPO_GUIDE_META[target].relativeFile;
+}
+
+function removeGuideBlock(existing: string, block: string): string | null {
+  const current = `\n${existing.replace(/\r\n/g, "\n").trimEnd()}\n`;
+  const target = `\n${block}\n`;
+  if (!current.includes(target)) return null;
+  return current.replace(target, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export async function writeRepoGuideRule(
   repoRoot: string,
   config: ProserConfig,
+  target: RepoGuidePromotionTarget,
   entry: { title: string; rule: string },
-  previous?: { title: string; rule: string },
+  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget },
 ) {
-  const relativeFile = "TASTE.md";
+  const { relativeFile, header } = REPO_GUIDE_META[target];
   const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
   const block = formatTasteRule(entry.title, entry.rule);
-  let content = appendGuideBlock(existing, "# Taste", block);
-  if (previous) {
+  let content = appendGuideBlock(existing, header, block);
+  const previousTarget = previous?.target ?? "taste";
+
+  if (previous && previousTarget === target) {
     const current = `\n${existing?.replace(/\r\n/g, "\n").trimEnd() ?? ""}\n`;
     const prior = `\n${formatTasteRule(previous.title, previous.rule)}\n`;
     if (!current.includes(prior)) {
       if (current.includes(`\n${block}\n`)) return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
-      return { ok: false as const, error: "The promoted rule has changed in TASTE.md." };
+      return { ok: false as const, error: `The promoted rule has changed in ${relativeFile}.` };
     }
     content = current.replace(prior, () => `\n${block}\n`).trim();
+    return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
   }
+
+  if (previous && previousTarget !== target) {
+    const previousFile = REPO_GUIDE_META[previousTarget].relativeFile;
+    const previousExisting = await readTextIfExists(path.join(repoRoot, ".proser", previousFile));
+    const cleanedPrevious = previousExisting !== null
+      ? removeGuideBlock(previousExisting, formatTasteRule(previous.title, previous.rule))
+      : null;
+    if (cleanedPrevious === null) {
+      return { ok: false as const, error: `The promoted rule has changed in ${previousFile}.` };
+    }
+    const writeNew = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+    if (!writeNew.ok) return writeNew;
+    await writeFileAtomic(path.join(repoRoot, ".proser", previousFile), `${cleanedPrevious}\n`);
+    return writeNew;
+  }
+
   return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+}
+
+export async function writeRepoTasteRule(
+  repoRoot: string,
+  config: ProserConfig,
+  entry: { title: string; rule: string },
+  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget },
+) {
+  return writeRepoGuideRule(repoRoot, config, "taste", entry, previous);
 }

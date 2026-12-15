@@ -325,6 +325,14 @@ export interface EditorialCritiqueFinding {
   suggestion: string;
 }
 
+export interface ReviewerLintWarning {
+  rule?: string;
+  section?: string;
+  quote: string;
+  detail: string;
+  suggestion: string;
+}
+
 export interface PreferenceSignal {
   id: string;
   status: "met" | "violated";
@@ -341,6 +349,7 @@ export interface EditorialCritique {
   pillars: ReviewerPillarScores;
   summary: string;
   findings: EditorialCritiqueFinding[];
+  lintWarnings?: ReviewerLintWarning[];
   preferenceSignals?: PreferenceSignal[];
 }
 
@@ -353,6 +362,7 @@ export interface PairwiseReviewResult {
   averageB: number;
   rationale: string;
   remainingDefects: EditorialCritiqueFinding[];
+  lintWarnings?: ReviewerLintWarning[];
   preferenceAttribution?: PreferenceAttribution[];
 }
 
@@ -496,10 +506,13 @@ export interface ReviseResult {
   suggestedGuidance: SuggestedGuidance[];
 }
 
+export type RepoGuidePromotionTarget = "taste" | "review" | "product";
+
 export interface ShadowRubricEntry {
   id: string;
   title: string;
   rule: string;
+  target?: RepoGuidePromotionTarget;
   status: "hypothesis" | "active" | "promoted";
   source: "chat_critique" | "manual_ide_diff" | "blind_ab";
   evidenceCount: number;
@@ -517,7 +530,7 @@ export type ShadowRubricMutation =
       explicit?: boolean;
       entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "notes">;
     }
-  | { kind: "refine"; id: string; rule: string; title?: string; explicit?: boolean }
+  | { kind: "refine"; id: string; rule: string; title?: string; target?: RepoGuidePromotionTarget; explicit?: boolean }
   | { kind: "reinforce"; id: string }
   | { kind: "note"; id: string; note: string }
   | { kind: "drop"; id: string; reason?: string };
