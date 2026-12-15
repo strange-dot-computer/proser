@@ -3,7 +3,7 @@ import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-wo
 import type { PiClassifierResultLike } from "../pi/intent-guard.js";
 import { extractSectionContext, extractSpanContext, extractBlockContext, spliceBlock, isLeadSection, spliceSection, spliceSpan } from "../markdown/sections.js";
 import type { DocConfig, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
-import { createDefaultConfig, resolveProductGuide } from "../workspace/config.js";
+import { createDefaultConfig, resolveLayeredGuides } from "../workspace/config.js";
 import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
 import { parseWriterOutput } from "./writer.js";
 
@@ -58,26 +58,33 @@ export async function runForkDrafter(params: ForkTransport & {
   targetBlock?: string;
   mode?: ForkDraftMode;
 }): Promise<ReturnType<typeof parseWriterOutput>> {
-  const product = await resolveProductGuide(params.repoRoot, params.config ?? createDefaultConfig());
+  const guides = await resolveLayeredGuides(
+    params.repoRoot,
+    params.config ?? createDefaultConfig(),
+    params.docConfig.surface,
+  );
   const target = (params.targetBlock || params.targetSpan) ? "the exact target passage" : params.targetSection
     ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the section "${params.targetSection}"`
     : "the full document";
   const modeGuidance =
     params.mode === "faithful"
-      ? "Apply the requested wording from the direction below faithfully with minimal surrounding integration. Keep the proposed phrasing intact rather than rewriting it."
+      ? "Apply the requested wording from the editorial direction below faithfully with minimal surrounding integration. Keep the proposed phrasing intact rather than rewriting it."
       : params.mode === "challenge"
-        ? "The direction below contains proposed draft wording. Treat it as a baseline to beat: keep the intended meaning and locked facts, but write a stronger, tighter alternative with better cadence or house-voice alignment instead of echoing the proposed phrasing."
+        ? "The editorial direction below contains proposed draft wording. Treat it as a baseline to beat: keep the intended meaning and locked facts, but write a stronger, tighter alternative with better cadence or house-voice alignment instead of echoing the proposed phrasing."
         : undefined;
   const current = params.targetBlock || params.targetSpan || params.targetSection ? await readTextIfExists(path.resolve(params.repoRoot, params.docConfig.target)) ?? "" : "";
   const spanContext = params.targetBlock ? extractBlockContext(current, params.targetBlock) : params.targetSpan ? extractSpanContext(current, params.targetSpan) : undefined;
   const sectionContext = params.targetSection ? extractSectionContext(current, params.targetSection) : undefined;
   const content = [
-    `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Tools are disabled for this drafting pass: ignore any earlier instruction to delegate drafting and output only the finished Markdown document.`,
+    `Editorial handoff for Writer pass: treat the conversation above as settled background and execute the editorial direction below for ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Output only the finished Markdown document with no meta-commentary or tool calls.`,
     modeGuidance,
     ...(spanContext ? ["Frozen preceding context:", spanContext.before, "Target passage:", spanContext.target, "Frozen following context:", spanContext.after, "Output only the replacement passage."] : []),
     ...(sectionContext ? ["Frozen preceding context:", sectionContext.before, "Current document:", current, "Frozen following context:", sectionContext.after, "Output only the replacement section."] : []),
-    params.direction.trim(),
-    ...(product ? ["## Product context", product] : []),
+    `## Editorial direction\n${params.direction.trim()}`,
+    ...(guides.surface ? [`## Document type (${params.docConfig.surface})\n${guides.surface}`] : []),
+    ...(guides.writer ? [`## Writing guidance\n${guides.writer}`] : []),
+    ...(guides.taste ? [`## Style and voice\n${guides.taste}`] : []),
+    ...(guides.product ? [`## Product context\n${guides.product}`] : []),
   ].filter(Boolean).join("\n\n");
   let text: string;
   if ("prefix" in params) {
