@@ -127,6 +127,84 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect((await loadShadowRubric(repoRoot)).map(({ status }) => status)).toEqual(["promoted", "hypothesis"]);
   });
 
+  it("routes explicit review and product directives to REVIEW.md and PRODUCT.md, supports re-routing, and feeds REVIEW.md to the Coach", async () => {
+    await mkdir(path.join(repoRoot, ".proser"), { recursive: true });
+    await writeFile(path.join(repoRoot, ".proser/REVIEW.md"), "# Review\n\n- **Existing check:** Flag stale flag names.\n", "utf8");
+    const config = makeConfig();
+    const requests: LlmRequest[] = [];
+    async function observe(mutations: unknown[]) {
+      return observeUserCritique({
+        repoRoot,
+        config,
+        userMessage: "Keep the tone direct, avoid swapping 'your tables' to 'those tables', and lead with logic modeling.",
+        llm: {
+          async complete(request) {
+            requests.push(request);
+            return {
+              text: "",
+              stopReason: "toolUse",
+              toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations } }],
+            };
+          },
+        },
+      });
+    }
+
+    const first = await observe([
+      {
+        kind: "add",
+        explicit: true,
+        entry: {
+          id: "distal-backrefs",
+          title: "Keep direct your/this phrasing",
+          rule: "Flag distal demonstratives like 'those tables' when referring back to the reader's own tables.",
+          target: "review",
+        },
+      },
+      {
+        kind: "add",
+        explicit: true,
+        entry: {
+          id: "modeling-first-lead",
+          title: "Lead with expressive modeling",
+          rule: "Open product overviews with the modeling capability rather than external-service pain.",
+          target: "product",
+        },
+      },
+    ]);
+
+    expect(requests[0].messages[0].content).toContain("## Established review checks");
+    expect(requests[0].messages[0].content).toContain("Flag stale flag names.");
+    expect(first.promoted).toMatchObject([
+      { id: "distal-backrefs", target: "review", status: "promoted" },
+      { id: "modeling-first-lead", target: "product", status: "promoted" },
+    ]);
+
+    const reviewGuide = await readFile(path.join(repoRoot, ".proser/REVIEW.md"), "utf8");
+    expect(reviewGuide).toContain("- **Keep direct your/this phrasing:** Flag distal demonstratives");
+    const productGuide = await readFile(path.join(repoRoot, ".proser/PRODUCT.md"), "utf8");
+    expect(productGuide).toContain("- **Lead with expressive modeling:** Open product overviews");
+    await expect(readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Re-routing a promoted rule via explicit refine moves it from PRODUCT.md to REVIEW.md
+    const rerouted = await observe([
+      {
+        kind: "refine",
+        explicit: true,
+        id: "modeling-first-lead",
+        target: "review",
+        rule: "Flag leads that open with external-service pain instead of the modeling capability.",
+      },
+    ]);
+    expect(rerouted.promoted).toMatchObject([
+      { id: "modeling-first-lead", target: "review", status: "promoted" },
+    ]);
+    const updatedReview = await readFile(path.join(repoRoot, ".proser/REVIEW.md"), "utf8");
+    expect(updatedReview).toContain("- **Lead with expressive modeling:** Flag leads that open");
+    const updatedProduct = await readFile(path.join(repoRoot, ".proser/PRODUCT.md"), "utf8");
+    expect(updatedProduct).not.toContain("Lead with expressive modeling");
+  });
+
   it("skips TasteObserver LLM calls on factual and logistics turns and fires on engage_coach and style IDE diffs", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];

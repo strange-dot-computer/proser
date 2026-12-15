@@ -10,11 +10,19 @@ import type {
   DocSurface,
   LlmClient,
   ProserConfig,
+  RepoGuidePromotionTarget,
   ShadowRubricEntry,
   ShadowRubricMutation,
   TasteSignalClass,
 } from "../types.js";
-import { resolveDocEntry, resolveProductGuide, resolveRepoPath, resolveRoleConfig, resolveTasteGuide } from "../workspace/config.js";
+import {
+  resolveDocEntry,
+  resolveProductGuide,
+  resolveRepoPath,
+  resolveReviewGuide,
+  resolveRoleConfig,
+  resolveTasteGuide,
+} from "../workspace/config.js";
 import {
   applyShadowMutations,
   DEFAULT_REVIEWER_RUBRIC_LIMIT,
@@ -26,7 +34,7 @@ import {
   renderShadowRubricForReviewer,
   selectRelevantShadowChecks,
 } from "../workspace/shadow-rubric.js";
-import { writeRepoTasteRule } from "../workspace/editorial-guides.js";
+import { writeRepoGuideRule } from "../workspace/editorial-guides.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import { extractJsonBlock } from "./prompts.js";
 import { completeWithTerminalTool, SUBMIT_ALIGNMENT_TOOL } from "./structured-output.js";
@@ -384,18 +392,21 @@ Your two jobs via \`submit_alignment\` are:
 1. \`whisper\`: A crisp 1 to 3 sentence **editorial perspective and calibration note** for the main editorial agent.
    - Observations ONLY, never task directives: NEVER tell the editorial agent what action to take, which tool to call, or what response template to use, and do not repeat what the author just asked for.
    - Offer candid editorial judgment on what a codebase-immersed writer might miss: altitude sinking into implementation internals, skipped sibling-doc conventions, rushed assumptions on an underspecified ask (such as inventing generic takeaways or structure before clarifying), or overcorrection risk against an earlier preference.
-   - Whenever you add, refine, or reinforce a taste preference - or flag an explicit directive ready for \`.proser/TASTE.md\` or a validated preference (evidenceCount >= 2 with no pushback) ready to propose via \`manage_taste\` - include a concise whisper synthesizing the craft principle and any tension to watch.
+   - Whenever you add, refine, or reinforce a taste preference - or flag an explicit directive ready for \`.proser/TASTE.md\`, \`.proser/REVIEW.md\`, or \`.proser/PRODUCT.md\`, or a validated preference (evidenceCount >= 2 with no pushback) ready to propose via \`manage_taste\` - include a concise whisper synthesizing the craft principle and any tension to watch.
    - Omit \`whisper\` only when the turn carries no altitude, assumption, framing, or taste signal.
 2. \`mutations\`: 0 to 2 updates to the working candidate taste hypotheses (pass an empty array when no reusable craft or framing sensibility was stated, confirmed, nuanced, or falsified).
 
-Two-speed taste capture:
-- **Explicit author directives (\`explicit: true\`):** When the author directly states an intentional, reusable style, formatting, or voice rule (for example, "never use staccato slogans in headings" or "always lead with a runnable command before explaining architecture"), set \`explicit: true\` on the \`add\` or \`refine\` mutation so the harness can promote it directly into \`.proser/TASTE.md\`.
-- **Implicit signals (omit \`explicit\`):** When a preference is inferred from a subtle tone reaction, a manual IDE diff, or a blind candidate choice, leave \`explicit\` unset so it stays a tentative shadow hypothesis until corroborated across turns.
+Two-speed capture and destination routing (\`target\`):
+- **Explicit author directives (\`explicit: true\`):** When the author directly states an intentional, reusable rule, set \`explicit: true\` and pick the right \`target\` so the harness commits it to the right guide:
+  - \`target: "taste"\` (\`.proser/TASTE.md\`, loaded by Writer + Editorial + Reviewer): ONLY universal, positive voice, posture, and house style that helps fresh drafting across documents. Keep \`.proser/TASTE.md\` lean.
+  - \`target: "review"\` (\`.proser/REVIEW.md\`, loaded by Reviewer / Cold-Reader ONLY, never Writer): Specific LLM tics (such as robotic distal "those"/"that" swaps), phrasing suppressions or word bans, terminology-ordering checks, surface-scoped or conditional rules, and nuanced edge cases that fresh writers miss or over-correct on whereas a reviewer spots them cleanly and surfaces them as lint warnings from \`draft_doc\`.
+  - \`target: "product"\` (\`.proser/PRODUCT.md\`, loaded by Editorial + Coach + Reviewer): Durable product positioning, audience/scope commitments, and factual framing boundaries rather than writing voice.
+- **Implicit signals (omit \`explicit\`):** When a preference is inferred from a subtle tone reaction, a manual IDE diff, or a blind candidate choice, leave \`explicit\` unset (still set \`target\` when clear) so it stays a tentative shadow hypothesis until corroborated across turns.
 
 Distinguishing taste from document facts:
 - Record *how* the author wants writing to feel, argue, frame tradeoffs, pace concepts, or treat readers and alternatives.
 - Treat human reviews as non-exhaustive. Infer taste only from expressed feedback and annotated passages; silence on other sections supplies no evidence.
-- Do NOT record product-specific positioning statements or document outline facts that belong in the document's editorial brief or \`.proser/PRODUCT.md\` rather than in writing taste.
+- Route specific suppressions, lints, and surface-scoped checks to \`target: "review"\`, and route durable product-wide positioning commitments to \`target: "product"\`. Do NOT record one-off document outline facts that belong only in that page's editorial brief.
 
 Evaluating hypotheses against outcomes:
 - When \`## Latest draft run & preference attribution\` is provided, check whether any listed hypothesis influenced the recent draft or candidate ranking.
@@ -413,8 +424,8 @@ Preference rules (free-form Markdown fragments, suggested shape - not mandatory)
 - Concrete quotes or examples from the current repository are welcome while a hypothesis stays in this repo's working set; they will be generalized if promoted outside the repo.
 
 Allowed mutations:
-- \`add\`: Record a new candidate preference (\`id\`, short \`title\`, plain \`rule\`, optional \`surfaces\` only when specific to one document type, optional \`explicit: true\` for direct author directives).
-- \`refine\`: Update an existing preference's \`rule\` (and optional \`title\`, optional \`explicit: true\`) in place when new feedback clarifies it or adds the other side of a tradeoff.
+- \`add\`: Record a new candidate preference (\`id\`, short \`title\`, plain \`rule\`, optional \`target\` in \`"taste" | "review" | "product"\`, optional \`surfaces\` only when specific to one document type, optional \`explicit: true\` for direct author directives).
+- \`refine\`: Update an existing preference's \`rule\` (and optional \`title\`, optional \`target\`, optional \`explicit: true\`) in place when new feedback clarifies it, adds the other side of a tradeoff, or re-routes it to a better guide.
 - \`reinforce\`: Corroborate an existing preference when this event confirms it.
 - \`note\`: Attach a short exception or context note to an existing preference.
 - \`drop\`: Remove an existing candidate hypothesis (\`id\`, optional \`reason\`) that was falsified or proved unhelpful.
@@ -514,13 +525,22 @@ function formatLedgerForObserver(entries: readonly ShadowRubricEntry[]): string 
   return relevant
     .map((entry) => {
       const lines = [
-        `- id="${entry.id}" | title="${entry.title}" | status=${entry.status} | evidence=${entry.evidenceCount}${entry.surfaces?.length ? ` | surfaces=[${entry.surfaces.join(", ")}]` : ""}`,
+        `- id="${entry.id}" | title="${entry.title}" | status=${entry.status} | evidence=${entry.evidenceCount}${entry.target ? ` | target=${entry.target}` : ""}${entry.surfaces?.length ? ` | surfaces=[${entry.surfaces.join(", ")}]` : ""}`,
         `  rule: ${entry.rule}`,
       ];
       if (entry.notes?.length) lines.push(`  notes: ${entry.notes.join("; ")}`);
       return lines.join("\n");
     })
     .join("\n");
+}
+
+function sanitizePromotionTarget(value: unknown): RepoGuidePromotionTarget | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "taste" || normalized === "review" || normalized === "product") {
+    return normalized;
+  }
+  return undefined;
 }
 
 function sanitizeSurfaces(value: unknown): string[] | undefined {
@@ -562,6 +582,7 @@ function normalizeMutations(
       const id = typeof entry.id === "string" ? entry.id.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") : "";
       const title = typeof entry.title === "string" ? entry.title.trim() : "";
       const rule = typeof entry.rule === "string" ? entry.rule.trim() : "";
+      const target = sanitizePromotionTarget(entry.target ?? record.target);
       const surfaces = sanitizeSurfaces(entry.surfaces);
       if (!id || !title || !rule) continue;
       normalized.push({
@@ -572,6 +593,7 @@ function normalizeMutations(
           title,
           rule,
           source,
+          ...(target ? { target } : {}),
           ...(surfaces ? { surfaces } : {}),
         },
       });
@@ -591,12 +613,14 @@ function normalizeMutations(
       record.rule.trim()
     ) {
       const title = typeof record.title === "string" && record.title.trim() ? record.title.trim() : undefined;
+      const target = sanitizePromotionTarget(record.target);
       normalized.push({
         kind: "refine",
         ...(typeof record.explicit === "boolean" ? { explicit: record.explicit } : {}),
         id: record.id.trim(),
         rule: record.rule.trim(),
         ...(title ? { title } : {}),
+        ...(target ? { target } : {}),
       });
       continue;
     }
@@ -783,9 +807,10 @@ async function runStatelessObserver(params: {
   }
 
   const roleCfg = resolveRoleConfig(params.config, "tasteObserver");
-  const [product, taste] = await Promise.all([
+  const [product, taste, review] = await Promise.all([
     resolveProductGuide(params.repoRoot, params.config),
     resolveTasteGuide(params.repoRoot, params.config),
+    resolveReviewGuide(params.repoRoot, params.config),
   ]);
 
   const eventLines: string[] = [
@@ -808,6 +833,7 @@ async function runStatelessObserver(params: {
     `## Candidate taste hypotheses\n${formatLedgerForObserver(existing)}`,
     ...(product ? [`## Product context\n${product}`] : []),
     ...(taste ? [`## Established taste\n${taste}`] : []),
+    ...(review ? [`## Established review checks\n${review}`] : []),
   ];
   if (params.humanReviewContext) {
     sections.push(`## Human draft review\n${params.humanReviewContext}`);
@@ -856,11 +882,20 @@ async function runStatelessObserver(params: {
         const previous = entry.status === "promoted" ? entry : undefined;
         if (previous && mutation.kind === "add") continue;
 
-        const revised = mutation.kind === "refine"
-          ? { ...entry, title: mutation.title ?? entry.title, rule: mutation.rule }
-          : { ...entry, title: mutation.entry.title, rule: mutation.entry.rule };
-        if (previous && previous.title === revised.title && previous.rule === revised.rule) continue;
-        const result = await writeRepoTasteRule(params.repoRoot, params.config, revised, previous);
+        const target: RepoGuidePromotionTarget =
+          (mutation.kind === "add" ? mutation.entry.target : mutation.target) ?? entry.target ?? "taste";
+        const revised: ShadowRubricEntry = mutation.kind === "refine"
+          ? { ...entry, title: mutation.title ?? entry.title, rule: mutation.rule, target }
+          : { ...entry, title: mutation.entry.title, rule: mutation.entry.rule, target };
+        if (
+          previous &&
+          previous.title === revised.title &&
+          previous.rule === revised.rule &&
+          (previous.target ?? "taste") === target
+        ) {
+          continue;
+        }
+        const result = await writeRepoGuideRule(params.repoRoot, params.config, target, revised, previous);
         if (!result.ok) throw new Error(result.error);
 
         next = next.map((item) => item.id === id ? revised : item);
