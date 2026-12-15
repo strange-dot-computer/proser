@@ -22,6 +22,7 @@ import {
   resolveReviewGuide,
   resolveRoleConfig,
   resolveTasteGuide,
+  resolveWriterGuide,
 } from "../workspace/config.js";
 import {
   applyShadowMutations,
@@ -392,21 +393,23 @@ Your two jobs via \`submit_alignment\` are:
 1. \`whisper\`: A crisp 1 to 3 sentence **editorial perspective and calibration note** for the main editorial agent.
    - Observations ONLY, never task directives: NEVER tell the editorial agent what action to take, which tool to call, or what response template to use, and do not repeat what the author just asked for.
    - Offer candid editorial judgment on what a codebase-immersed writer might miss: altitude sinking into implementation internals, skipped sibling-doc conventions, rushed assumptions on an underspecified ask (such as inventing generic takeaways or structure before clarifying), or overcorrection risk against an earlier preference.
-   - Whenever you add, refine, or reinforce a taste preference - or flag an explicit directive ready for \`.proser/TASTE.md\`, \`.proser/REVIEW.md\`, or \`.proser/PRODUCT.md\`, or a validated preference (evidenceCount >= 2 with no pushback) ready to propose via \`manage_taste\` - include a concise whisper synthesizing the craft principle and any tension to watch.
+   - Whenever you add, refine, or reinforce a taste preference - or flag an explicit directive ready for \`.proser/TASTE.md\`, \`.proser/WRITER.md\`, \`.proser/REVIEW.md\`, or \`.proser/PRODUCT.md\`, or a validated preference (evidenceCount >= 2 with no pushback) ready to propose via \`manage_taste\` - include a concise whisper synthesizing the craft principle and any tension to watch.
+   - When inspecting \`## Established taste\`, if you spot existing rules in \`.proser/TASTE.md\` that are actually narrow lints, phrasing suppressions, LLM tics, drafting-only prose mechanics, or product positioning (especially when the turn touches a related topic), observe in your whisper which specific rules would fit better in \`.proser/REVIEW.md\`, \`.proser/WRITER.md\`, or \`.proser/PRODUCT.md\` so the editorial agent can propose moving them on author approval.
    - Omit \`whisper\` only when the turn carries no altitude, assumption, framing, or taste signal.
 2. \`mutations\`: 0 to 2 updates to the working candidate taste hypotheses (pass an empty array when no reusable craft or framing sensibility was stated, confirmed, nuanced, or falsified).
 
 Two-speed capture and destination routing (\`target\`):
 - **Explicit author directives (\`explicit: true\`):** When the author directly states an intentional, reusable rule, set \`explicit: true\` and pick the right \`target\` so the harness commits it to the right guide:
   - \`target: "taste"\` (\`.proser/TASTE.md\`, loaded by Writer + Editorial + Reviewer): ONLY universal, positive voice, posture, and house style that helps fresh drafting across documents. Keep \`.proser/TASTE.md\` lean.
+  - \`target: "writer"\` (\`.proser/WRITER.md\`, loaded by cold + forked Writer only): Prose-level drafting craft, sentence rhythm, paragraph flow, and transition mechanics that guide drafting rather than editorial planning.
   - \`target: "review"\` (\`.proser/REVIEW.md\`, loaded by Reviewer / Cold-Reader ONLY, never Writer): Specific LLM tics (such as robotic distal "those"/"that" swaps), phrasing suppressions or word bans, terminology-ordering checks, surface-scoped or conditional rules, and nuanced edge cases that fresh writers miss or over-correct on whereas a reviewer spots them cleanly and surfaces them as lint warnings from \`draft_doc\`.
-  - \`target: "product"\` (\`.proser/PRODUCT.md\`, loaded by Editorial + Coach + Reviewer): Durable product positioning, audience/scope commitments, and factual framing boundaries rather than writing voice.
+  - \`target: "product"\` (\`.proser/PRODUCT.md\`, loaded by Editorial + Coach + Writer + Reviewer): Durable product positioning, audience/scope commitments, and factual framing boundaries rather than writing voice.
 - **Implicit signals (omit \`explicit\`):** When a preference is inferred from a subtle tone reaction, a manual IDE diff, or a blind candidate choice, leave \`explicit\` unset (still set \`target\` when clear) so it stays a tentative shadow hypothesis until corroborated across turns.
 
 Distinguishing taste from document facts:
 - Record *how* the author wants writing to feel, argue, frame tradeoffs, pace concepts, or treat readers and alternatives.
 - Treat human reviews as non-exhaustive. Infer taste only from expressed feedback and annotated passages; silence on other sections supplies no evidence.
-- Route specific suppressions, lints, and surface-scoped checks to \`target: "review"\`, and route durable product-wide positioning commitments to \`target: "product"\`. Do NOT record one-off document outline facts that belong only in that page's editorial brief.
+- Route drafting-only prose mechanics to \`target: "writer"\`, specific suppressions, lints, and surface-scoped checks to \`target: "review"\`, and durable product-wide positioning commitments to \`target: "product"\`. Do NOT record one-off document outline facts that belong only in that page's editorial brief.
 
 Evaluating hypotheses against outcomes:
 - When \`## Latest draft run & preference attribution\` is provided, check whether any listed hypothesis influenced the recent draft or candidate ranking.
@@ -424,7 +427,7 @@ Preference rules (free-form Markdown fragments, suggested shape - not mandatory)
 - Concrete quotes or examples from the current repository are welcome while a hypothesis stays in this repo's working set; they will be generalized if promoted outside the repo.
 
 Allowed mutations:
-- \`add\`: Record a new candidate preference (\`id\`, short \`title\`, plain \`rule\`, optional \`target\` in \`"taste" | "review" | "product"\`, optional \`surfaces\` only when specific to one document type, optional \`explicit: true\` for direct author directives).
+- \`add\`: Record a new candidate preference (\`id\`, short \`title\`, plain \`rule\`, optional \`target\` in \`"taste" | "writer" | "review" | "product"\`, optional \`surfaces\` only when specific to one document type, optional \`explicit: true\` for direct author directives).
 - \`refine\`: Update an existing preference's \`rule\` (and optional \`title\`, optional \`target\`, optional \`explicit: true\`) in place when new feedback clarifies it, adds the other side of a tradeoff, or re-routes it to a better guide.
 - \`reinforce\`: Corroborate an existing preference when this event confirms it.
 - \`note\`: Attach a short exception or context note to an existing preference.
@@ -537,7 +540,7 @@ function formatLedgerForObserver(entries: readonly ShadowRubricEntry[]): string 
 function sanitizePromotionTarget(value: unknown): RepoGuidePromotionTarget | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
-  if (normalized === "taste" || normalized === "review" || normalized === "product") {
+  if (normalized === "taste" || normalized === "writer" || normalized === "review" || normalized === "product") {
     return normalized;
   }
   return undefined;
@@ -807,9 +810,10 @@ async function runStatelessObserver(params: {
   }
 
   const roleCfg = resolveRoleConfig(params.config, "tasteObserver");
-  const [product, taste, review] = await Promise.all([
+  const [product, taste, writer, review] = await Promise.all([
     resolveProductGuide(params.repoRoot, params.config),
     resolveTasteGuide(params.repoRoot, params.config),
+    resolveWriterGuide(params.repoRoot, params.config),
     resolveReviewGuide(params.repoRoot, params.config),
   ]);
 
@@ -833,6 +837,7 @@ async function runStatelessObserver(params: {
     `## Candidate taste hypotheses\n${formatLedgerForObserver(existing)}`,
     ...(product ? [`## Product context\n${product}`] : []),
     ...(taste ? [`## Established taste\n${taste}`] : []),
+    ...(writer ? [`## Established writer guidance\n${writer}`] : []),
     ...(review ? [`## Established review checks\n${review}`] : []),
   ];
   if (params.humanReviewContext) {

@@ -2589,7 +2589,7 @@ describe("Proser interactive Pi extension", () => {
     expect(outText).not.toContain('Remaining review notes on applied draft:\n- [Intro] "First weak line."');
   });
 
-  it("routes review and product promotions via before_agent_start, manage_taste, and /proser-taste", async () => {
+  it("routes writer, review, and product promotions via before_agent_start, manage_taste, and /proser-taste", async () => {
     const repo = await makeTempRepo();
     await saveShadowRubric(repo, [
       {
@@ -2597,6 +2597,17 @@ describe("Proser interactive Pi extension", () => {
         title: "Keep direct your/this phrasing",
         rule: "Flag robotic distal swaps like 'those tables'.",
         target: "review",
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+      {
+        id: "connected-beats",
+        title: "Connect short declarative beats",
+        rule: "Join related clauses naturally instead of stacking clipped sentences.",
+        target: "writer",
         status: "active",
         source: "chat_critique",
         evidenceCount: 2,
@@ -2668,6 +2679,18 @@ describe("Proser interactive Pi extension", () => {
     expect(promotedReview.details.status).toBe("promoted");
     expect(promotedReview.details.path).toBe(path.join(repo, ".proser", "REVIEW.md"));
     expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep direct your/this phrasing");
+
+    // manage_taste promote omits target -> honors entry.target ("writer")
+    const promotedWriter = await h.tools.get("manage_taste").execute(
+      "mt-writer",
+      { action: "promote", id: "connected-beats" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promotedWriter.details.status).toBe("promoted");
+    expect(promotedWriter.details.path).toBe(path.join(repo, ".proser", "WRITER.md"));
+    expect(await readFile(path.join(repo, ".proser/WRITER.md"), "utf8")).toContain("Connect short declarative beats");
 
     // /proser-taste promote accepts explicit product target (and also defaults from entry.target)
     await h.commands.get("proser-taste").handler("promote dialect-scope product", ctx);

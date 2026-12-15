@@ -127,9 +127,10 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect((await loadShadowRubric(repoRoot)).map(({ status }) => status)).toEqual(["promoted", "hypothesis"]);
   });
 
-  it("routes explicit review and product directives to REVIEW.md and PRODUCT.md, supports re-routing, and feeds REVIEW.md to the Coach", async () => {
+  it("routes explicit writer, review, and product directives to WRITER.md, REVIEW.md, and PRODUCT.md, supports re-routing, and feeds existing guides to the Coach", async () => {
     await mkdir(path.join(repoRoot, ".proser"), { recursive: true });
     await writeFile(path.join(repoRoot, ".proser/REVIEW.md"), "# Review\n\n- **Existing check:** Flag stale flag names.\n", "utf8");
+    await writeFile(path.join(repoRoot, ".proser/WRITER.md"), "# Writer\n\n- **Existing draft craft:** Vary sentence openings.\n", "utf8");
     const config = makeConfig();
     const requests: LlmRequest[] = [];
     async function observe(mutations: unknown[]) {
@@ -175,6 +176,8 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
 
     expect(requests[0].messages[0].content).toContain("## Established review checks");
     expect(requests[0].messages[0].content).toContain("Flag stale flag names.");
+    expect(requests[0].messages[0].content).toContain("## Established writer guidance");
+    expect(requests[0].messages[0].content).toContain("Vary sentence openings.");
     expect(first.promoted).toMatchObject([
       { id: "distal-backrefs", target: "review", status: "promoted" },
       { id: "modeling-first-lead", target: "product", status: "promoted" },
@@ -185,6 +188,25 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     const productGuide = await readFile(path.join(repoRoot, ".proser/PRODUCT.md"), "utf8");
     expect(productGuide).toContain("- **Lead with expressive modeling:** Open product overviews");
     await expect(readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Explicit writer directive routes to .proser/WRITER.md
+    const writerCapture = await observe([
+      {
+        kind: "add",
+        explicit: true,
+        entry: {
+          id: "connected-clause-flow",
+          title: "Connect short declarative beats",
+          rule: "Link adjacent sentences with clear cause-and-effect transitions rather than stacking fragments.",
+          target: "writer",
+        },
+      },
+    ]);
+    expect(writerCapture.promoted).toMatchObject([
+      { id: "connected-clause-flow", target: "writer", status: "promoted" },
+    ]);
+    const writerGuide = await readFile(path.join(repoRoot, ".proser/WRITER.md"), "utf8");
+    expect(writerGuide).toContain("- **Connect short declarative beats:** Link adjacent sentences");
 
     // Re-routing a promoted rule via explicit refine moves it from PRODUCT.md to REVIEW.md
     const rerouted = await observe([
@@ -791,6 +813,9 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(prompt).toContain("NEVER tell the editorial agent what action to take");
     expect(prompt).toContain("Whenever you add, refine, or reinforce a taste preference");
     expect(prompt).toContain("Distinguishing taste from document facts");
+    expect(prompt).toContain("TASTE.md");
+    expect(prompt).toContain("WRITER.md");
+    expect(prompt).toContain("would fit better in");
     expect(prompt).not.toContain("\u2014");
   });
 });

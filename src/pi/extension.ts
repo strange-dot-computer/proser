@@ -3305,7 +3305,7 @@ export function registerProserPiExtension(
     name: "manage_taste",
     label: "Manage Learned Taste",
     description:
-      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
+      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/WRITER.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
     parameters: {
       type: "object",
       properties: {
@@ -3320,8 +3320,8 @@ export function registerProserPiExtension(
         },
         target: {
           type: "string",
-          enum: ["taste", "review", "product", "global_taste", "exemplar"],
-          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
+          enum: ["taste", "writer", "review", "product", "global_taste", "exemplar"],
+          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
         },
         surface: {
           type: "string",
@@ -3527,7 +3527,7 @@ export function registerProserPiExtension(
 
           let writeResult;
           const repoGuideTarget: RepoGuidePromotionTarget | null =
-            promoteTarget === "review" || promoteTarget === "product" || promoteTarget === "taste"
+            promoteTarget === "writer" || promoteTarget === "review" || promoteTarget === "product" || promoteTarget === "taste"
               ? promoteTarget
               : null;
           if (promoteAsExemplar) {
@@ -3870,7 +3870,7 @@ export function registerProserPiExtension(
 
   pi.registerCommand("proser-taste", {
     description:
-      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|review|product|exemplar] [surface]|dismiss <id>])",
+      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|writer|review|product|exemplar] [surface]|dismiss <id>])",
     async handler(args, ctx) {
       const { repoRoot } = await resolveWorkspace(ctx);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -3899,7 +3899,7 @@ export function registerProserPiExtension(
         const [id, rawMode, surface] = args.filter((token) => token !== "--force");
         const mode = rawMode?.replace(/^--/, "").toLowerCase();
         const target =
-          mode === "exemplar" || mode === "review" || mode === "product" || mode === "taste" || mode === "global_taste"
+          mode === "exemplar" || mode === "writer" || mode === "review" || mode === "product" || mode === "taste" || mode === "global_taste"
             ? mode
             : undefined;
         const result = await manageTaste.execute("proser-taste", {
@@ -3914,7 +3914,7 @@ export function registerProserPiExtension(
         return;
       }
 
-      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|review|product|exemplar] [surface]|dismiss <id>]", "warning");
+      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
     },
   });
 

@@ -326,6 +326,18 @@ export async function resolveTasteGuide(
   });
 }
 
+export async function resolveWriterGuide(
+  repoRoot: string,
+  config: ProserConfig,
+  globalDir?: string,
+): Promise<string | null> {
+  return loadLayeredSlot({
+    repoRoot,
+    autoCandidates: guideDirs(repoRoot, globalDir).map((dir) => path.join(dir, "WRITER.md")),
+    explicitPaths: normalizeGuidePaths(config.guides?.writer),
+  });
+}
+
 export async function resolveReviewGuide(
   repoRoot: string,
   config: ProserConfig,
@@ -369,11 +381,7 @@ export async function resolveLayeredGuides(
       autoCandidates: autoNamed("PLANS.md"),
       explicitPaths: normalizeGuidePaths(config.guides?.plan),
     }),
-    loadLayeredSlot({
-      repoRoot,
-      autoCandidates: autoNamed("WRITER.md"),
-      explicitPaths: normalizeGuidePaths(config.guides?.writer),
-    }),
+    resolveWriterGuide(repoRoot, config, globalDir),
     resolveReviewGuide(repoRoot, config, globalDir),
     loadLayeredSlot({
       repoRoot,
