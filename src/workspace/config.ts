@@ -353,6 +353,23 @@ export async function resolveReviewGuide(
   });
 }
 
+export async function resolveSurfaceGuide(
+  repoRoot: string,
+  config: ProserConfig,
+  surface: DocSurface,
+  globalDir?: string,
+): Promise<string | null> {
+  const safeSurface = surface.replace(/[^a-zA-Z0-9_-]/g, "");
+  const autoCandidates = safeSurface
+    ? guideDirs(repoRoot, globalDir).map((dir) => path.join(dir, "surfaces", `${safeSurface}.md`))
+    : [];
+  return loadLayeredSlot({
+    repoRoot,
+    autoCandidates,
+    explicitPaths: normalizeGuidePaths(config.guides?.surfaces?.[surface]),
+  });
+}
+
 export async function resolveLayeredGuides(
   repoRoot: string,
   config: ProserConfig,
@@ -361,9 +378,7 @@ export async function resolveLayeredGuides(
 ): Promise<ResolvedLayeredGuides> {
   const globalDir = options?.globalDir;
   const dirs = guideDirs(repoRoot, globalDir);
-  const safeSurface = surface.replace(/[^a-zA-Z0-9_-]/g, "");
   const autoNamed = (fileName: string): string[] => dirs.map((dir) => path.join(dir, fileName));
-  const surfaceCandidates = safeSurface ? autoNamed(path.join("surfaces", `${safeSurface}.md`)) : [];
 
   const [product, taste, editorial, plan, writer, review, surfaceGuide] = await Promise.all([
     resolveProductGuide(repoRoot, config, globalDir),
@@ -383,11 +398,7 @@ export async function resolveLayeredGuides(
     }),
     resolveWriterGuide(repoRoot, config, globalDir),
     resolveReviewGuide(repoRoot, config, globalDir),
-    loadLayeredSlot({
-      repoRoot,
-      autoCandidates: surfaceCandidates,
-      explicitPaths: normalizeGuidePaths(config.guides?.surfaces?.[surface]),
-    }),
+    resolveSurfaceGuide(repoRoot, config, surface, globalDir),
   ]);
 
   return {

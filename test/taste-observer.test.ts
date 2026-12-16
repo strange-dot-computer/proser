@@ -227,6 +227,84 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(updatedProduct).not.toContain("Lead with expressive modeling");
   });
 
+  it("routes surface-scoped directives to surfaces/<surface>.md, feeds active surface guide and configured surfaces to the Coach, and re-routes cleanly", async () => {
+    await mkdir(path.join(repoRoot, ".proser", "surfaces"), { recursive: true });
+    await writeFile(
+      path.join(repoRoot, ".proser", "surfaces", "quickstart.md"),
+      "# quickstart surface guide\n\n- **Existing surface rule:** Start with a runnable command.\n",
+      "utf8",
+    );
+    const config = makeConfig();
+    config.docs = {
+      readme: { target: "README.md", surface: "readme" },
+      quickstart: { target: "docs/quickstart.md", surface: "quickstart" },
+      internal: { target: "docs/internal/overview.md", surface: "internal-docs" },
+    };
+    const requests: LlmRequest[] = [];
+    async function observe(mutations: unknown[]) {
+      return observeUserCritique({
+        repoRoot,
+        config,
+        surface: "quickstart",
+        docPath: "docs/quickstart.md",
+        userMessage: "Keep quickstart tone direct and skip deployment caveats.",
+        llm: {
+          async complete(request) {
+            requests.push(request);
+            return {
+              text: "",
+              stopReason: "toolUse",
+              toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations } }],
+            };
+          },
+        },
+      });
+    }
+
+    const first = await observe([
+      {
+        kind: "add",
+        explicit: true,
+        entry: {
+          id: "quickstart-happy-path",
+          title: "Stay on the happy path",
+          rule: "Defer production hardening caveats to linked deployment docs.",
+          target: "surface",
+          surfaces: ["quickstart"],
+        },
+      },
+    ]);
+
+    expect(requests[0].messages[0].content).toContain("Configured surfaces: internal-docs, quickstart, readme");
+    expect(requests[0].messages[0].content).toContain("## Established surface guide (quickstart)");
+    expect(requests[0].messages[0].content).toContain("Start with a runnable command.");
+    expect(first.promoted).toMatchObject([
+      { id: "quickstart-happy-path", target: "surface", surfaces: ["quickstart"], status: "promoted" },
+    ]);
+
+    const qsGuide = await readFile(path.join(repoRoot, ".proser/surfaces/quickstart.md"), "utf8");
+    expect(qsGuide).toContain("- **Stay on the happy path:** Defer production hardening caveats");
+    await expect(readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Re-routing from surfaces/quickstart.md to REVIEW.md moves the rule cleanly
+    const rerouted = await observe([
+      {
+        kind: "refine",
+        explicit: true,
+        id: "quickstart-happy-path",
+        target: "review",
+        rule: "Flag bolted-on hardening disclaimers across onboarding pages.",
+      },
+    ]);
+    expect(rerouted.promoted).toMatchObject([
+      { id: "quickstart-happy-path", target: "review", status: "promoted" },
+    ]);
+    expect(await readFile(path.join(repoRoot, ".proser/REVIEW.md"), "utf8"))
+      .toContain("- **Stay on the happy path:** Flag bolted-on hardening disclaimers");
+    expect(await readFile(path.join(repoRoot, ".proser/surfaces/quickstart.md"), "utf8"))
+      .not.toContain("Stay on the happy path");
+  });
+
   it("skips TasteObserver LLM calls on factual and logistics turns and fires on engage_coach and style IDE diffs", async () => {
     const config = makeConfig();
     const llmCalls: LlmRequest[] = [];
@@ -815,6 +893,7 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect(prompt).toContain("Distinguishing taste from document facts");
     expect(prompt).toContain("TASTE.md");
     expect(prompt).toContain("WRITER.md");
+    expect(prompt).toContain(".proser/surfaces/");
     expect(prompt).toContain("would fit better in");
     expect(prompt).not.toContain("\u2014");
   });

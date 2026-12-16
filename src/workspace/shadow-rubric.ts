@@ -70,6 +70,7 @@ export function applyShadowMutations(
           ...entry,
           ...(title ? { title } : {}),
           ...(mutation.target ? { target: mutation.target } : {}),
+          ...(mutation.surfaces ? { surfaces: mutation.surfaces } : {}),
           rule,
         });
         break;

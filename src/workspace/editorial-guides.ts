@@ -76,15 +76,34 @@ export function appendGuideBlock(existing: string | null, header: string, block:
   return `${current}${separator}${block}`;
 }
 
-const REPO_GUIDE_META: Record<RepoGuidePromotionTarget, { relativeFile: string; header: string }> = {
+const REPO_GUIDE_META: Record<Exclude<RepoGuidePromotionTarget, "surface">, { relativeFile: string; header: string }> = {
   taste: { relativeFile: "TASTE.md", header: "# Taste" },
   writer: { relativeFile: "WRITER.md", header: "# Writer" },
   review: { relativeFile: "REVIEW.md", header: "# Review" },
   product: { relativeFile: "PRODUCT.md", header: "# Product" },
 };
 
-export function getRepoGuideRelativeFile(target: RepoGuidePromotionTarget): string {
-  return REPO_GUIDE_META[target].relativeFile;
+export const SAFE_SURFACE_NAME = /^[a-z0-9][a-z0-9_-]*$/i;
+
+function resolveRepoGuideMeta(
+  target: RepoGuidePromotionTarget,
+  surface?: string,
+): { relativeFile: string; header: string } | null {
+  if (target === "surface") {
+    const clean = surface?.trim().toLowerCase() ?? "";
+    if (!clean || !SAFE_SURFACE_NAME.test(clean)) return null;
+    return {
+      relativeFile: `surfaces/${clean}.md`,
+      header: `# ${clean} surface guide`,
+    };
+  }
+  return REPO_GUIDE_META[target];
+}
+
+export function getRepoGuideRelativeFile(target: RepoGuidePromotionTarget, surface?: string): string {
+  const meta = resolveRepoGuideMeta(target, surface);
+  if (meta) return meta.relativeFile;
+  return "TASTE.md";
 }
 
 function removeGuideBlock(existing: string, block: string): string | null {
@@ -98,16 +117,21 @@ export async function writeRepoGuideRule(
   repoRoot: string,
   config: ProserConfig,
   target: RepoGuidePromotionTarget,
-  entry: { title: string; rule: string },
-  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget },
+  entry: { title: string; rule: string; surface?: string },
+  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget; surface?: string },
 ) {
-  const { relativeFile, header } = REPO_GUIDE_META[target];
+  const meta = resolveRepoGuideMeta(target, entry.surface);
+  if (!meta) {
+    return { ok: false as const, error: `Invalid surface guide name: "${entry.surface ?? ""}".` };
+  }
+  const { relativeFile, header } = meta;
   const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
   const block = formatTasteRule(entry.title, entry.rule);
   let content = appendGuideBlock(existing, header, block);
   const previousTarget = previous?.target ?? "taste";
+  const previousMeta = previous ? resolveRepoGuideMeta(previousTarget, previous.surface) : null;
 
-  if (previous && previousTarget === target) {
+  if (previous && previousMeta?.relativeFile === relativeFile) {
     const current = `\n${existing?.replace(/\r\n/g, "\n").trimEnd() ?? ""}\n`;
     const prior = `\n${formatTasteRule(previous.title, previous.rule)}\n`;
     if (!current.includes(prior)) {
@@ -118,8 +142,8 @@ export async function writeRepoGuideRule(
     return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
   }
 
-  if (previous && previousTarget !== target) {
-    const previousFile = REPO_GUIDE_META[previousTarget].relativeFile;
+  if (previous && previousMeta && previousMeta.relativeFile !== relativeFile) {
+    const previousFile = previousMeta.relativeFile;
     const previousExisting = await readTextIfExists(path.join(repoRoot, ".proser", previousFile));
     const cleanedPrevious = previousExisting !== null
       ? removeGuideBlock(previousExisting, formatTasteRule(previous.title, previous.rule))
@@ -140,7 +164,7 @@ export async function writeRepoTasteRule(
   repoRoot: string,
   config: ProserConfig,
   entry: { title: string; rule: string },
-  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget },
+  previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget; surface?: string },
 ) {
   return writeRepoGuideRule(repoRoot, config, "taste", entry, previous);
 }
