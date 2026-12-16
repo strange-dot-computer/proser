@@ -24,6 +24,18 @@ const FINDING_SCHEMA = {
   required: ["pillar", "category", "quote", "detail", "suggestion"],
 };
 
+const LINT_WARNING_SCHEMA = {
+  type: "object",
+  properties: {
+    rule: { type: "string", description: "Optional short rule name or [id] from REVIEW.md or Author preferences." },
+    section: { type: "string", description: "Optional H2 heading or __lead__." },
+    quote: { type: "string", description: "Exact verbatim substring from the draft." },
+    detail: { type: "string", description: "Specific phrasing suppression, terminology check, or LLM tic hit." },
+    suggestion: { type: "string", description: "Concrete positive replacement." },
+  },
+  required: ["quote", "detail", "suggestion"],
+};
+
 export const SUBMIT_VERDICTS_TOOL: LlmToolDefinition = {
   name: "submit_verdicts",
   description: "Submit all factual verification verdicts and end the verification turn.",
@@ -134,6 +146,12 @@ export const SUBMIT_EDITORIAL_REVIEW_TOOL: LlmToolDefinition = {
       pillars: PILLAR_SCORE_SCHEMA,
       summary: { type: "string", description: "1-2 sentence candid editorial verdict." },
       findings: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+      lintWarnings: {
+        type: "array",
+        maxItems: 5,
+        description: "Optional non-blocking review lints from REVIEW.md, Author preferences, or specific LLM tics, surfaced even when all 4 pillars pass (>= 3).",
+        items: LINT_WARNING_SCHEMA,
+      },
       preferenceSignals: {
         type: "array",
         description: "Optional list of [id]-tagged author preferences clearly met or violated by this draft.",
@@ -162,6 +180,12 @@ export const SUBMIT_PAIRWISE_REVIEW_TOOL: LlmToolDefinition = {
       scoresB: PILLAR_SCORE_SCHEMA,
       rationale: { type: "string", description: "2-3 sentences explaining the decisive difference for a first-time reader." },
       remainingDefects: { type: "array", maxItems: 3, items: FINDING_SCHEMA },
+      lintWarnings: {
+        type: "array",
+        maxItems: 5,
+        description: "Optional non-blocking review lints still present in the winning draft from REVIEW.md, Author preferences, or specific LLM tics.",
+        items: LINT_WARNING_SCHEMA,
+      },
       preferenceAttribution: {
         type: "array",
         description: "Optional list of [id]-tagged author preferences that noticeably favored Draft A or Draft B.",
@@ -275,6 +299,16 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
               enum: ["add", "refine", "reinforce", "note", "drop"],
             },
             explicit: { type: "boolean", description: "True for a direct, reusable author directive on add or refine." },
+            target: {
+              type: "string",
+              enum: ["taste", "writer", "review", "product", "surface"],
+              description: "Destination guide on refine: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or conditional checks), product (.proser/PRODUCT.md for product positioning and scope boundaries), or surface (.proser/surfaces/<surface>.md for rules specific to one document surface).",
+            },
+            surfaces: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional surface slug(s) for refine when scoping or re-routing a rule to .proser/surfaces/<surface>.md.",
+            },
             id: { type: "string", description: "Existing preference id for refine, reinforce, note, or drop." },
             title: { type: "string", description: "Optional updated short title for refine." },
             rule: { type: "string", description: "Refined plain-text craft rule for refine." },
@@ -287,6 +321,11 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
                 id: { type: "string" },
                 title: { type: "string" },
                 rule: { type: "string" },
+                target: {
+                  type: "string",
+                  enum: ["taste", "writer", "review", "product", "surface"],
+                  description: "Where this rule belongs: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or cross-doc checks), product (.proser/PRODUCT.md for product positioning and factual scope), or surface (.proser/surfaces/<surface>.md for craft specific to one document type; pair with surfaces).",
+                },
                 surfaces: { type: "array", items: { type: "string" } },
               },
               required: ["id", "title", "rule"],

@@ -19,6 +19,7 @@ import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import {
   classifyDraftSlop,
+  isQuoteGroundedInDoc,
   renderShadowRubricForReviewer,
   runEditorialCritic,
   runPairwiseReviewer,
@@ -73,6 +74,8 @@ import type {
   ProserConfig,
   ProserState,
   ReasoningEffort,
+  RepoGuidePromotionTarget,
+  ReviewerLintWarning,
   ReviewerPillarScores,
   RoleName,
   ShadowRubricEntry,
@@ -88,6 +91,7 @@ import {
   resolveCrossFamilyRoleConfig,
   resolveLayeredGuides,
   resolvePlanLintOptions,
+  resolveProductGuide,
   resolveRepoPath,
   resolveStaticScanOptions,
   resolveTasteGuide,
@@ -98,8 +102,9 @@ import {
 import {
   appendGuideBlock,
   formatTasteRule,
+  getRepoGuideRelativeFile,
   validateAndWriteProserGuide,
-  writeRepoTasteRule,
+  writeRepoGuideRule,
 } from "../workspace/editorial-guides.js";
 import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, withFileLock, writeFileAtomic } from "../workspace/fs.js";
 import {
@@ -1308,16 +1313,25 @@ export function registerProserPiExtension(
     }
     lastRecalibrationSuggestion = recalibrationSuggestion;
 
-    const savedTaste = promotedRules.size ? await resolveTasteGuide(repoRoot, config) : guides.taste;
+    const promotedTargets = new Set<RepoGuidePromotionTarget>(
+      [...promotedRules.values()].map((entry) => entry.target ?? "taste"),
+    );
+    const [savedProduct, savedTaste] = await Promise.all([
+      promotedTargets.has("product") ? resolveProductGuide(repoRoot, config) : Promise.resolve(guides.product),
+      promotedTargets.has("taste") ? resolveTasteGuide(repoRoot, config) : Promise.resolve(guides.taste),
+    ]);
     const guideSnapshot = {
-      "PRODUCT.md": guides.product, "TASTE.md": savedTaste,
+      "PRODUCT.md": savedProduct, "TASTE.md": savedTaste,
       "PLANS.md": guides.plan, "EDITORIAL.md": guides.editorial,
     };
     const notices = workspaceNotices.get(repoRoot) ?? new Set<string>();
     workspaceNotices.delete(repoRoot);
     if (previousGuides) {
       for (const [file, content] of Object.entries(guideSnapshot)) {
-        if (content !== previousGuides[file] && (file !== "TASTE.md" || !promotedRules.size)) {
+        const promotedToThisGuide =
+          (file === "TASTE.md" && promotedTargets.has("taste")) ||
+          (file === "PRODUCT.md" && promotedTargets.has("product"));
+        if (content !== previousGuides[file] && !promotedToThisGuide) {
           notices.add(`Editorial guide changed: ${file}. Check the current guide before relying on the session snapshot.`);
         }
       }
@@ -1326,8 +1340,17 @@ export function registerProserPiExtension(
     previousWorkspaceContext = workspaceContext;
     contextLines.push(...notices);
     if (promotedRules.size) {
-      whispers.push("Saved to .proser/TASTE.md:\n" + [...promotedRules.values()]
-        .map(({ title, rule }) => `- ${title}: ${rule}`).join("\n"));
+      const byFile = new Map<string, ShadowRubricEntry[]>();
+      for (const entry of promotedRules.values()) {
+        const file = `.proser/${getRepoGuideRelativeFile(entry.target ?? "taste", entry.surfaces?.[0])}`;
+        const list = byFile.get(file) ?? [];
+        list.push(entry);
+        byFile.set(file, list);
+      }
+      for (const [file, entries] of byFile.entries()) {
+        whispers.push(`Saved to ${file}:\n` + entries
+          .map(({ title, rule }) => `- ${title}: ${rule}`).join("\n"));
+      }
     }
 
     return {
@@ -2013,6 +2036,7 @@ export function registerProserPiExtension(
           pillars?: ReviewerPillarScores;
           summary?: string;
           findings?: EditorialCritiqueFinding[];
+          lintWarnings?: ReviewerLintWarning[];
           preferenceSignals?: Array<{ id: string; status: "met" | "violated" }>;
           eliminated?: boolean;
         }
@@ -2289,10 +2313,31 @@ export function registerProserPiExtension(
           cand.average = computeAvg(review.pillars);
           cand.summary = review.summary;
           cand.findings = review.findings;
+          if (review.lintWarnings?.length) {
+            cand.lintWarnings = review.lintWarnings;
+          }
           if (review.preferenceSignals?.length) {
             cand.preferenceSignals = review.preferenceSignals;
           }
           return review;
+        };
+
+        const mergeLintWarnings = (
+          primary?: readonly ReviewerLintWarning[],
+          secondary?: readonly ReviewerLintWarning[],
+        ): ReviewerLintWarning[] | undefined => {
+          const combined = [...(primary ?? []), ...(secondary ?? [])];
+          if (combined.length === 0) return undefined;
+          const seen = new Set<string>();
+          const deduped: ReviewerLintWarning[] = [];
+          for (const warning of combined) {
+            const key = warning.quote.trim().replace(/\s+/g, " ").toLowerCase();
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            deduped.push(warning);
+            if (deduped.length >= 5) break;
+          }
+          return deduped.length > 0 ? deduped : undefined;
         };
 
         if (ranked.length >= 3) {
@@ -2332,6 +2377,7 @@ export function registerProserPiExtension(
           if (review.winner === "B") {
             ranked = [topB, topA, ...ranked.slice(2)];
           }
+          ranked[0]!.lintWarnings = mergeLintWarnings(review.lintWarnings, ranked[0]!.lintWarnings);
           closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
           pairwiseRationale = review.rationale;
           repairFindings = review.remainingDefects;
@@ -2344,6 +2390,7 @@ export function registerProserPiExtension(
             runnerUpScores: ranked[1]!.pillars,
             rationale: review.rationale,
             remainingDefects: review.remainingDefects,
+            ...(review.lintWarnings?.length ? { lintWarnings: review.lintWarnings } : {}),
             ...(review.preferenceAttribution?.length
               ? {
                   preferenceAttribution: review.preferenceAttribution.map((item) => ({
@@ -2380,6 +2427,9 @@ export function registerProserPiExtension(
           // On tie, prefer the second (cold) candidate when A was history_iterative
           const aSelected = review.winner === "A";
           ranked = aSelected ? [candA, candB] : [candB, candA];
+          if (review.lintWarnings?.length) {
+            ranked[0]!.lintWarnings = mergeLintWarnings(review.lintWarnings, ranked[0]!.lintWarnings);
+          }
           closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
           pairwiseRationale = review.rationale;
           repairFindings = review.remainingDefects;
@@ -2392,6 +2442,7 @@ export function registerProserPiExtension(
             runnerUpScores: ranked[1]!.pillars,
             rationale: review.rationale,
             remainingDefects: review.remainingDefects,
+            ...(review.lintWarnings?.length ? { lintWarnings: review.lintWarnings } : {}),
             ...(review.preferenceAttribution?.length
               ? {
                   preferenceAttribution: review.preferenceAttribution.map((item) => ({
@@ -2417,6 +2468,7 @@ export function registerProserPiExtension(
             pillars: review.pillars,
             summary: review.summary,
             findings: review.findings,
+            ...(review.lintWarnings?.length ? { lintWarnings: review.lintWarnings } : {}),
             ...(review.preferenceSignals?.length ? { preferenceSignals: review.preferenceSignals } : {}),
             reviewerModel: reviewerModelLabel,
           };
@@ -2627,6 +2679,16 @@ export function registerProserPiExtension(
         }
         const appliedFindingsSet = new Set(repairAppliedFindings);
         const unresolvedDefects = repairFindings.filter((f) => !appliedFindingsSet.has(f));
+        const unresolvedQuoteKeys = new Set(
+          unresolvedDefects
+            .map((f) => f.quote?.trim().replace(/\s+/g, " ").toLowerCase())
+            .filter((q): q is string => Boolean(q)),
+        );
+        const survivingLintWarnings = (appliedCand.lintWarnings ?? []).filter((warning) => {
+          const quoteKey = warning.quote.trim().replace(/\s+/g, " ").toLowerCase();
+          if (unresolvedQuoteKeys.has(quoteKey)) return false;
+          return isQuoteGroundedInDoc(warning.quote, appliedCand.after);
+        });
         if (unresolvedDefects.length > 0) {
           headerLines.push(
             "Remaining review notes on applied draft:",
@@ -2636,6 +2698,27 @@ export function registerProserPiExtension(
                 f.quote ? `"${f.quote}"` : "",
                 f.detail,
                 f.suggestion ? `Suggestion: ${f.suggestion}` : "",
+              ].filter(Boolean);
+              return `- ${parts.join(" - ")}`;
+            }),
+          );
+        }
+        if (survivingLintWarnings.length > 0) {
+          headerLines.push(
+            "Reviewer lint warnings:",
+            ...survivingLintWarnings.map((w) => {
+              const tag = w.rule && w.section
+                ? `[${w.rule} | ${w.section}]`
+                : w.rule
+                  ? `[${w.rule}]`
+                  : w.section
+                    ? `[${w.section}]`
+                    : "";
+              const parts = [
+                tag,
+                `"${w.quote}"`,
+                w.detail,
+                `Suggestion: ${w.suggestion}`,
               ].filter(Boolean);
               return `- ${parts.join(" - ")}`;
             }),
@@ -2709,6 +2792,7 @@ export function registerProserPiExtension(
             ...(compareCommand ? { compareCommand } : {}),
             ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
             remainingDefects: unresolvedDefects,
+            ...(survivingLintWarnings.length > 0 ? { lintWarnings: survivingLintWarnings } : {}),
             turnCount: nextTurnCount,
             lintIssues: postScan.lintIssues,
             gaps: collectedGaps,
@@ -3142,7 +3226,7 @@ export function registerProserPiExtension(
     name: "manage_taste",
     label: "Manage Learned Taste",
     description:
-      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved preference into repo .proser/TASTE.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
+      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/surfaces/<surface>.md, .proser/WRITER.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
     parameters: {
       type: "object",
       properties: {
@@ -3157,12 +3241,12 @@ export function registerProserPiExtension(
         },
         target: {
           type: "string",
-          enum: ["taste", "global_taste", "exemplar"],
-          description: "Use taste for .proser/TASTE.md (default) or global_taste for ~/.proser/TASTE.md. Proser also loads $XDG_CONFIG_HOME/proser (default ~/.config/proser) and writes there if only that directory exists.",
+          enum: ["taste", "surface", "writer", "review", "product", "global_taste", "exemplar"],
+          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), surface (.proser/surfaces/<surface>.md for document-type craft), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
         },
         surface: {
           type: "string",
-          description: "Optional document surface when target is exemplar.",
+          description: "Optional document surface when target is surface or exemplar (defaults to the preference's recorded surface or focused doc's surface).",
         },
         generalize: {
           type: "boolean",
@@ -3198,8 +3282,12 @@ export function registerProserPiExtension(
         }
         const lines = ranked.map(({ entry, readyForPromotion }) => {
           const badge = readyForPromotion ? " [ready to propose]" : "";
+          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
+            ? `surface:${entry.surfaces[0]}`
+            : entry.target;
+          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
           const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
-          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount})${badge}: ${entry.title} - ${entry.rule}${notes}`;
+          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount})${targetBadge}${badge}: ${entry.title} - ${entry.rule}${notes}`;
         });
         return {
           content: [{ type: "text", text: `Candidate preferences (${ranked.length}):\n${lines.join("\n")}` }],
@@ -3264,7 +3352,9 @@ export function registerProserPiExtension(
         const targetEntry = checkPromotion(entries.find((entry) => entry.id === id));
         if ("content" in targetEntry) return targetEntry;
 
-        const promoteTarget = typeof params.target === "string" ? params.target.toLowerCase() : "taste";
+        const promoteTarget = typeof params.target === "string" && params.target.trim()
+          ? params.target.trim().toLowerCase()
+          : (targetEntry.target ?? "taste");
         const overrideTitle = typeof params.override_title === "string" && params.override_title.trim()
           ? params.override_title.trim()
           : undefined;
@@ -3292,12 +3382,13 @@ export function registerProserPiExtension(
             content: [
               {
                 type: "text",
-                text: `Proposed generalized wording for "${targetEntry.id}" (not yet committed):\n- **${finalTitle}:** ${finalRule}`,
+                text: `Proposed generalized wording for "${targetEntry.id}" (target=${promoteTarget}, not yet committed):\n- **${finalTitle}:** ${finalRule}`,
               },
             ],
             details: {
               status: "preview",
               id: targetEntry.id,
+              target: promoteTarget,
               title: finalTitle,
               rule: finalRule,
             },
@@ -3347,18 +3438,27 @@ export function registerProserPiExtension(
           }
 
           const promoteAsExemplar = promoteTarget === "exemplar";
+          const promoteAsSurface = promoteTarget === "surface";
           const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
           const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
           const surface = (explicitSurface || current.surfaces?.[0] || focusedSurface || "guide").trim();
 
-          if (promoteAsExemplar && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
+          if ((promoteAsExemplar || promoteAsSurface) && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
             return {
-              content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
+              content: [{ type: "text", text: `Invalid ${promoteAsSurface ? "surface guide" : "exemplar surface"} name: "${surface}".` }],
               details: { error: "invalid_surface", surface },
             };
           }
 
           let writeResult;
+          const repoGuideTarget: RepoGuidePromotionTarget | null =
+            promoteTarget === "surface" ||
+            promoteTarget === "writer" ||
+            promoteTarget === "review" ||
+            promoteTarget === "product" ||
+            promoteTarget === "taste"
+              ? promoteTarget
+              : null;
           if (promoteAsExemplar) {
             const relativeFile = `exemplars/${surface}.md`;
             const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
@@ -3366,7 +3466,12 @@ export function registerProserPiExtension(
             const content = appendGuideBlock(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
             writeResult = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
           } else {
-            writeResult = await writeRepoTasteRule(repoRoot, config, { title: finalTitle, rule: finalRule });
+            writeResult = await writeRepoGuideRule(
+              repoRoot,
+              config,
+              repoGuideTarget ?? "taste",
+              { title: finalTitle, rule: finalRule, ...(promoteAsSurface ? { surface } : {}) },
+            );
           }
           if (!writeResult.ok) {
             return {
@@ -3375,7 +3480,19 @@ export function registerProserPiExtension(
             };
           }
 
-          const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
+          const withTarget = repoGuideTarget
+            ? entries.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      target: repoGuideTarget,
+                      ...(promoteAsSurface
+                        ? { surfaces: item.surfaces?.length ? item.surfaces : [surface] }
+                        : {}),
+                    }
+                  : item)
+            : entries;
+          const { entries: nextEntries } = markShadowEntryPromoted(withTarget, id);
           await save(nextEntries);
           return {
             content: [
@@ -3384,7 +3501,7 @@ export function registerProserPiExtension(
                 text: `Committed "${targetEntry.id}" (${finalTitle}) to ${writeResult.absolutePath}.`,
               },
             ],
-            details: { status: "promoted", id: targetEntry.id, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
+            details: { status: "promoted", id: targetEntry.id, target: promoteTarget, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
           };
         });
       }
@@ -3691,7 +3808,7 @@ export function registerProserPiExtension(
 
   pi.registerCommand("proser-taste", {
     description:
-      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>])",
+      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>])",
     async handler(args, ctx) {
       const { repoRoot } = await resolveWorkspace(ctx);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -3707,8 +3824,12 @@ export function registerProserPiExtension(
         const lines = ranked.map(({ entry, readyForPromotion }) => {
           const pct = Math.round(entry.confidence * 100);
           const badge = readyForPromotion ? " [ready to promote]" : "";
+          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
+            ? `surface:${entry.surfaces[0]}`
+            : entry.target;
+          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
           const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
-          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${badge}: ${entry.title} -> ${entry.rule}${notes}`;
+          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${targetBadge}${badge}: ${entry.title} -> ${entry.rule}${notes}`;
         });
         ctx.ui?.notify?.(`Learned editorial preferences (${ranked.length}):\n${lines.join("\n")}`, "info");
         return;
@@ -3716,11 +3837,22 @@ export function registerProserPiExtension(
 
       if (action === "promote" || action === "dismiss") {
         const args = tokens.slice(1);
-        const [id, mode, surface] = args.filter((token) => token !== "--force");
+        const [id, rawMode, surface] = args.filter((token) => token !== "--force");
+        const mode = rawMode?.replace(/^--/, "").toLowerCase();
+        const target =
+          mode === "exemplar" ||
+          mode === "surface" ||
+          mode === "writer" ||
+          mode === "review" ||
+          mode === "product" ||
+          mode === "taste" ||
+          mode === "global_taste"
+            ? mode
+            : undefined;
         const result = await manageTaste.execute("proser-taste", {
           action,
           id,
-          target: mode === "exemplar" || mode === "--exemplar" ? "exemplar" : "taste",
+          ...(target ? { target } : {}),
           surface,
           force: args.includes("--force"),
         }, ctx.signal, undefined, ctx);
@@ -3729,7 +3861,7 @@ export function registerProserPiExtension(
         return;
       }
 
-      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [exemplar|taste] [surface]|dismiss <id>]", "warning");
+      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
     },
   });
 

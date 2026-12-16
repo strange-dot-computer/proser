@@ -66,7 +66,13 @@ export function applyShadowMutations(
         const rule = mutation.rule.trim();
         const title = mutation.title?.trim();
         if (!rule) break;
-        recordEvidence({ ...entry, ...(title ? { title } : {}), rule });
+        recordEvidence({
+          ...entry,
+          ...(title ? { title } : {}),
+          ...(mutation.target ? { target: mutation.target } : {}),
+          ...(mutation.surfaces ? { surfaces: mutation.surfaces } : {}),
+          rule,
+        });
         break;
       }
       case "note": {
