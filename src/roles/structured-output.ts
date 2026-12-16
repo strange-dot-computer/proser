@@ -301,8 +301,13 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
             explicit: { type: "boolean", description: "True for a direct, reusable author directive on add or refine." },
             target: {
               type: "string",
-              enum: ["taste", "writer", "review", "product"],
-              description: "Destination guide on refine: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or conditional checks), or product (.proser/PRODUCT.md for product positioning and scope boundaries).",
+              enum: ["taste", "writer", "review", "product", "surface"],
+              description: "Destination guide on refine: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or conditional checks), product (.proser/PRODUCT.md for product positioning and scope boundaries), or surface (.proser/surfaces/<surface>.md for rules specific to one document surface).",
+            },
+            surfaces: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional surface slug(s) for refine when scoping or re-routing a rule to .proser/surfaces/<surface>.md.",
             },
             id: { type: "string", description: "Existing preference id for refine, reinforce, note, or drop." },
             title: { type: "string", description: "Optional updated short title for refine." },
@@ -318,8 +323,8 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
                 rule: { type: "string" },
                 target: {
                   type: "string",
-                  enum: ["taste", "writer", "review", "product"],
-                  description: "Where this rule belongs: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or surface-scoped checks), or product (.proser/PRODUCT.md for product positioning and factual scope).",
+                  enum: ["taste", "writer", "review", "product", "surface"],
+                  description: "Where this rule belongs: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, suppressions, or cross-doc checks), product (.proser/PRODUCT.md for product positioning and factual scope), or surface (.proser/surfaces/<surface>.md for craft specific to one document type; pair with surfaces).",
                 },
                 surfaces: { type: "array", items: { type: "string" } },
               },

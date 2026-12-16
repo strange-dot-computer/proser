@@ -506,7 +506,7 @@ export interface ReviseResult {
   suggestedGuidance: SuggestedGuidance[];
 }
 
-export type RepoGuidePromotionTarget = "taste" | "writer" | "review" | "product";
+export type RepoGuidePromotionTarget = "taste" | "writer" | "review" | "product" | "surface";
 
 export interface ShadowRubricEntry {
   id: string;
@@ -530,7 +530,7 @@ export type ShadowRubricMutation =
       explicit?: boolean;
       entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "notes">;
     }
-  | { kind: "refine"; id: string; rule: string; title?: string; target?: RepoGuidePromotionTarget; explicit?: boolean }
+  | { kind: "refine"; id: string; rule: string; title?: string; target?: RepoGuidePromotionTarget; surfaces?: string[]; explicit?: boolean }
   | { kind: "reinforce"; id: string }
   | { kind: "note"; id: string; note: string }
   | { kind: "drop"; id: string; reason?: string };

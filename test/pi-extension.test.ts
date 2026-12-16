@@ -2588,6 +2588,18 @@ describe("Proser interactive Pi extension", () => {
         confidence: 2 / 3,
         updatedAt: "2026-12-15T00:00:00.000Z",
       },
+      {
+        id: "readme-early-proof",
+        title: "Show runnable proof early",
+        rule: "Put a minimal runnable command in the first two screens.",
+        target: "surface",
+        surfaces: ["readme"],
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
     ]);
 
     const fakeLlm: LlmClient = {
@@ -2600,16 +2612,29 @@ describe("Proser interactive Pi extension", () => {
               id: "align-review",
               name: "submit_alignment",
               arguments: {
-                mutations: [{
-                  kind: "add",
-                  explicit: true,
-                  entry: {
-                    id: "no-license-lead",
-                    title: "Keep license out of leading adjectives",
-                    rule: "Flag leading adjectives like 'Apache 2.0-licensed' in opening sentences.",
-                    target: "review",
+                mutations: [
+                  {
+                    kind: "add",
+                    explicit: true,
+                    entry: {
+                      id: "no-license-lead",
+                      title: "Keep license out of leading adjectives",
+                      rule: "Flag leading adjectives like 'Apache 2.0-licensed' in opening sentences.",
+                      target: "review",
+                    },
                   },
-                }],
+                  {
+                    kind: "add",
+                    explicit: true,
+                    entry: {
+                      id: "quickstart-no-prereq-banner",
+                      title: "Skip prerequisite banners",
+                      rule: "Start directly with the first command instead of a prerequisites box.",
+                      target: "surface",
+                      surfaces: ["quickstart"],
+                    },
+                  },
+                ],
               },
             }],
           };
@@ -2622,14 +2647,16 @@ describe("Proser interactive Pi extension", () => {
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: fakeLlm });
     const ctx = h.makeCtx(repo);
 
-    // Explicit review promotion reports .proser/REVIEW.md rather than .proser/TASTE.md
+    // Explicit review and surface promotions report their actual destination files rather than .proser/TASTE.md
     const start = await h.handlers.get("before_agent_start")![0](
-      { prompt: "Never lead opening sentences with 'Apache 2.0-licensed' as an adjective." },
+      { prompt: "Never lead opening sentences with 'Apache 2.0-licensed' as an adjective, and skip prerequisite banners on quickstarts." },
       ctx,
     );
     expect(start.message?.content).toContain("Saved to .proser/REVIEW.md:");
+    expect(start.message?.content).toContain("Saved to .proser/surfaces/quickstart.md:");
     expect(start.message?.content).not.toContain("Saved to .proser/TASTE.md:");
     expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep license out of leading adjectives");
+    expect(await readFile(path.join(repo, ".proser/surfaces/quickstart.md"), "utf8")).toContain("Skip prerequisite banners");
 
     // manage_taste promote omits target -> honors entry.target ("review")
     const promotedReview = await h.tools.get("manage_taste").execute(
@@ -2654,6 +2681,18 @@ describe("Proser interactive Pi extension", () => {
     expect(promotedWriter.details.status).toBe("promoted");
     expect(promotedWriter.details.path).toBe(path.join(repo, ".proser", "WRITER.md"));
     expect(await readFile(path.join(repo, ".proser/WRITER.md"), "utf8")).toContain("Connect short declarative beats");
+
+    // manage_taste promote omits target -> honors entry.target ("surface") and entry.surfaces[0]
+    const promotedSurface = await h.tools.get("manage_taste").execute(
+      "mt-surface",
+      { action: "promote", id: "readme-early-proof" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promotedSurface.details.status).toBe("promoted");
+    expect(promotedSurface.details.path).toBe(path.join(repo, ".proser", "surfaces", "readme.md"));
+    expect(await readFile(path.join(repo, ".proser/surfaces/readme.md"), "utf8")).toContain("Show runnable proof early");
 
     // /proser-taste promote accepts explicit product target (and also defaults from entry.target)
     await h.commands.get("proser-taste").handler("promote dialect-scope product", ctx);

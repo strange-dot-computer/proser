@@ -1342,7 +1342,7 @@ export function registerProserPiExtension(
     if (promotedRules.size) {
       const byFile = new Map<string, ShadowRubricEntry[]>();
       for (const entry of promotedRules.values()) {
-        const file = `.proser/${getRepoGuideRelativeFile(entry.target ?? "taste")}`;
+        const file = `.proser/${getRepoGuideRelativeFile(entry.target ?? "taste", entry.surfaces?.[0])}`;
         const list = byFile.get(file) ?? [];
         list.push(entry);
         byFile.set(file, list);
@@ -3226,7 +3226,7 @@ export function registerProserPiExtension(
     name: "manage_taste",
     label: "Manage Learned Taste",
     description:
-      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/WRITER.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
+      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/surfaces/<surface>.md, .proser/WRITER.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
     parameters: {
       type: "object",
       properties: {
@@ -3241,12 +3241,12 @@ export function registerProserPiExtension(
         },
         target: {
           type: "string",
-          enum: ["taste", "writer", "review", "product", "global_taste", "exemplar"],
-          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
+          enum: ["taste", "surface", "writer", "review", "product", "global_taste", "exemplar"],
+          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), surface (.proser/surfaces/<surface>.md for document-type craft), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
         },
         surface: {
           type: "string",
-          description: "Optional document surface when target is exemplar.",
+          description: "Optional document surface when target is surface or exemplar (defaults to the preference's recorded surface or focused doc's surface).",
         },
         generalize: {
           type: "boolean",
@@ -3282,7 +3282,10 @@ export function registerProserPiExtension(
         }
         const lines = ranked.map(({ entry, readyForPromotion }) => {
           const badge = readyForPromotion ? " [ready to propose]" : "";
-          const targetBadge = entry.target ? ` [target=${entry.target}]` : "";
+          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
+            ? `surface:${entry.surfaces[0]}`
+            : entry.target;
+          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
           const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
           return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount})${targetBadge}${badge}: ${entry.title} - ${entry.rule}${notes}`;
         });
@@ -3435,20 +3438,25 @@ export function registerProserPiExtension(
           }
 
           const promoteAsExemplar = promoteTarget === "exemplar";
+          const promoteAsSurface = promoteTarget === "surface";
           const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
           const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
           const surface = (explicitSurface || current.surfaces?.[0] || focusedSurface || "guide").trim();
 
-          if (promoteAsExemplar && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
+          if ((promoteAsExemplar || promoteAsSurface) && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
             return {
-              content: [{ type: "text", text: `Invalid exemplar surface name: "${surface}".` }],
+              content: [{ type: "text", text: `Invalid ${promoteAsSurface ? "surface guide" : "exemplar surface"} name: "${surface}".` }],
               details: { error: "invalid_surface", surface },
             };
           }
 
           let writeResult;
           const repoGuideTarget: RepoGuidePromotionTarget | null =
-            promoteTarget === "writer" || promoteTarget === "review" || promoteTarget === "product" || promoteTarget === "taste"
+            promoteTarget === "surface" ||
+            promoteTarget === "writer" ||
+            promoteTarget === "review" ||
+            promoteTarget === "product" ||
+            promoteTarget === "taste"
               ? promoteTarget
               : null;
           if (promoteAsExemplar) {
@@ -3462,7 +3470,7 @@ export function registerProserPiExtension(
               repoRoot,
               config,
               repoGuideTarget ?? "taste",
-              { title: finalTitle, rule: finalRule },
+              { title: finalTitle, rule: finalRule, ...(promoteAsSurface ? { surface } : {}) },
             );
           }
           if (!writeResult.ok) {
@@ -3473,7 +3481,16 @@ export function registerProserPiExtension(
           }
 
           const withTarget = repoGuideTarget
-            ? entries.map((item) => (item.id === id ? { ...item, target: repoGuideTarget } : item))
+            ? entries.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      target: repoGuideTarget,
+                      ...(promoteAsSurface
+                        ? { surfaces: item.surfaces?.length ? item.surfaces : [surface] }
+                        : {}),
+                    }
+                  : item)
             : entries;
           const { entries: nextEntries } = markShadowEntryPromoted(withTarget, id);
           await save(nextEntries);
@@ -3791,7 +3808,7 @@ export function registerProserPiExtension(
 
   pi.registerCommand("proser-taste", {
     description:
-      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|writer|review|product|exemplar] [surface]|dismiss <id>])",
+      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>])",
     async handler(args, ctx) {
       const { repoRoot } = await resolveWorkspace(ctx);
       const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -3807,7 +3824,10 @@ export function registerProserPiExtension(
         const lines = ranked.map(({ entry, readyForPromotion }) => {
           const pct = Math.round(entry.confidence * 100);
           const badge = readyForPromotion ? " [ready to promote]" : "";
-          const targetBadge = entry.target ? ` [target=${entry.target}]` : "";
+          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
+            ? `surface:${entry.surfaces[0]}`
+            : entry.target;
+          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
           const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
           return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${targetBadge}${badge}: ${entry.title} -> ${entry.rule}${notes}`;
         });
@@ -3820,7 +3840,13 @@ export function registerProserPiExtension(
         const [id, rawMode, surface] = args.filter((token) => token !== "--force");
         const mode = rawMode?.replace(/^--/, "").toLowerCase();
         const target =
-          mode === "exemplar" || mode === "writer" || mode === "review" || mode === "product" || mode === "taste" || mode === "global_taste"
+          mode === "exemplar" ||
+          mode === "surface" ||
+          mode === "writer" ||
+          mode === "review" ||
+          mode === "product" ||
+          mode === "taste" ||
+          mode === "global_taste"
             ? mode
             : undefined;
         const result = await manageTaste.execute("proser-taste", {
@@ -3835,7 +3861,7 @@ export function registerProserPiExtension(
         return;
       }
 
-      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
+      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
     },
   });
 
