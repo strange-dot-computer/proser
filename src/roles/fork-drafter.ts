@@ -1,12 +1,11 @@
+import path from "node:path";
 import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-works/pi-ai";
 import type { PiClassifierResultLike } from "../pi/intent-guard.js";
-import { isLeadSection, spliceSection } from "../markdown/sections.js";
-import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
+import { extractSectionContext, extractSpanContext, extractBlockContext, spliceBlock, isLeadSection, spliceSection, spliceSpan } from "../markdown/sections.js";
+import type { DocConfig, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
 import { createDefaultConfig, resolveProductGuide } from "../workspace/config.js";
-import { createSimpleDiff } from "../workspace/fs.js";
+import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
 import { parseWriterOutput } from "./writer.js";
-
-export const DRAFT_STRATEGIES = ["fork_only", "fork_and_fresh", "fresh_only"] as const;
 
 export type DraftClassifier = (
   state: Record<string, unknown>,
@@ -15,36 +14,6 @@ export type DraftClassifier = (
 
 export function isFlagshipSurface(surface: string): boolean {
   return ["landing", "readme", "start-here"].includes(surface);
-}
-
-export async function routeDraftStrategy(input: {
-  lifecycle: WriterLifecycleMode;
-  surface: string;
-  targetSection?: string;
-  latestUserTurn: string;
-  writerTurnCount: number;
-  consecutiveTonalRevisions: number;
-}, classify?: DraftClassifier): Promise<DraftDispatchStrategy> {
-  if (input.consecutiveTonalRevisions >= 2) return "fresh_only";
-
-  const flagshipLead = isLeadSection(input.targetSection ?? "") && isFlagshipSurface(input.surface);
-  const structural = /\b(structural|restructur\w*|rethink|reorganiz\w*)\b/i.test(input.latestUserTurn);
-  if (input.lifecycle === "fresh_doc" || flagshipLead || structural) return "fork_and_fresh";
-
-  const result = await classify?.(input, {
-    strategy: {
-      type: "choice",
-      instructions: "Select the drafting strategy for this editorial revision.",
-      criteria: {
-        fork_only: "Surgical polish with a stable direction.",
-        fork_and_fresh: "Structural rethink or first full draft.",
-        fresh_only: "Repeated reversals in tone or voice call for a fresh start.",
-      },
-    },
-  });
-  const choice = result?.strategy?.type === "choice" ? result.strategy.choice : undefined;
-  return DRAFT_STRATEGIES.find((strategy) => strategy === choice) ??
-    (input.lifecycle === "continue" && input.writerTurnCount > 0 ? "fork_only" : "fresh_only");
 }
 
 export async function draftsCollapsed(
@@ -85,11 +54,13 @@ export async function runForkDrafter(params: ForkTransport & {
   docConfig: DocConfig;
   targetSection?: string;
   direction: string;
+  targetSpan?: string;
+  targetBlock?: string;
   mode?: ForkDraftMode;
 }): Promise<ReturnType<typeof parseWriterOutput>> {
   const product = await resolveProductGuide(params.repoRoot, params.config ?? createDefaultConfig());
-  const target = params.targetSection
-    ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the H2 section "${params.targetSection}"`
+  const target = (params.targetBlock || params.targetSpan) ? "the exact target passage" : params.targetSection
+    ? isLeadSection(params.targetSection) ? "the opening through the first H2" : `the section "${params.targetSection}"`
     : "the full document";
   const modeGuidance =
     params.mode === "faithful"
@@ -97,9 +68,14 @@ export async function runForkDrafter(params: ForkTransport & {
       : params.mode === "challenge"
         ? "The direction below contains proposed draft wording. Treat it as a baseline to beat: keep the intended meaning and locked facts, but write a stronger, tighter alternative with better cadence or house-voice alignment instead of echoing the proposed phrasing."
         : undefined;
+  const current = params.targetBlock || params.targetSpan || params.targetSection ? await readTextIfExists(path.resolve(params.repoRoot, params.docConfig.target)) ?? "" : "";
+  const spanContext = params.targetBlock ? extractBlockContext(current, params.targetBlock) : params.targetSpan ? extractSpanContext(current, params.targetSpan) : undefined;
+  const sectionContext = params.targetSection ? extractSectionContext(current, params.targetSection) : undefined;
   const content = [
     `Draft ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Tools are disabled for this drafting pass: ignore any earlier instruction to delegate drafting and output only the finished Markdown document.`,
     modeGuidance,
+    ...(spanContext ? ["Frozen preceding context:", spanContext.before, "Target passage:", spanContext.target, "Frozen following context:", spanContext.after, "Output only the replacement passage."] : []),
+    ...(sectionContext ? ["Frozen preceding context:", sectionContext.before, "Current document:", current, "Frozen following context:", sectionContext.after, "Output only the replacement section."] : []),
     params.direction.trim(),
     ...(product ? ["## Product context", product] : []),
   ].filter(Boolean).join("\n\n");
@@ -135,6 +111,6 @@ export async function runForkDrafter(params: ForkTransport & {
   return draft;
 }
 
-export function assembleForkDraft(before: string, markdown: string, targetSection?: string): string {
-  return targetSection ? spliceSection(before, targetSection, markdown) : `${markdown}\n`;
+export function assembleForkDraft(before: string, markdown: string, targetSection?: string, targetSpan?: string, targetBlock?: string): string {
+  return targetBlock ? spliceBlock(before, targetBlock, markdown) : targetSpan ? spliceSpan(before, targetSpan, markdown) : targetSection ? spliceSection(before, targetSection, markdown) : `${markdown}\n`;
 }

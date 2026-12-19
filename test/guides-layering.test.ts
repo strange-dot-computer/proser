@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { runZeroContextMultiDraft, runZeroContextWriter } from "../src/roles/writer.js";
+import { runIndependentDraft, runZeroContextWriter } from "../src/roles/writer.js";
 import { runForkDrafter } from "../src/roles/fork-drafter.js";
 import type { LlmRequest } from "../src/types.js";
 import { createDefaultConfig, resolveLayeredGuides } from "../src/workspace/config.js";
@@ -102,7 +102,7 @@ describe("resolveLayeredGuides", () => {
       },
     };
     await runZeroContextWriter({ repoRoot, config, docConfig, docSlug: "readme", llm, dryRun: true });
-    await runZeroContextMultiDraft({ repoRoot, config, docConfig, llm, count: 2 });
+    await runIndependentDraft({ repoRoot, config, docConfig, llm, blindToCurrentDoc: true });
     await runForkDrafter({
       repoRoot, config, docConfig, direction: "Start with the reader's job.", messages: [],
       async complete(messages) {

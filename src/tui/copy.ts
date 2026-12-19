@@ -39,7 +39,7 @@ export const COMPARE_REVIEW_COPY = {
   cancel: "[ Cancel Esc ]",
   delete: "[×]",
   tie: "Tie",
-  verdictRequired: "Choose A, B, or Tie.",
+  verdictRequired: "Choose A, B, or No winner (or add feedback/annotations).",
   submitting: "Submitting review…",
   composerHints: "Shift+↵ New line · ↵ Save · Esc Back",
   ideHints: "Tab Controls · Ctrl+Enter Submit · Esc Shortcuts · Click/drag lines to annotate",
@@ -57,7 +57,7 @@ export function formatAnnotationPassage(option: "A" | "B", start: number, end: n
 }
 
 export function formatVerdictRadio(verdict: HumanReviewVerdict, selected: boolean): string {
-  return `(${selected ? "●" : " "}) ${verdict === "tie" ? COMPARE_REVIEW_COPY.tie : verdict}`;
+  return `(${selected ? "●" : " "}) ${verdict === "tie" ? COMPARE_REVIEW_COPY.tie : verdict === "none" ? "No winner" : verdict}`;
 }
 
 export const COMPARE_REVEAL_COPY = {
@@ -70,6 +70,7 @@ export const COMPARE_REVEAL_COPY = {
   winnerTag: "Your pick",
   judgePickTag: "Judge pick",
   tiePick: "Your pick: Tie",
+  nonePick: "Your pick: No winner",
   noJudgePick: "No judge pick recorded",
   savedPrefix: "Review saved",
   savedNoDiskSuffix: " (no files modified).",

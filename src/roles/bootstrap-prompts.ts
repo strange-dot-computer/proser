@@ -3,7 +3,9 @@ export interface BootstrapPromptOptions {
   existingGuides?: Partial<Record<"product" | "plans" | "editorial" | "taste", string>>;
 }
 
-const PRODUCT_GUIDE_SPEC = `### \`.proser/PRODUCT.md\` (Product identity and reader bar)
+const PRODUCT_GUIDE_SPEC = `Record schematic domain facts and terminology rules. Avoid pre-written pitch prose and mandatory section inventories.
+
+### \`.proser/PRODUCT.md\` (Product identity and reader bar)
 Synthesize what every documentation thread needs to know without the author re-teaching it:
 - **Product wedge:** What the product actually does, the concrete problem it solves, and how it differs from obvious alternatives.
 - **Target reader bar:** Who reads these docs, what engineering knowledge they already bring, and what does not need basic explanation.
@@ -17,7 +19,9 @@ Inspect whether the repository already maintains internal briefs, specs, content
 - If no in-repo brief convention exists, define a lightweight, optional brief convention: short bullets separating settled invariants (\`## Locked invariants\`) from the current framing and section arc (\`## Active angle\`).
 - Keep plans optional and freeform; never prescribe a rigid mandatory template or negative-constraint feedback logs.`;
 
-const EDITORIAL_AND_TASTE_SPEC = `### \`.proser/EDITORIAL.md\` and \`.proser/TASTE.md\` (Cross-doc craft patterns)
+const EDITORIAL_AND_TASTE_SPEC = `Record schematic cross-document boundaries and craft rules. Avoid pre-written pitch prose and mandatory section inventories.
+
+### \`.proser/EDITORIAL.md\` and \`.proser/TASTE.md\` (Cross-doc craft patterns)
 Compare **multiple** existing docs across different surfaces (such as README, conceptual guides, quickstarts, and site navigation) rather than generalizing from a single page:
 - **\`.proser/EDITORIAL.md\`** (editorial judgment for this repo): Document how pages divide responsibility across the docs site, how topics hand off via links, what belongs at high altitude vs. deep reference, and which local terminology or framing traps to watch for.
 - **\`.proser/TASTE.md\`** (distilled voice and prose craft): Extract *why* the strongest existing docs work in their own context: audience calibration, proof-before-prose rhythm, sentence cadence, heading discipline, and terminology precision.

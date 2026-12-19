@@ -7,6 +7,8 @@ export interface ComparableRun {
   runDir: string;
   target: string;
   section: string | null;
+  span?: string | null;
+  block?: string | null;
   timestamp: string;
   ranked: HumanReviewCandidate[];
   judgeWinnerRank: number | null;
@@ -69,6 +71,8 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
   const data = JSON.parse(raw) as {
     target?: string;
     section?: string | null;
+    span?: string | null;
+    block?: string | null;
     timestamp?: string;
     ranked?: HumanReviewCandidate[];
     pairwise?: { winner?: string } | null;
@@ -86,6 +90,8 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
     runDir,
     target: data.target,
     section: data.section ?? null,
+    span: data.span ?? null,
+    block: data.block ?? null,
     timestamp: data.timestamp ?? "",
     ranked,
     judgeWinnerRank: data.pairwise?.winner === "tie" ? null : ranked[0].rank,
@@ -197,16 +203,29 @@ export function pendingReviewRounds(review: HumanReviewRecord) {
     .filter(({ round }) => !round.ingestedAt);
 }
 
-export function describeReviewRound(round: HumanReviewRecord | HumanReviewRound): string {
+export function describeReviewRound(round: HumanReviewRecord | HumanReviewRound, candidateDrafts?: Partial<Record<"A" | "B" | "C", string | null>>): string {
   const mapping: HumanReviewRecord["blindMapping"] = round.blindMapping;
   const winner = round.winner === "tie" || round.winner === "blend" || round.winner === "none"
     ? undefined : mapping[round.winner];
   const others = Object.values(round.blindMapping).filter((candidate) => candidate.rank !== winner?.rank);
   const verdict = winner && others.length
     ? `Candidate ${winner.rank} beat ${others.map(({ rank }) => `Candidate ${rank}`).join(" and ")}`
-    : round.winner === "tie" ? "Tie" : round.winner;
+    : round.winner === "tie" ? "Tie" : round.winner === "none" ? "No overall winner selected (neither full candidate endorsed; synthesize from feedback and annotations)" : round.winner;
   return [
     `Verdict: ${verdict}`,
+    "Review scope (non-exhaustive):",
+    ...Object.keys(mapping).map((letter) => {
+      const annotations = (round.annotations ?? []).filter((a) => a.option === letter);
+      const ranges = annotations.map((a) => `${a.startLine}-${a.endLine}`).join(", ") || "none";
+      const draft = candidateDrafts?.[letter as "A" | "B" | "C"];
+      if (draft == null) return `Option ${letter} annotated lines: ${ranges}`;
+      const lines = draft.split(/\r?\n/);
+      const sections = lines.flatMap ( (line, index) => /^##\s+/.test(line) ? [{ title: line.replace(/^##\s+/, ""), start: index + 1 }] : [] );
+      const annotated = sections.filter((section, index) => annotations.some((a) => a.endLine >= section.start && a.startLine < (sections[index + 1]?.start ?? Infinity)));
+      const untouched = sections.filter((section) => !annotated.includes(section));
+      return `Option ${letter} annotated lines: ${ranges}; annotated H2 sections: ${annotated.map((x) => x.title).join(", ") || "none"}; unannotated H2 sections: ${untouched.map((x) => x.title).join(", ") || "none"}`;
+    }),
+    "Human review comments are non-exhaustive; silence on unannotated lines or later sections is not approval.",
     ...Object.entries(round.blindMapping).map(([letter, candidate]) => `Option ${letter}: Candidate ${candidate.rank}`),
     ...(round.feedback ? ["Author feedback (verbatim):", round.feedback] : []),
     ...(round.annotations?.length ? ["Annotations", ...round.annotations.map((annotation) =>
@@ -249,7 +268,7 @@ export async function saveHumanReviewRound(params: {
   followUp?: boolean;
 }): Promise<HumanReviewRecord> {
   const { repoRoot, winner, feedback } = params;
-  if (winner !== "A" && winner !== "B" && winner !== "tie") throw new Error("Choose A, B, or Tie.");
+  if (winner !== "A" && winner !== "B" && winner !== "tie" && winner !== "none") throw new Error("Choose A, B, or No winner.");
   const run = await loadComparableRun(repoRoot, params.runDir);
   if (!run) throw new Error("The run has fewer than two available candidates.");
   const { runDir } = run;
@@ -279,16 +298,16 @@ export async function saveHumanReviewRound(params: {
       return { ...annotation, quote: reviewExcerpt(draft, annotation.startLine, annotation.endLine) };
     });
     const judgeWinnerRank = params.followUp ? Math.min(a.rank, b.rank) : run.judgeWinnerRank;
-    const winningCandidateRank = winner === "tie" ? null : blindMapping[winner].rank;
+    const winningCandidateRank = winner === "tie" || winner === "none" ? null : blindMapping[winner].rank;
     const round: HumanReviewRound = {
       winner, blindMapping, winningCandidateRank, judgeWinnerRank, feedback,
       reviewedAt: new Date().toISOString(),
-      agreedWithJudge: winningCandidateRank === judgeWinnerRank,
+      agreedWithJudge: winner === "none" ? null : winningCandidateRank === judgeWinnerRank,
       ...(annotations.length ? { annotations } : {}),
     };
     const record: HumanReviewRecord = previous
       ? { ...previous, followUpRounds: [round] }
-      : { ...round, runDir, target: run.target, section: run.section, appliedToDoc: false };
+      : { ...round, runDir, target: run.target, section: run.section, span: run.span ?? null, block: run.block ?? null, appliedToDoc: false };
     await saveHumanReview(repoRoot, record);
     return record;
   }, 5_000);

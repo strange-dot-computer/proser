@@ -14,7 +14,8 @@ import { COMPARE_HEADER_COPY } from "../tui/copy.js";
 import { describeReviewRound, listPendingHumanReviews, markHumanReviewIngested, pendingReviewRounds, readHumanReviewCandidate } from "../workspace/human-review.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
-import { isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
+import { formatNumberedExcerpt } from "../markdown/blocks.js";
+import { assembleBlockTree, formatNumberedMarkdown, extractBlockContext, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import {
@@ -60,7 +61,7 @@ import {
 import {
   isShadowRubricPath,
   publishWriterDraft,
-  runZeroContextMultiDraft,
+  runIndependentDraft,
   runZeroContextWriter,
 } from "../roles/writer.js";
 import { exploreWording } from "../roles/wording-explorer.js";
@@ -295,6 +296,7 @@ const CORE_PROSER_TOOLS = [
   "draft_doc",
   "explore_wording",
   "select_draft",
+  "assemble_draft",
   "critique_doc",
   "manage_taste",
   "consult_coach",
@@ -872,6 +874,7 @@ export function registerProserPiExtension(
       repoRoot,
       focusedDoc,
       latestUserTurn: currentUserTurn || latestUserTurn,
+      humanReviewContext,
     });
   });
 
@@ -907,6 +910,7 @@ export function registerProserPiExtension(
     resetEditorialContext();
     workspaceNotices.clear();
     latestUserTurn = "";
+    humanReviewContext = "";
     currentUserTurn = "";
     observedDiffHashes.clear();
     const saved = readWorkspaceSession(ctx.sessionManager?.getBranch() ?? []);
@@ -980,6 +984,7 @@ export function registerProserPiExtension(
 
   let editorialPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
   let latestUserTurn = "";
+  let humanReviewContext = "";
   let currentUserTurn = "";
   pi.on("context_with_system", (event: { messages: Array<{ role: string; content?: unknown; timestamp?: number }> }, ctx) => {
     const messages = event.messages;
@@ -1036,6 +1041,7 @@ export function registerProserPiExtension(
   pi.on("before_agent_start", async (event, ctx) => {
     editorialPrefix = undefined;
     latestUserTurn = "";
+    humanReviewContext = "";
     currentUserTurn =
       typeof event?.prompt === "string" && event.prompt.trim()
         ? event.prompt.trim()
@@ -1091,17 +1097,20 @@ export function registerProserPiExtension(
       return [];
     });
     for (const review of pendingReviews) {
-      const reviewNote = (record: typeof review) => [
+      const reviewNote = async (record: typeof review) => [
         record.target + (record.section ? ` / ${record.section}` : ""),
         record.appliedToDoc
           ? "The legacy review applied its pick to disk."
-          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft or draft_doc.",
-        ...pendingReviewRounds(record).map(({ round, index }) => `Round ${index + 1}\n${describeReviewRound(round)}`),
+          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft, assemble_draft, draft_doc, or an explicitly requested localized edit.",
+        ...await Promise.all(pendingReviewRounds(record).map(async ({ round, index }) => {
+          const drafts = Object.fromEntries(await Promise.all(Object.entries(round.blindMapping).map(async ([letter, candidate]) => [letter, await readHumanReviewCandidate(repoRoot, record.runDir, candidate)])));
+          return `Round ${index + 1}\n${describeReviewRound(round, drafts)}`;
+        })),
       ].join("\n\n");
-      let note = reviewNote(review);
+      let note = await reviewNote(review);
       try {
         const ingested = await markHumanReviewIngested(repoRoot, review.runDir, async (current) => {
-          note = reviewNote(current);
+          note = await reviewNote(current);
           const { entry, slug } = resolveDocEntry(config, current.target);
           const plan = await resolveRepoPath(repoRoot, entry.plan ?? `.proser/plans/${slug}.plan.md`);
           const brief = /\.mdx?$/i.test(plan) ? await readTextIfExists(path.join(repoRoot, plan)) : null;
@@ -1141,6 +1150,7 @@ export function registerProserPiExtension(
       }
     }
 
+    humanReviewContext = reviewNotes.join("\n\n");
     if (coachEnabled) {
       const recentTurns = extractRecentTurns(ctx);
       const runCoachSafely = async <T>(fn: () => Promise<T>, label: string): Promise<T | undefined> => {
@@ -1405,6 +1415,7 @@ export function registerProserPiExtension(
     parameters: {
       type: "object",
       properties: {
+        numbered: { type: "boolean", description: "Show block coordinates for assembly and scoped drafting." },
         doc: {
           type: "string",
           description: "Repo-relative markdown path or configured doc slug (e.g. README.md, docs/getting-started.md).",
@@ -1426,7 +1437,7 @@ export function registerProserPiExtension(
         (await readTextIfExists(path.resolve(target.repoRoot, target.entry.target))) ??
         `(target document does not exist yet: ${target.entry.target})`;
       return {
-        content: [{ type: "text", text: content }],
+        content: [{ type: "text", text: params.numbered === true ? formatNumberedMarkdown(content) : content }],
         details: { target: target.entry.target, surface: target.entry.surface },
       };
     },
@@ -1886,9 +1897,12 @@ export function registerProserPiExtension(
           type: "string",
           description: "Editorial intent, framing, and structural direction for the draft.",
         },
+        span: { type: "string", description: "Exact unique passage to vary." },
+        block: { type: "string", description: "Block ID or range, such as 2.1..2.2." },
+        angles: { type: "array", items: { type: "string" }, description: "Distinct exploratory framing angles." },
         section: {
           type: "string",
-          description: "Optional H2 heading or '__lead__' for the opening. Omit to draft the full document.",
+          description: "Optional H2/H3 heading or '__lead__' for the opening. Omit to draft the full document.",
         },
         background: {
           type: "string",
@@ -1941,11 +1955,12 @@ export function registerProserPiExtension(
             : typeof params.target_section === "string" && params.target_section.trim()
               ? params.target_section.trim()
               : undefined;
-        const legacyLifecycle = typeof params.lifecycle === "string" ? params.lifecycle : undefined;
-        const section =
-          rawSection ?? (legacyLifecycle === "fresh_section" ? undefined : undefined);
+        const section = rawSection;
         const direction = String(params.direction ?? params.steer_prompt ?? "").trim();
         const explore = params.explore === true;
+        const span = typeof params.span === "string" ? params.span : undefined;
+        const block = typeof params.block === "string" ? params.block : undefined;
+        const angles = Array.isArray(params.angles) ? params.angles.map(String) : [];
         const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
         const background = typeof params.background === "string" ? params.background : undefined;
         const llm = getLlm(ctx);
@@ -1981,7 +1996,24 @@ export function registerProserPiExtension(
         }
         const beforeOnDisk = await readTextIfExists(absolutePath);
         const before = beforeOnDisk ?? "";
-        if (section && !isLeadSection(section) && before.trim().length > 0 && !extractSectionContext(before, section).found) {
+        if (block !== undefined) {
+          try {
+            if (section || span !== undefined) throw new Error("Provide either section, span, or block.");
+            extractBlockContext(before, block);
+          } catch (error) {
+            return { content: [{ type: "text", text: String(error) }], details: { error: "invalid_block" } };
+          }
+        }
+        if (span !== undefined) {
+          const context = extractSpanContext(before, span);
+          if (section || !context.found) {
+            const message = section ? "Provide either section or span." : context.matchCount === 0
+              ? "Target span was not found in the document."
+              : "Target span matched multiple locations; include adjacent lines to make it unique.";
+            return { content: [{ type: "text", text: message }], details: { error: "invalid_span" } };
+          }
+        }
+        if (section && !isLeadSection(section) && !extractSectionContext(before, section).found) {
           return {
             content: [{ type: "text", text: `Section "${section}" was not found in ${entry.target}.` }],
             details: { error: "missing_section", section },
@@ -2001,7 +2033,7 @@ export function registerProserPiExtension(
           ? await detectDirectDrivenWriting(direction, config, ctx)
           : false;
 
-        type CandidateSource = "proposed_faithful" | "history_iterative" | "cold_blind" | "cold_iterative";
+        type CandidateSource = "proposed_faithful" | "history_iterative" | "cold_blind" | "cold_iterative" | "adversarial_challenger";
         interface DraftCandidate {
           source: CandidateSource;
           angle: string;
@@ -2018,10 +2050,8 @@ export function registerProserPiExtension(
         }
 
         const effectiveLifecycle: WriterLifecycleMode = section ? "fresh_section" : "fresh_doc";
-        const blindColdDefault = !section || isLeadSection(section);
-        const multiCount = explore ? 3 : 2;
-        const multiBlind = explore ? true : blindColdDefault;
-
+        const exploratory = explore || (!section && !span && !block && (state?.writerTurnCount ?? 0) === 0);
+        const planContent = entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null;
         const generationTasks: Array<{ label: string; run: () => Promise<{ candidates: DraftCandidate[]; gaps: WriterGap[] }> }> = [];
 
         if (directDriven) {
@@ -2035,7 +2065,7 @@ export function registerProserPiExtension(
                   repoRoot,
                   docConfig: entry,
                   direction,
-                  targetSection: section,
+                  targetSection: section, targetSpan: span, targetBlock: block,
                   mode: "faithful",
                 });
                 if (parsed.status === "needs_info") {
@@ -2045,7 +2075,7 @@ export function registerProserPiExtension(
                   candidates: [{
                     source: "proposed_faithful",
                     angle: "Requested wording applied faithfully",
-                    after: assembleForkDraft(before, parsed.markdown, section),
+                    after: assembleForkDraft(before, parsed.markdown, section, span, block),
                     passage: parsed.markdown,
                     model: forkModelLabel,
                     isProposedFaithful: true,
@@ -2064,7 +2094,7 @@ export function registerProserPiExtension(
                 exec: options?.execOverride,
                 lifecycle: effectiveLifecycle,
                 anchored: true,
-                targetSection: section,
+                targetSection: section, targetSpan: span, targetBlock: block,
                 steerPrompt: `Apply the requested wording below faithfully with minimal surrounding integration; keep the proposed phrasing intact rather than rewriting it.\n\n${direction}`,
                 background,
                 dryRun: true,
@@ -2087,9 +2117,9 @@ export function registerProserPiExtension(
           });
         }
 
-        if (fork) {
+        if (fork && !directDriven) {
           generationTasks.push({
-            label: directDriven ? "history_challenger" : "history_iterative",
+            label: "history_iterative",
             run: async () => {
               const parsed = await runForkDrafter({
                 config,
@@ -2097,8 +2127,8 @@ export function registerProserPiExtension(
                 repoRoot,
                 docConfig: entry,
                 direction,
-                targetSection: section,
-                mode: directDriven ? "challenge" : "default",
+                targetSection: section, targetSpan: span, targetBlock: block,
+                mode: "default",
               });
               if (parsed.status === "needs_info") {
                 return { candidates: [], gaps: parsed.gaps };
@@ -2106,10 +2136,8 @@ export function registerProserPiExtension(
               return {
                 candidates: [{
                   source: "history_iterative",
-                  angle: directDriven
-                    ? "Iterative alternative challenging the proposed wording"
-                    : "Primary revision",
-                  after: assembleForkDraft(before, parsed.markdown, section),
+                  angle: "Primary revision",
+                  after: assembleForkDraft(before, parsed.markdown, section, span, block),
                   passage: parsed.markdown,
                   model: forkModelLabel,
                 }],
@@ -2119,76 +2147,42 @@ export function registerProserPiExtension(
           });
         }
 
-        generationTasks.push({
-          label: multiBlind ? "cold_blind_multi" : "cold_iterative_multi",
-          run: async () => {
-            const multi = await runZeroContextMultiDraft({
-              repoRoot,
-              docSlug: slug,
-              docConfig: entry,
-              config,
-              llm,
-              count: multiCount,
-              blindToCurrentDoc: multiBlind,
-              targetSection: section,
-              direction,
-              background,
-              peerDocs,
-              allowResearchTools,
-              challengeProposedProse: directDriven,
-              exec: options?.execOverride,
-            });
-            if (multi.status === "needs_info") {
-              return { candidates: [], gaps: multi.gaps };
-            }
-            return {
-              candidates: multi.options.map((opt) => ({
-                source: multiBlind ? "cold_blind" : "cold_iterative",
-                angle: opt.angle,
-                after: opt.after,
-                passage: opt.passage,
-                model: writerModelLabel,
-              })),
-              gaps: multi.gaps,
-            };
-          },
-        });
-
-        if (explore && before.trim().length > 0) {
+        const incumbentProvider = fork?.provider ?? config.roles.writer?.provider;
+        const alternate = !params.provider && !params.model && !baseConfig.roles.writer?.provider && !baseConfig.roles.writer?.model
+          ? ctx.modelRegistry?.getAvailable?.().find(model =>
+              model.provider !== incumbentProvider && ctx.modelRegistry?.find(model.provider, model.id))
+          : undefined;
+        const challengerConfig = alternate
+          ? withCrossFamilyRole({ ...config, roles: { ...config.roles, writer: {
+              ...config.roles.writer, provider: alternate.provider, model: alternate.id,
+            } } }, "writer", ctx, incumbentProvider, entry.surface)
+          : config;
+        const addWriter = (source: CandidateSource, angle: string, blind: boolean, guidance: string, adversarial = false) => {
           generationTasks.push({
-            label: "cold_iterative",
+            label: source,
             run: async () => {
-              const iter = await runZeroContextWriter({
-                repoRoot,
-                docSlug: slug,
-                docConfig: entry,
-                config,
-                llm,
-                peerDocs,
-                allowResearchTools,
+              const result = await runIndependentDraft({
+                repoRoot, docSlug: slug, docConfig: entry, config: adversarial ? challengerConfig : config, llm,
+                blindToCurrentDoc: blind, targetSection: section, targetSpan: span, targetBlock: block,
+                direction: guidance, background, peerDocs, allowResearchTools, adversarial,
                 exec: options?.execOverride,
-                lifecycle: effectiveLifecycle,
-                anchored: true,
-                targetSection: section,
-                steerPrompt: direction,
-                background,
-                dryRun: true,
               });
-              if (iter.status === "needs_info") {
-                return { candidates: [], gaps: iter.gaps };
-              }
-              return {
-                candidates: [{
-                  source: "cold_iterative",
-                  angle: "Clean iterative refinement preserving working structure",
-                  after: iter.after,
-                  passage: iter.passage ?? iter.after,
-                  model: writerModelLabel,
-                }],
-                gaps: iter.gaps,
-              };
+              return { candidates: result.options.map((option) => ({
+                source, angle, after: option.after, passage: option.passage,
+                model: adversarial && alternate ? `${alternate.provider}/${alternate.id}` : writerModelLabel,
+              })), gaps: result.gaps };
             },
           });
+        };
+        if (!fork && !directDriven) addWriter("cold_iterative", "Convergent synthesizer", false, direction);
+        if (before.trim()) addWriter("adversarial_challenger", "Fresh-context adversarial challenger", false, direction, true);
+        if (exploratory) {
+          const count = angles.length || 2;
+          for (let index = 0; index < count; index++) {
+            const angle = angles[index] || ["Lead with reader payoff", "Lead with concrete mechanism"][index % 2];
+            addWriter("cold_blind", angle, true, `Reader goal and assigned framing: ${angle}`);
+          }
+          if (explore) addWriter("cold_blind", "Unscripted angle", true, "Choose an independent framing from the reader goal, facts and invariants.");
         }
 
         const settled = await Promise.allSettled(generationTasks.map((task) => task.run()));
@@ -2255,6 +2249,7 @@ export function registerProserPiExtension(
           [
             ...(fork ? [fork.provider] : []),
             ...(config.roles.writer?.provider ? [config.roles.writer.provider] : []),
+            ...(alternate ? [alternate.provider] : []),
           ],
           entry.surface,
         );
@@ -2262,7 +2257,7 @@ export function registerProserPiExtension(
           ? `${reviewerConfig.roles.critic.provider ?? ""}/${reviewerConfig.roles.critic.model}`.replace(/^\//, "")
           : null;
         const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
-        const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric };
+        const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric, ...(explore ? { plan: extractPlanInvariants(planContent) } : {}) };
         const triage = (draft: string) =>
           classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
         const computeAvg = (p: ReviewerPillarScores) =>
@@ -2329,7 +2324,7 @@ export function registerProserPiExtension(
           topA.average = review.averageA;
           topB.pillars = review.scoresB;
           topB.average = review.averageB;
-          if (review.winner === "B") {
+          if (review.winner === "B" || (review.winner === "tie" && topB.source === "history_iterative" && topA.source === "adversarial_challenger")) {
             ranked = [topB, topA, ...ranked.slice(2)];
           }
           closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
@@ -2377,8 +2372,8 @@ export function registerProserPiExtension(
           candA.average = review.averageA;
           candB.pillars = review.scoresB;
           candB.average = review.averageB;
-          // On tie, prefer the second (cold) candidate when A was history_iterative
-          const aSelected = review.winner === "A";
+          // Preserve the iterative draft on a tie with the adversarial challenger.
+          const aSelected = review.winner === "A" || (review.winner === "tie" && candA.source === "history_iterative" && candB.source === "adversarial_challenger");
           ranked = aSelected ? [candA, candB] : [candB, candA];
           closeCall = review.winner === "tie" || !review.positionSwappedAgreement;
           pairwiseRationale = review.rationale;
@@ -2436,13 +2431,13 @@ export function registerProserPiExtension(
         const appliedRank = appliedIndex + 1;
         const appliedCand = ranked[appliedIndex]!;
 
-        const passageNorm = section ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
+        const passageNorm = section || span || block ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
         const actionableFindings = appliedCand.isProposedFaithful
           ? []
           : repairFindings
-              .filter(({ quote }) => !section || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
+              .filter(({ quote }) => !(section || span || block) || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
               .slice(0, 2);
-        if (actionableFindings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0) {
+        if (actionableFindings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0 && (preFlightRecord?.status === "critique" || config.review?.autoRepair === true || (config.review?.maxRepairPasses ?? 0) > 0)) {
           const repaired = await runZeroContextWriter({
             repoRoot,
             docSlug: slug,
@@ -2453,7 +2448,7 @@ export function registerProserPiExtension(
             allowResearchTools,
             exec: options?.execOverride,
             lifecycle: effectiveLifecycle,
-            targetSection: section,
+            targetSection: section, targetSpan: span ? appliedCand.passage : undefined, targetBlock: block,
             draftBase: appliedCand.after,
             dryRun: true,
             background,
@@ -2475,9 +2470,6 @@ export function registerProserPiExtension(
           throw new Error(`Document changed while drafting: ${absolutePath}`);
         }
 
-        const planContent = entry.plan
-          ? await readTextIfExists(path.resolve(repoRoot, entry.plan))
-          : null;
         const nextTurnCount = (state?.writerTurnCount ?? 0) + 1;
         await publishWriterDraft({
           repoRoot,
@@ -2523,6 +2515,8 @@ export function registerProserPiExtension(
             timestamp: new Date().toISOString(),
             target: entry.target,
             section: section ?? null,
+            span: span ?? null,
+            block: block ?? null,
             explore,
             directDriven,
             appliedCandidate: appliedRank,
@@ -2663,7 +2657,7 @@ export function registerProserPiExtension(
           const cand = ranked[idx]!;
           const rank = idx + 1;
           const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
-          const previewSource = section ? cand.passage : cand.after;
+          const previewSource = section || span || block ? formatNumberedExcerpt(cand.after, before) : formatNumberedMarkdown(cand.after);
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
           const tags = [
             ...(idx === appliedIndex ? ["[applied]"] : []),
@@ -2716,6 +2710,85 @@ export function registerProserPiExtension(
           },
         };
       });
+    },
+  });
+
+  pi.registerTool({
+    name: "assemble_draft",
+    label: "Assemble Draft",
+    description: "Combine numbered Markdown blocks from current text and ranked candidates. Use pick for an ordered sequence or base and ops to patch original block coordinates.",
+    parameters: {
+      type: "object",
+      properties: {
+        doc: { type: "string" },
+        run_dir: { type: "string" },
+        base: { type: "string" },
+        pick: { type: "array", items: { anyOf: [
+          { type: "string" }, { type: "object", properties: { from: { type: "string" }, block: { type: "string" }, text: { type: "string" } } },
+        ] }, description: "Ordered source:block references or inline text bridges." },
+        ops: { type: "array", items: { type: "object", properties: {
+          op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move"] },
+          target: { type: "string" }, with: { type: "string" }, with_text: { type: "string" },
+          before: { type: "string" }, after: { type: "string" },
+        }, required: ["op", "target"] } },
+        include_frontmatter: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      required: ["run_dir"],
+    },
+    async execute(_id, params, signal, _upd, ctx) {
+      const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
+      if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
+      const { repoRoot, slug, entry, config } = target;
+      try {
+        return await withDocLock(repoRoot, slug, async () => {
+          const runsRoot = path.resolve(getProserStateDir(repoRoot), "runs");
+          const runAbs = path.resolve(repoRoot, String(params.run_dir));
+          const rel = path.relative(runsRoot, runAbs);
+          const realRun = await realpath(runAbs);
+          if (rel.split(path.sep).length !== 2 || rel.startsWith("..") || path.isAbsolute(rel) ||
+              realRun !== path.join(await realpath(repoRoot), path.relative(path.resolve(repoRoot), runAbs))) throw new Error("Invalid run directory.");
+          const reviewPath = await realpath(path.join(realRun, "review.json"));
+          if (!reviewPath.startsWith(realRun + path.sep)) throw new Error("Invalid review file.");
+          const review = JSON.parse(await readTextIfExists(reviewPath) ?? "{}");
+          if (review.target !== entry.target) throw new Error("Run belongs to another document.");
+          const sources: Record<string, string> = { current: await readTextIfExists(path.resolve(repoRoot, entry.target)) ?? "" };
+          for (const file of await readdir(realRun)) {
+            const match = /^candidate-(\d+)\.md$/.exec(file);
+            if (!match) continue;
+            const candidate = await realpath(path.join(realRun, file));
+            if (!candidate.startsWith(realRun + path.sep)) throw new Error("Invalid candidate path.");
+            const text = await readTextIfExists(candidate);
+            if (text !== null) sources[match[1]] = sources[`candidate-${match[1]}`] = text;
+          }
+          const operations = {
+            base: typeof params.base === "string" ? params.base : undefined,
+            pick: Array.isArray(params.pick) ? params.pick : undefined,
+            ops: Array.isArray(params.ops) ? params.ops : undefined,
+            include_frontmatter: typeof params.include_frontmatter === "boolean" ? params.include_frontmatter : undefined,
+          };
+          const markdown = assembleBlockTree({ sources, ...operations });
+          signal?.throwIfAborted();
+          const state = (await loadState(repoRoot)).docs[slug];
+          await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
+            turnCount: state?.writerTurnCount ?? 1, consecutiveTonalRevisions: 0,
+            planContent: entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null });
+          const postScan = await runStaticScan(repoRoot, entry.target, resolveStaticScanOptions(config));
+          await saveScanSnapshot(repoRoot, slug, postScan);
+          const latest = await loadState(repoRoot);
+          if (latest.docs[slug]) {
+            latest.docs[slug].lastReviewFlags = [...new Set(postScan.lintIssues.map(i => `lint:${i.kind}`))];
+            await saveState(repoRoot, latest);
+          }
+          const provenance = { ...operations, reason: params.reason ?? null, timestamp: new Date().toISOString() };
+          review.assembledOverride = provenance;
+          await writeFileAtomic(reviewPath, JSON.stringify(review, null, 2) + "\n");
+          await appendFile(path.join(await ensureProserStateDir(repoRoot), "coach-log.jsonl"), JSON.stringify({ trigger: "draft_assembly", doc: entry.target, runDir: path.relative(repoRoot, runAbs), ...provenance }) + "\n");
+          return { content: [{ type: "text", text: `Assembled ${entry.target}. Static scan found ${postScan.lintIssues.length} lint issues.` }], details: { postScan, assembledOverride: provenance } };
+        });
+      } catch (error) {
+        return { content: [{ type: "text", text: String(error) }], details: { error: "assembly_failed" } };
+      }
     },
   });
 
@@ -2990,9 +3063,12 @@ export function registerProserPiExtension(
           type: "string",
           description: "Optional repo-relative doc path or slug to anchor surrounding context and bound plan.",
         },
+        span: { type: "string", description: "Exact unique passage to vary." },
+        block: { type: "string", description: "Block ID or range, such as 2.1..2.2." },
+        angles: { type: "array", items: { type: "string" }, description: "Distinct exploratory framing angles." },
         section: {
           type: "string",
-          description: "Optional H2 heading or __lead__ when anchored to a doc.",
+          description: "Optional H2/H3 heading or __lead__ when anchored to a doc.",
         },
         context: {
           type: "string",
@@ -3034,7 +3110,9 @@ export function registerProserPiExtension(
         const { repoRoot, config: baseConfig } = await resolveWorkspace(ctx);
         const explicitDoc = typeof params.doc === "string" && params.doc.trim() ? params.doc.trim() : undefined;
         const section = typeof params.section === "string" && params.section.trim() ? params.section.trim() : undefined;
-        const effectiveDoc = explicitDoc ?? (section && focusedDoc ? focusedDoc : undefined);
+        const span = typeof params.span === "string" ? params.span : undefined;
+        const block = typeof params.block === "string" ? params.block : undefined;
+        const effectiveDoc = explicitDoc ?? ((section || span || block) && focusedDoc ? focusedDoc : undefined);
         const surface = typeof params.surface === "string" && params.surface.trim()
           ? (params.surface.trim() as DocSurface)
           : effectiveDoc
@@ -3058,13 +3136,14 @@ export function registerProserPiExtension(
           ...(proposals ? { proposals } : {}),
           ...(effectiveDoc ? { doc: effectiveDoc } : {}),
           ...(section ? { section } : {}),
+          span, block, angles: Array.isArray(params.angles) ? params.angles.map(String) : undefined,
           ...(typeof params.context === "string" && params.context.trim() ? { context: params.context.trim() } : {}),
           ...(typeof params.surface === "string" && params.surface.trim() ? { surface } : {}),
           ...(count !== undefined ? { count } : {}),
         });
 
         const headerLines: string[] = [
-          `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
+          `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : result.block ? ` :: block ${result.block}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
           `Goal: ${result.goal}`,
         ];
         if (result.coldChallengerOutscoredEditorial) {

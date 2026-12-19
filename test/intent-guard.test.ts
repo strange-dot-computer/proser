@@ -122,13 +122,13 @@ describe("Proser Pi tool_call intent guard", () => {
       ).toMatchObject({ block: true });
 
       // Explicit surgical edit approved by classifier at >= 0.80 confidence passes for `edit`, never `write`
-      const { ctx: surgicalCtx } = makeClassifierCtx("explicit_surgical_edit", 0.92);
+      const { ctx: surgicalCtx, classifyCalls: surgicalCalls } = makeClassifierCtx("explicit_surgical_edit", 0.92);
       expect(
         await guard.evaluate(
           { toolName: "edit", input: { path: "README.md", oldText: "Old phrase.", newText: "Exact phrase." } },
           config,
           { ...surgicalCtx, cwd: repoRoot },
-          { ...target, latestUserTurn: 'Replace "Old phrase." with "Exact phrase." in README.md.' },
+          { ...target, latestUserTurn: "I provided my feedback", humanReviewContext: 'README.md: Replace "Old phrase." with "Exact phrase."' },
         ),
       ).toBeUndefined();
       expect(
@@ -139,6 +139,8 @@ describe("Proser Pi tool_call intent guard", () => {
           { ...target, latestUserTurn: 'Replace "Old phrase." with "Exact phrase." in README.md.' },
         ),
       ).toMatchObject({ block: true });
+
+      expect(JSON.stringify(surgicalCalls)).toContain("humanReviewContext");
 
       // Low-confidence surgical approval (< 0.80) stays blocked
       const { ctx: lowConfCtx } = makeClassifierCtx("explicit_surgical_edit", 0.72);

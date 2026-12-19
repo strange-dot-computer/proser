@@ -225,6 +225,7 @@ describe("pluggable coding-agent investigator", () => {
   it("falls back to a built-in Markdown explorer only when Pi is missing and tracks successful reads", async () => {
     const repo = await makeTempRepo();
     const config = await loadConfig(repo);
+    config.subagents = { exploration: { type: "pi" } };
     await writeFile(path.join(repo, "server.ts"), "export const port = 8080;\n");
     let calls = 0;
     const params = {

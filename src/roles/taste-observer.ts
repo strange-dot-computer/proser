@@ -394,6 +394,7 @@ Two-speed taste capture:
 
 Distinguishing taste from document facts:
 - Record *how* the author wants writing to feel, argue, frame tradeoffs, pace concepts, or treat readers and alternatives.
+- Treat human reviews as non-exhaustive. Infer taste only from expressed feedback and annotated passages; silence on other sections supplies no evidence.
 - Do NOT record product-specific positioning statements or document outline facts that belong in the document's editorial brief or \`.proser/PRODUCT.md\` rather than in writing taste.
 
 Evaluating hypotheses against outcomes:

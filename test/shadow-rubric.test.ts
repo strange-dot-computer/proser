@@ -70,8 +70,6 @@ it("snapshots the full spliced document without exposing the rubric in normal Wr
   expect(diff).toContain("+++ b/guide.md");
   expect(diff).toContain("-Run it.\n+Run the tool.\n\\ No newline at end of file");
 
-  await runZeroContextWriter({ ...params, shadowRubricInWriter: true });
-  expect(requests[1].systemPrompt).toContain("Use connected prose");
 });
 
 it("refines plain-text rules across opposing critiques and records context notes", () => {

@@ -89,6 +89,20 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("rejects an assembly run through a symlinked runs directory", async () => {
+    const repo = await makeTempRepo();
+    const outside = await mkdtemp(path.join(os.tmpdir(), "proser-outside-"));
+    tempDirs.push(outside);
+    await mkdir(path.join(outside, "readme", "run"), { recursive: true });
+    const runs = path.join(repo, ".proser/state/runs");
+    await rm(runs, { recursive: true, force: true });
+    await symlink(outside, runs);
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    const result = await h.tools.get("assemble_draft").execute("id", { doc: "README.md", run_dir: ".proser/state/runs/readme/run" }, undefined, undefined, h.makeCtx(repo));
+    expect(JSON.stringify(result)).toContain("Invalid run directory");
+  });
+
   it("configures a repo-only brief and routes plan tools to it", async () => {
     const repo = await makeTempRepo();
     await writeFile(path.join(repo, ".proser/config.json"), JSON.stringify({ custom: true, docs: {} }));
@@ -323,7 +337,7 @@ describe("Proser interactive Pi extension", () => {
               category: "voice", pillar: "voice_anti_slop", quote: "A gateway to new horizons.",
               detail: "The opening is abstract.", suggestion: "Name the CLI directly.",
             }],
-          }) : requests.length === 1 ? "# Demo\n\nA gateway to new horizons." : "# Demo\n\nDemo is a CLI.";
+          }) : (req.tools ?? []).some(t => t.name === "submit_draft_options") ? "# Demo\n\nA gateway to new horizons." : "# Demo\n\nDemo is a CLI.";
           return { text, toolCalls: [], stopReason: "stop" };
         },
       },
@@ -340,15 +354,15 @@ describe("Proser interactive Pi extension", () => {
     expect(JSON.stringify(forkCalls[0])).not.toContain("REVIEWER_ONLY_TOKEN");
     expect(prefix).toHaveLength(2);
     expect(h.entries).toEqual([]);
-    expect(requests.map((req) => req.role)).toEqual(["writer", "critic", "writer"]);
+    expect(requests.map((req) => req.role)).toEqual(["writer", "writer", "writer", "critic", "writer"]);
     expect((requests[0].tools ?? []).map((t) => t.name)).toEqual([
       "read_doc",
       "exploration_agent",
       "submit_draft_options",
     ]);
-    expect(requests[1].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
-    expect(JSON.stringify(requests[1])).not.toContain("INITIAL_STEER_TOKEN");
-    const repair = JSON.stringify(requests[2]);
+    expect(requests[3].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
+    expect(JSON.stringify(requests[3])).not.toContain("INITIAL_STEER_TOKEN");
+    const repair = JSON.stringify(requests[4]);
     expect(repair).toContain("Name the CLI directly.");
     expect(repair).toContain("FACT_BACKGROUND_TOKEN");
     expect(repair).not.toContain("REVIEWER_ONLY_TOKEN");
@@ -442,7 +456,7 @@ describe("Proser interactive Pi extension", () => {
     }, undefined, undefined, ctx);
 
     // Second writer turn saw both peer docs and the 4th exploration_agent call hit the 3-call cap
-    const writerFollowUp = calls.filter((c) => c.role === "writer")[1];
+    const writerFollowUp = calls.find((c) => c.role === "writer" && c.messages.some(m => m.role === "toolResult"))!;
     const toolResults = writerFollowUp.messages.filter((m) => m.role === "toolResult");
     expect(toolResults.some((m) => m.content.includes("PEER_ONE_DETAIL"))).toBe(true);
     expect(toolResults.some((m) => m.content.includes("PEER_TWO_DETAIL"))).toBe(true);
@@ -480,11 +494,7 @@ describe("Proser interactive Pi extension", () => {
                   id: "multi-1",
                   name: "submit_draft_options",
                   arguments: {
-                    options: [
-                      { angle: "Workflow-first hook", markdown: optionStrong },
-                      { angle: "Architecture-first hook", markdown: optionRunnerUp },
-                      { angle: "Generic preamble", markdown: optionWeak },
-                    ],
+                    options: [String(req.messages[0].content).includes("Lead with reader payoff") ? { angle: "Workflow-first hook", markdown: optionStrong } : String(req.messages[0].content).includes("Lead with concrete mechanism") ? { angle: "Architecture-first hook", markdown: optionRunnerUp } : { angle: "Generic preamble", markdown: optionWeak }],
                   },
                 }],
                 stopReason: "toolUse",
@@ -627,7 +637,7 @@ describe("Proser interactive Pi extension", () => {
     expect(result.details.compareCommand).toBe(`proser compare ${result.details.runDir}`);
     expect(reply).toContain(result.details.compareCommand);
     expect(reply).toContain("#### Candidate 2 - 4.0/5");
-    expect(reply).toContain("Architecture-first opening.");
+    expect(reply).toContain("[1.1] Architecture-first opening.");
     expect(reply).not.toContain("fast-paced world");
     expect(reply).not.toMatch(/\bfork\b/i);
     expect(await readFile(target, "utf8")).toContain("Workflow-first opening.");
@@ -652,6 +662,33 @@ describe("Proser interactive Pi extension", () => {
       reason: "Prefer architecture hook",
     });
     expect(reviewJson.eliminated).toHaveLength(1);
+
+    const assembled = await h.tools.get("assemble_draft").execute(
+      "assemble", { doc: "README.md", run_dir: result.details.runDir,
+        base: "candidate-2", ops: [{ op: "replace", target: "1.1", with_text: "Combined opening." }] },
+      undefined, undefined, ctx,
+    );
+    expect(assembled.details.assembledOverride).toMatchObject({ base: "candidate-2" });
+    expect(await readFile(target, "utf8")).toContain("Combined opening.\n\nCompact body.");
+
+    const numbered = await h.tools.get("read_doc").execute("numbered", { doc: "README.md", numbered: true }, undefined, undefined, ctx);
+    expect(numbered.content[0].text).toContain("[1.1] Combined opening.");
+    const picked = await h.tools.get("assemble_draft").execute("pick", {
+      doc: "README.md", run_dir: result.details.runDir, pick: ["2:1.0", "current:1.1", "2:1.2"],
+    }, undefined, undefined, ctx);
+    expect(picked.details.assembledOverride.pick).toEqual(["2:1.0", "current:1.1", "2:1.2"]);
+    expect(await readFile(target, "utf8")).toBe("# Demo\n\nCombined opening.\n\nCompact body.\n");
+
+    const scoped = await h.tools.get("draft_doc").execute("block", { direction: "Revise the opening.", block: "1.1" }, undefined, undefined, ctx);
+    expect(scoped.details.runDir).toBeTruthy();
+    expect(scoped.content[0].text).toContain("[2.1] Context draft.");
+    expect(scoped.content[0].text).not.toContain("[1.2] Compact body.");
+    const scopedReview = JSON.parse(await readFile(path.join(repo, scoped.details.runDir, "review.json"), "utf8"));
+    expect(scopedReview.block).toBe("1.1");
+    const scopedText = await readFile(target, "utf8");
+    expect(scopedText.startsWith("# Demo\n\n")).toBe(true);
+    expect(scopedText.endsWith("\n\nCompact body.\n")).toBe(true);
+
   });
 
   it("feeds every saved blind round to Editorial and the Coach once, with verdicts and verbatim feedback", async () => {
@@ -1849,7 +1886,7 @@ describe("Proser interactive Pi extension", () => {
       target: "README.md",
       ranked: [
         { rank: 1, applied: true, source: "history_iterative", average: 4.5 },
-        { rank: 2, applied: false, source: "cold_blind", average: 3.5 },
+        { rank: 2, applied: false, source: "adversarial_challenger", average: 3.5 },
       ],
       pairwise: {
         winner: "A",
@@ -2424,8 +2461,8 @@ describe("Proser interactive Pi extension", () => {
 
     // Fork ran both a faithful pass and a baseline-to-beat challenger pass, and Cold Multi-Draft was told to write independently.
     expect(forkPrompts.some((p) => p.toLowerCase().includes("faithfully"))).toBe(true);
-    expect(forkPrompts.some((p) => p.toLowerCase().includes("baseline to beat"))).toBe(true);
-    expect(coldPrompts.some((p) => p.toLowerCase().includes("clue to intended meaning"))).toBe(true);
+    expect(forkPrompts).toHaveLength(1);
+    expect(coldPrompts.some((p) => p.includes("Incumbent framing to pressure-test"))).toBe(true);
 
     // Tool output clearly flags that Candidate 1 scored higher than the applied wording, and select_draft switches cleanly to Candidate 1.
     const outText = draftRes.content[0].text;

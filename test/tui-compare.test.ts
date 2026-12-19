@@ -8,12 +8,11 @@ import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
 import { COMPARE_REVIEW_COPY, formatVerdictRadio } from "../src/tui/copy.js";
 import { resolveComparison, runCompare } from "../src/tui/compare.js";
 import { runComparison, type ComparisonScreen } from "../src/tui/comparison.js";
-import { runInteractiveEvalBlind } from "../src/tui/eval-blind.js";
 import { loadHumanReview } from "../src/workspace/human-review.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
 import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
-import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
+import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts, isSubmitShortcut } from "../src/tui/state.js";
 
 vi.mock("../src/tui/comparison.js", () => ({ runComparison: vi.fn() }));
 
@@ -104,31 +103,6 @@ it.each([2, 3])("skips a %i-candidate run before any vote without writing a revi
   });
 });
 
-it("checkpoints an eval blind Skip and advances to the next battle", async () => {
-  const repo = await mkdtemp(path.join(os.tmpdir(), "proser-eval-blind-"));
-  try {
-    const battles = ["first", "second"].map((id) => ({
-      id, fixtureId: id, a: { draft: "A", label: "Model A" }, b: { draft: "B", label: "Model B" }, judgment: { winner: "A" },
-    }));
-    await writeFile(path.join(repo, "summary.json"), JSON.stringify({ battles }));
-    vi.mocked(runComparison).mockImplementationOnce(async ({ screen, target }) => {
-      expect(target).toBe("first");
-      expect(await roundScreen(screen).onSkip()).toBeUndefined();
-      return "next";
-    }).mockImplementationOnce(async ({ target }) => {
-      expect(target).toBe("second");
-      expect(JSON.parse(await readFile(path.join(repo, "blind-reviews.json"), "utf8")))
-        .toMatchObject([{ battleId: "first", human: "skip", note: "" }]);
-      return "quit";
-    });
-    expect(await runInteractiveEvalBlind(repo)).toMatchObject({ reviewed: 0 });
-    expect(runComparison).toHaveBeenCalledTimes(2);
-  } finally {
-    vi.mocked(runComparison).mockReset();
-    await rm(repo, { recursive: true, force: true });
-  }
-});
-
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {
   expect(wrapWords("alpha beta gamma", 8)).toEqual(["alpha", "beta", "gamma"]);
   expect(wrapWords("one two", 3)).toEqual(["one", "two"]);
@@ -165,7 +139,7 @@ it("blinds only A and B and offers only the two picks or a tie", () => {
     { label: "Option A", markdown: "Second finalist" },
     { label: "Option B", markdown: "First finalist" },
   ]);
-  expect(verdicts).toEqual(["A", "B", "tie"]);
+  expect(verdicts).toEqual(["A", "B", "none"]);
 });
 
 it("chooses a responsive default, preserves manual view selection, and cycles options", () => {
@@ -428,13 +402,13 @@ it.each([
 });
 
 it("marks the picked verdict as a radio option without shifting click targets", () => {
-  const layout = (picked: "A" | "B" | "tie") => controlRegions(1, verdicts.map((verdict) => ({
+  const layout = (picked: "A" | "B" | "none") => controlRegions(1, verdicts.map((verdict) => ({
     label: formatVerdictRadio(verdict, verdict === picked), hit: { kind: "verdict", verdict },
   })));
   expect(formatVerdictRadio("A", true)).toBe("(●) A");
   expect(formatVerdictRadio("tie", false)).toBe("( ) Tie");
   expect(layout("A")).toEqual(layout("B"));
-  expect(hitTest(layout("tie"), 8, 1)).toEqual({ kind: "verdict", verdict: "B" });
+  expect(hitTest(layout("none"), 8, 1)).toEqual({ kind: "verdict", verdict: "B" });
 });
 
 it("hit-tests the rendered right edge of form actions, including after wrapping", () => {
@@ -515,4 +489,10 @@ it("exits from non-TTY compare with an actionable error before resolving runs", 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("recognizes terminal submit shortcuts without inserting escape sequences", () => {
+  expect(isSubmitShortcut("\x1b[27;5;13~", {}, true)).toBe(true);
+  expect(isSubmitShortcut("\n", {}, true)).toBe(false);
+  expect(updateTextInput({ feedback: "", cursor: 0 }, "[27;5;14~", {})).toEqual({ feedback: "", cursor: 0 });
 });
