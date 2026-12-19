@@ -1,4 +1,4 @@
-import { runLintPipeline } from "../roles/lint-pipeline.js";
+import { runLintPipeline, runLintPipelineWithScan } from "../roles/lint-pipeline.js";
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -800,6 +800,26 @@ export function registerProserPiExtension(
     const paseoEnabled = codingAgentBackend === "paseo" || explorationBackend === "paseo";
     return { repoRoot, config, codingAgentBackend, paseoEnabled };
   };
+
+  const postPublishScan = async (repoRoot: string, entry: DocConfig, config: ProserConfig, llm: LlmClient, draft: string) => {
+    let warning: string | undefined;
+    if (config.review?.lintPipeline !== false) {
+      try {
+        const { lint, scan } = await runLintPipelineWithScan({ repoRoot, docConfig: entry, config, llm, draft });
+        return { postLint: lint, postScan: scan, lintWarnings: lint.findings, warning };
+      } catch (error) {
+        warning = `Lint pipeline: ${String(error)}`;
+      }
+    }
+    const postScan = await runStaticScan(repoRoot, entry.target, resolveStaticScanOptions(config), draft);
+    return { postLint: undefined, postScan, lintWarnings: [], warning };
+  };
+
+  const formatPostLint = (postLint: Awaited<ReturnType<typeof postPublishScan>>["postLint"], warning?: string) => [
+    ...(postLint?.findings.length ? ["Lint warnings:", ...postLint.findings.map(w => `- [${w.severity}] "${w.quote}" - ${w.detail} - Suggestion: ${w.suggestion}`)] : []),
+    ...(postLint?.warnings ?? []),
+    ...(warning ? [warning] : []),
+  ];
 
   const resolveTargetDoc = async (
     ctx: PiExtensionContextLike,
@@ -2537,11 +2557,7 @@ export function registerProserPiExtension(
           planContent,
         });
 
-        const postLint = config.review?.lintPipeline !== false
-          ? await runLintPipeline({ repoRoot, docConfig: entry, config, llm, draft: appliedCand.after })
-          : undefined;
-        const postScan = await runStaticScan(repoRoot, entry.target, scanOptions, appliedCand.after);
-        if (postLint) postScan.lintIssues = postLint.deterministic;
+        const { postLint, postScan, warning: postLintWarning } = await postPublishScan(repoRoot, entry, config, llm, appliedCand.after);
         await saveScanSnapshot(repoRoot, slug, postScan);
         const latestState = await loadState(repoRoot);
         if (latestState.docs[slug]) {
@@ -2695,6 +2711,7 @@ export function registerProserPiExtension(
         });
         const survivingLintWarnings = mergeLintWarnings(postLint?.findings, reviewerWarnings, Infinity) ?? [];
         if (postLint?.warnings.length) headerLines.push(...postLint.warnings);
+        if (postLintWarning) headerLines.push(postLintWarning);
         if (unresolvedDefects.length > 0) {
           headerLines.push(
             "Remaining review notes on applied draft:",
@@ -2871,7 +2888,7 @@ export function registerProserPiExtension(
           await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
             turnCount: state?.writerTurnCount ?? 1, consecutiveTonalRevisions: 0,
             planContent: entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null });
-          const postScan = await runStaticScan(repoRoot, entry.target, resolveStaticScanOptions(config));
+          const { postLint, postScan, lintWarnings, warning } = await postPublishScan(repoRoot, entry, config, getLlm(ctx), markdown);
           await saveScanSnapshot(repoRoot, slug, postScan);
           const latest = await loadState(repoRoot);
           if (latest.docs[slug]) {
@@ -2880,9 +2897,11 @@ export function registerProserPiExtension(
           }
           const provenance = { ...operations, reason: params.reason ?? null, timestamp: new Date().toISOString() };
           review.assembledOverride = provenance;
+          review.postLint = postLint;
+          review.postScan = { lintIssues: postScan.lintIssues };
           await writeFileAtomic(reviewPath, JSON.stringify(review, null, 2) + "\n");
           await appendFile(path.join(await ensureProserStateDir(repoRoot), "coach-log.jsonl"), JSON.stringify({ trigger: "draft_assembly", doc: entry.target, runDir: path.relative(repoRoot, runAbs), ...provenance }) + "\n");
-          return { content: [{ type: "text", text: `Assembled ${entry.target}. Static scan found ${postScan.lintIssues.length} lint issues.` }], details: { postScan, assembledOverride: provenance } };
+          return { content: [{ type: "text", text: [`Assembled ${entry.target}. Static scan found ${postScan.lintIssues.length} lint issues.`, ...formatPostLint(postLint, warning)].join("\n") }], details: { postScan, postLint, lintWarnings, assembledOverride: provenance } };
         });
       } catch (error) {
         return { content: [{ type: "text", text: String(error) }], details: { error: "assembly_failed" } };
@@ -2984,8 +3003,7 @@ export function registerProserPiExtension(
           planContent,
         });
 
-        const scanOptions = resolveStaticScanOptions(config);
-        const postScan = await runStaticScan(repoRoot, entry.target, scanOptions);
+        const { postLint, postScan, lintWarnings, warning } = await postPublishScan(repoRoot, entry, config, getLlm(ctx), markdown);
         await saveScanSnapshot(repoRoot, slug, postScan);
         const latestState = await loadState(repoRoot);
         if (latestState.docs[slug]) {
@@ -3001,12 +3019,16 @@ export function registerProserPiExtension(
           const existingRaw = await readTextIfExists(reviewPath);
           if (existingRaw) {
             const parsed = JSON.parse(existingRaw) as Record<string, unknown>;
-            parsed.selectedOverride = {
-              candidate: candidateNum,
-              reason: reason ?? null,
-              timestamp: new Date().toISOString(),
-            };
-            await writeFileAtomic(reviewPath, `${JSON.stringify(parsed, null, 2)}\n`);
+            if (!parsed.target || parsed.target === entry.target) {
+              parsed.postLint = postLint;
+              parsed.postScan = { lintIssues: postScan.lintIssues };
+              parsed.selectedOverride = {
+                candidate: candidateNum,
+                reason: reason ?? null,
+                timestamp: new Date().toISOString(),
+              };
+              await writeFileAtomic(reviewPath, `${JSON.stringify(parsed, null, 2)}\n`);
+            }
           }
         } catch {
           // Best-effort metadata update
@@ -3061,6 +3083,7 @@ export function registerProserPiExtension(
               text: [
                 `${workspace} Applied Candidate ${candidateNum} from ${runDirArg} to ${absolutePath}.`,
                 ...(reason ? [`Reason: ${reason}`] : []),
+                ...formatPostLint(postLint, warning),
                 postScan.lintIssues.length > 0
                   ? `Static scan: ${postScan.lintIssues.length} issue(s).`
                   : "Static scan: 0 issues.",
@@ -3072,6 +3095,7 @@ export function registerProserPiExtension(
             target: entry.target,
             absolutePath,
             selectedCandidate: candidateNum,
+            postLint, lintWarnings,
             runDir: path.relative(repoRoot, runAbs).split(path.sep).join("/"),
             lintIssues: postScan.lintIssues,
           },

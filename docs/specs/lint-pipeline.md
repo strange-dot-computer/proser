@@ -11,7 +11,7 @@ Boundaries, authority rules, failure treatment, and invariants in this document 
 Today, Proser runs deterministic checks for broken links, duplicate headings, Unicode em dashes, and literal `bannedPatterns` in `src/scanner/static-scanner.ts`, while stylistic and `REVIEW.md` lints are emitted opportunistically inside `runPairwiseReviewer` and `runEditorialCritic` (`src/roles/critic.ts`). That arrangement has three structural limits:
 
 1. **Attention competition and missed needles:** Asking the pairwise Reviewer to rank candidates on four rubric pillars while scanning every paragraph for mechanical LLM tics causes missed local violations (such as distal demonstratives or trailing non-parallel headings) and duplicate warnings across position-swapped passes.
-2. **Post-repair and standalone blind spots:** When `draft_doc` runs an auto-repair pass, surfaced `lintWarnings` come from the pre-repair review and miss regressions introduced during repair. Manual edits, surgical `edit` patches, `assemble_draft`, and pre-publish audits have no fast standalone lint path short of invoking a full reasoning Reviewer.
+2. **Post-repair and standalone blind spots:** When `draft_doc` runs an auto-repair pass, surfaced `lintWarnings` come from the pre-repair review and miss regressions introduced during repair. Manual edits, surgical `edit` patches, and pre-publish audits have no fast standalone lint path short of invoking a full reasoning Reviewer.
 3. **Unenforced `REVIEW.md` routing:** Negative rules and micro-style suppressions written in `.proser/REVIEW.md` remain flat prose. Neither the Editorial agent nor the harness separates checks that belong in deterministic code from checks that need focused scanning or full editorial judgment.
 
 This pipeline makes execution strategy selection the harness's job rather than an agent decision, gives every `.proser/REVIEW.md` rule a dedicated execution path, runs automatically on post-repair drafts and on demand (`lint_doc`, `proser lint`, `proser_lint`), and preserves non-blocking review semantics.
@@ -52,7 +52,7 @@ This pipeline makes execution strategy selection the harness's job rather than a
   └────────────────────────────────────────────────────────────────────────────┘
          │
          ├──► Standalone: `lint_doc` (Pi tool), `proser lint <doc>` (CLI), `proser_lint` (MCP)
-         └──► `draft_doc`: runs on final published/repaired draft; persists `postLint` in `review.json`
+         └──► `draft_doc`, `assemble_draft`, and `select_draft`: run on the final published draft and persist `postLint` in `review.json`
 ```
 
 ### Initial implementation slice
@@ -166,9 +166,9 @@ runLintPipeline({ repoRoot, docConfig, config, llm, draft?, strategy? })
      dropped count, compiled plan metadata, models used) without modifying `<doc>.md`
 ```
 
-### `draft_doc` integration
+### Post-publish integration
 
-After `draft_doc` finishes optional auto-repair and writes the final draft to disk, if `review.lintPipeline !== false` and compiled review rules (or deterministic lints) apply, the harness runs `runLintPipeline` against the **final published draft**:
+After `draft_doc` finishes optional auto-repair and writes the final draft to disk, and after `assemble_draft` or `select_draft` publishes its output, if `review.lintPipeline !== false` and compiled review rules (or deterministic lints) apply, the harness runs `runLintPipeline` against the **final published draft**:
 
 - If `draft_doc` applied auto-repair, post-repair pipeline warnings replace stale pre-repair `lintWarnings` (preserving any holistic Reviewer warnings whose quotes still appear verbatim in the repaired draft).
 - If no auto-repair ran, pipeline warnings merge cleanly (deduplicated by normalized quote) with any Reviewer `lintWarnings`.

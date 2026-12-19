@@ -89,6 +89,53 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("lints assembled and selected drafts after publication", async () => {
+    const repo = await makeTempRepo();
+    const run = ".proser/state/runs/readme/run";
+    await mkdir(path.join(repo, run), { recursive: true });
+    await writeFile(path.join(repo, run, "review.json"), JSON.stringify({ target: "README.md", postScan: { lintIssues: ["stale"] } }));
+    await writeFile(path.join(repo, run, "candidate-1.md"), "# Demo\n\nSelected phrase.\n");
+    await writeFile(path.join(repo, ".proser/REVIEW.md"), "Prefer concrete phrases.");
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: {
+      async complete(req) {
+        const tool = req.tools?.[0].name;
+        const draft = await readFile(path.join(repo, "README.md"), "utf8");
+        const quote = draft.includes("Assembled phrase.") ? "Assembled phrase." : "Selected phrase.";
+        if (tool !== "submit_compiled_review") expect(JSON.stringify(req.messages)).toContain(quote);
+        const result = tool === "submit_compiled_review"
+          ? { rules: [{ id: "voice", rule: "Prefer concrete phrases", kind: "focused_scan" }] }
+          : tool === "submit_lint_scan"
+            ? { findings: [{ quote, detail: "Be concrete.", suggestion: "Clarify." }] }
+            : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Use a command." }] };
+        return { text: JSON.stringify(result), toolCalls: [], stopReason: "stop" };
+      },
+    } });
+    const call = (name: string, params: object) => h.tools.get(name).execute("id", params, undefined, undefined, h.makeCtx(repo));
+    for (const [name, params, expected] of [
+      ["assemble_draft", { run_dir: run, base: "candidate-1", ops: [{ op: "replace", target: "1.1", with_text: "Assembled phrase." }] }, "# Demo\n\nAssembled phrase.\n"],
+      ["select_draft", { run_dir: run, candidate: 1 }, "# Demo\n\nSelected phrase.\n"],
+    ] as const) {
+      const reviewPath = path.join(repo, run, "review.json");
+      const before = JSON.parse(await readFile(reviewPath, "utf8"));
+      before.postScan = { lintIssues: ["stale"] };
+      await writeFile(reviewPath, JSON.stringify(before));
+      const result = await call(name, params);
+      expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(expected);
+      expect(result.content[0].text).toContain("Lint warnings:");
+      expect(result.content[0].text).toContain("Use a command.");
+      expect(result.details.lintWarnings[0].severity).toBe("advisory");
+      const review = JSON.parse(await readFile(path.join(repo, run, "review.json"), "utf8"));
+      expect(review.postScan).toEqual({ lintIssues: result.details.postLint.deterministic });
+      expect(review.postLint).toEqual(result.details.postLint);
+      expect(review.postLint.findings[0].quote).toContain(name === "assemble_draft" ? "Assembled" : "Selected");
+    }
+    const otherReview = { target: "OTHER.md", postScan: { lintIssues: ["other"] }, postLint: { other: true }, selectedOverride: { candidate: 9 } };
+    await writeFile(path.join(repo, run, "review.json"), JSON.stringify(otherReview));
+    await call("select_draft", { run_dir: run, candidate: 1 });
+    expect(JSON.parse(await readFile(path.join(repo, run, "review.json"), "utf8"))).toEqual(otherReview);
+  });
+
   it("rejects an assembly run through a symlinked runs directory", async () => {
     const repo = await makeTempRepo();
     const outside = await mkdtemp(path.join(os.tmpdir(), "proser-outside-"));

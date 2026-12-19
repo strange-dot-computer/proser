@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   CompiledReviewPlan, CompiledReviewRule, DocConfig, LintFinding,
-  LintPipelineResult, LlmClient, LlmToolDefinition, ProserConfig, ReviewerLintWarning,
+  LintPipelineResult, ScanSnapshot, LlmClient, LlmToolDefinition, ProserConfig, ReviewerLintWarning,
 } from "../types.js";
 import { resolveReviewGuide, resolveRoleConfig, resolveStaticScanOptions, resolveTasteGuide, resolveRepoPath } from "../workspace/config.js";
 import { ensureProserStateDir, readTextIfExists, writeFileAtomic } from "../workspace/fs.js";
@@ -115,6 +115,10 @@ function groups(rules: CompiledReviewRule[], strategy: "single_pass" | "clustere
 }
 
 export async function runLintPipeline(params: PipelineParams): Promise<LintPipelineResult> {
+  return (await runLintPipelineWithScan(params)).lint;
+}
+
+export async function runLintPipelineWithScan(params: PipelineParams): Promise<{ lint: LintPipelineResult; scan: ScanSnapshot }> {
   const target = await resolveRepoPath(params.repoRoot, params.docConfig.target);
   const draft = params.draft ?? await readFile(path.join(params.repoRoot, target), "utf8");
   const warnings: string[] = [];
@@ -142,7 +146,7 @@ export async function runLintPipeline(params: PipelineParams): Promise<LintPipel
     macroCount: rules.filter(rule => rule.kind === "macro_reviewer").length,
   };
   const focused = rules.filter(rule => rule.kind === "focused_scan");
-  if (!focused.length) return result;
+  if (!focused.length) return { lint: result, scan };
   const requested = params.strategy ?? params.config.review?.lintStrategy ?? "auto";
   let strategy: "single_pass" | "clustered" | "fanout" = requested === "auto" ? "clustered" : requested;
   if (requested === "auto") {
@@ -176,7 +180,7 @@ export async function runLintPipeline(params: PipelineParams): Promise<LintPipel
     if (!unique.has(key)) unique.set(key, finding);
   }
   const candidates = [...unique.values()].map((finding, index) => ({ ...finding, id: String(index + 1) }));
-  if (!candidates.length) return result;
+  if (!candidates.length) return { lint: result, scan };
   let verdicts: { id: string; verdict: string; dropReason?: string; suggestion?: string }[] = [];
   const moderate = params.config.review?.lintModeration !== false;
   if (moderate) {
@@ -205,5 +209,5 @@ export async function runLintPipeline(params: PipelineParams): Promise<LintPipel
     };
     result.findings.push(kept);
   }
-  return result;
+  return { lint: result, scan };
 }
