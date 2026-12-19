@@ -1,3 +1,4 @@
+import { runLintPipeline } from "../roles/lint-pipeline.js";
 import path from "node:path";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import { runEditorialCritic } from "../roles/critic.js";
@@ -908,4 +909,10 @@ export async function getWorkspaceStatus(
     researchMode: resolveResearchMode(config),
     docs,
   };
+}
+
+export async function lintDocument(params: { repoRoot: string; doc: string; llm: LlmClient } & ModelOverrideOptions) {
+  const config = applyModelOverride(await loadConfig(params.repoRoot), params);
+  const { entry } = resolveDocEntry(config, params.doc);
+  return runLintPipeline({ ...params, config, docConfig: entry });
 }

@@ -298,6 +298,7 @@ describe("Proser interactive Pi extension", () => {
     const h = createHarness();
     const target = path.join(repo, "README.md");
     const requests: LlmRequest[] = [];
+    await writeFile(path.join(repo, ".proser/REVIEW.md"), "- Prefer concrete CLI terminology.");
     const forkCalls: Context[] = [];
     const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const prefix = [
@@ -330,9 +331,24 @@ describe("Proser interactive Pi extension", () => {
       llmOverride: {
         async complete(req) {
           requests.push(req);
+          if (req.role === "lintScanner" || req.role === "lintModerator") {
+            expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+            const tool = req.tools?.[0].name;
+            const result = tool === "submit_compiled_review"
+              ? { rules: [{ id: "voice", rule: "Prefer concrete CLI terminology", kind: "focused_scan" }] }
+              : tool === "submit_lint_scan"
+                ? { findings: [{ quote: "Demo is a CLI.", detail: "Name the command.", suggestion: "Try Demo." }, { quote: "# Demo", detail: "Review title.", suggestion: "Change title." }] }
+                : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Run Demo." }, { id: "2", verdict: "drop", dropReason: "Fine" }] };
+            if (tool !== "submit_compiled_review") expect(JSON.stringify(req.messages)).toContain("Demo is a CLI.");
+            return { text: JSON.stringify(result), toolCalls: [], stopReason: "stop" };
+          }
           expect(await readFile(target, "utf8")).toContain("Initial text.");
           const text = req.role === "critic" ? JSON.stringify({
             pillars: { voice_anti_slop: 2 },
+            lintWarnings: [
+              { quote: "new horizons.", detail: "Stale wording.", suggestion: "Name the CLI." },
+              { quote: "# Demo", detail: "Review the title.", suggestion: "Demo CLI" },
+            ],
             findings: [{
               category: "voice", pillar: "voice_anti_slop", quote: "A gateway to new horizons.",
               detail: "The opening is abstract.", suggestion: "Name the CLI directly.",
@@ -343,7 +359,7 @@ describe("Proser interactive Pi extension", () => {
       },
     });
     await h.handlers.get("context_with_system")![0]({ messages: prefix }, ctx);
-    await h.tools.get("draft_doc").execute("dispatch", {
+    const drafted = await h.tools.get("draft_doc").execute("dispatch", {
       lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN", background: "FACT_BACKGROUND_TOKEN",
     }, undefined, undefined, ctx);
     expect(forkCalls).toHaveLength(1);
@@ -354,7 +370,7 @@ describe("Proser interactive Pi extension", () => {
     expect(JSON.stringify(forkCalls[0])).not.toContain("REVIEWER_ONLY_TOKEN");
     expect(prefix).toHaveLength(2);
     expect(h.entries).toEqual([]);
-    expect(requests.map((req) => req.role)).toEqual(["writer", "writer", "writer", "critic", "writer"]);
+    expect(requests.map((req) => req.role)).toEqual(["writer", "writer", "writer", "critic", "writer", "lintScanner", "lintScanner", "lintModerator"]);
     expect((requests[0].tools ?? []).map((t) => t.name)).toEqual([
       "read_doc",
       "exploration_agent",
@@ -367,6 +383,14 @@ describe("Proser interactive Pi extension", () => {
     expect(repair).toContain("FACT_BACKGROUND_TOKEN");
     expect(repair).not.toContain("REVIEWER_ONLY_TOKEN");
     expect(repair).not.toContain("INITIAL_STEER_TOKEN");
+    expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+    expect(drafted.details.lintWarnings).toMatchObject([
+      { quote: "Demo is a CLI.", suggestion: "Run Demo.", severity: "advisory" },
+    ]);
+    const review = JSON.parse(await readFile(path.join(repo, drafted.details.runDir, "review.json"), "utf8"));
+    expect(review.postLint.findings).toEqual([drafted.details.lintWarnings[0]]);
+    const linted = await h.tools.get("lint_doc").execute("lint", { doc: "README.md" }, undefined, undefined, ctx);
+    expect(linted.details.findings).toEqual(review.postLint.findings);
     expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
   });
 

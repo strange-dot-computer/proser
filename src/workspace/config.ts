@@ -18,6 +18,8 @@ import type {
 import { ensureProserStateDir, readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
 
 export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
+  lintScanner: "low",
+  lintModerator: "medium",
   researcher: "medium",
   planner: "medium",
   writer: "low",
@@ -45,12 +47,14 @@ export function createDefaultConfig(): ProserConfig {
   return {
     defaults: {},
     roles: {
+      lintScanner: {},
+      lintModerator: {},
       researcher: { reasoning: "medium" },
       planner: { reasoning: "medium" },
       writer: {},
       verifier: { reasoning: "medium" },
       coldReader: { reasoning: "low" },
-      critic: { reasoning: "medium" },
+      critic: {},
       tasteObserver: { reasoning: "low" },
     },
     docs: {},
@@ -433,6 +437,9 @@ export function resolvePlanLintOptions(
 export function resolveStaticScanOptions(config: ProserConfig): StaticScanOptions {
   return {
     forbidEmDash: config.lint?.forbidEmDash ?? false,
+    forbidHeadingTrailingPeriod: config.lint?.forbidHeadingTrailingPeriod,
+    headingKeywords: config.lint?.headingKeywords,
+    repeatedOpenerMinRun: config.lint?.repeatedOpenerMinRun ?? 3,
     ...(config.lint?.bannedPatterns ? { bannedPatterns: config.lint.bannedPatterns } : {}),
     coldOpenJargon: config.lint?.coldOpenJargon,
     maxParagraphWords: config.lint?.maxParagraphWords ?? 85,
@@ -564,8 +571,9 @@ export function resolveRoleConfig(
   override?: ModelOverrideOptions,
 ): ResolvedRoleModelConfig {
   const roleCfg = config.roles[role] ?? {};
-  const provider = roleCfg.provider ?? override?.provider ?? config.defaults.provider;
-  const model = roleCfg.model ?? override?.model ?? config.defaults.model;
+  const critic = role === "lintScanner" || role === "lintModerator" ? config.roles.critic : undefined;
+  const provider = roleCfg.provider ?? critic?.provider ?? override?.provider ?? config.defaults.provider;
+  const model = roleCfg.model ?? critic?.model ?? override?.model ?? config.defaults.model;
   const missing: ("provider" | "model")[] = [];
   if (!provider) missing.push("provider");
   if (!model) missing.push("model");
@@ -575,7 +583,7 @@ export function resolveRoleConfig(
   return {
     provider: provider!,
     model: model!,
-    reasoning: roleCfg.reasoning ?? DEFAULT_ROLE_REASONING[role],
+    reasoning: roleCfg.reasoning ?? critic?.reasoning ?? DEFAULT_ROLE_REASONING[role],
   };
 }
 
@@ -656,7 +664,7 @@ export async function initWorkspace(
 
 export function resolveCrossFamilyRoleConfig(
   config: ProserConfig,
-  role: "writer" | "critic",
+  role: "writer" | "critic" | "lintScanner" | "lintModerator",
   _avoidProvider: string | readonly string[] | undefined,
   availablePiModels: readonly { provider: string; id: string }[],
   surface?: DocSurface,

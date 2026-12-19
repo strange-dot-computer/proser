@@ -33,7 +33,7 @@ describe("runStaticScan", () => {
       "```text", "Because it obtains.", "```",
     ].join("\n"));
     const snapshot = await runStaticScan(repo, "README.md", resolveStaticScanOptions(config));
-    expect(snapshot.lintIssues).toEqual([]);
+    expect(snapshot.lintIssues.map(i => i.kind)).toEqual(["repeated-opener"]);
     expect(snapshot.proseTelemetry).toMatchObject({
       wordCount: 14,
       paragraphWordCounts: [4, 7, 3],
@@ -82,7 +82,7 @@ describe("runStaticScan", () => {
       "utf8",
     );
 
-    const snapshot = await runStaticScan(repo, "README.md");
+    const snapshot = await runStaticScan(repo, "README.md", { forbidEmDash: true });
 
     expect(snapshot.packageMeta?.name).toBe("demo-tool");
     expect(snapshot.markdownDocs.find((d) => d.path === "docs/setup.md")?.anchors).toContain(
@@ -182,4 +182,35 @@ describe("runStaticScan", () => {
       "packages/site/content/intro.md",
     ]);
   });
+});
+
+it("flags configured heading checks and adjacent openers outside fences", async () => {
+  const repo = await makeTempRepo();
+  const draft = [
+    "# SQL.", "# SQLish...", "# Using `SQL`",
+    "One thing.", "", "One more.", "", "One last.",
+    "", "Other.", "", "One again.", "",
+    "```", "# SQL.", "One code.", "One code.", "One code.", "```",
+  ].join("\n");
+  const scan = await runStaticScan(repo, "README.md", {
+    forbidHeadingTrailingPeriod: true, headingKeywords: ["SQL"],
+  }, draft);
+  expect(scan.lintIssues.map(i => i.kind).sort()).toEqual([
+    "heading-trailing-period", "repeated-opener", "unformatted-keyword-heading",
+  ]);
+});
+
+it.each([
+  ["sibling openings across body blocks", "## A\n\nGenerates one.\n\n```js\ncode\n```\n\n### Child\n\nOther text.\n\n## B\n\nGenerates two.\n\n- Item\n\n## C\n\nGenerates three.", 1],
+  ["adjacent subsection openings", "## A\n\nRun first.\n\nOther prose.\n\n## B\n\nRun second.\n\n## C\n\nRun third.", 1],
+  ["sibling list items with children", "- Run first\n  - Child\n- Run second\n- Run third", 1],
+  ["non-adjacent paragraph repeats", "Run first.\n\nOther words.\n\nRun second.\n\nDifferent words.\n\nRun third.", 0],
+  ["fenced interruption", "Run first.\n\nRun second.\n\n~~~\nRun code.\n~~~\n\nRun third.", 0],
+])("checks repeated openers in %s", async (_label, draft, count) => {
+  const repo = await makeTempRepo();
+  const result = await runStaticScan(repo, "README.md", {}, draft);
+  expect(result.lintIssues.filter(issue => issue.kind === "repeated-opener")).toHaveLength(count);
+  if (_label === "non-adjacent paragraph repeats") {
+    expect(result.proseTelemetry?.repeatedOpeners).toContainEqual(expect.objectContaining({ opener: "Run", count: 3 }));
+  }
 });

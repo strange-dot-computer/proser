@@ -7,6 +7,7 @@ Proser is a writing harness built on `pi-ai` and `pi` that separates an interact
 Read these specifications before designing or modifying core behavior:
 
 - [Architecture specification](./docs/specs/architecture.md)
+- [Lint pipeline specification](./docs/specs/lint-pipeline.md)
 - [Plan format and role contracts](./docs/specs/plan-format-and-prompts.md)
 
 ## Core boundaries
@@ -15,7 +16,7 @@ Read these specifications before designing or modifying core behavior:
 - Keep durable configuration and editorial guides at top-level `.proser/` (`config.json`, `PRODUCT.md`, `TASTE.md`, `EDITORIAL.md`, `PLANS.md`, `WRITER.md`, `REVIEW.md`, `surfaces/`, `exemplars/`, optional `plans/`), and store all ephemeral runtime state under `.proser/state/` (self-ignored via `.proser/state/.gitignore`).
 - Load global configuration, credentials, and guides from both `$XDG_CONFIG_HOME/proser` (`~/.config/proser/`) and `~/.proser/`, treating `~/.proser/` as canonical when both exist.
 - Enforce direct-edit boundaries in `src/pi/intent-guard.ts`: allow direct `edit`/`write` on `.proser/config.json`, `.proser/` guides and plans, and bound in-repo editorial briefs; route documentation prose drafting through `draft_doc` (except explicit turn-scoped surgical edits); block direct edits under `.proser/state/**`.
-- Support all `pi-ai` providers (OAuth subscriptions, API keys, gateways, and local endpoints) with user-configured per-role model and reasoning-effort routing. Do not hardcode a model vendor, default model, or repository names in `src/`.
+- Support all `pi-ai` providers (OAuth subscriptions, API keys, gateways, and local endpoints) with user-configured per-role model and reasoning-effort routing. Do not hardcode a model vendor, default model, or repository names in `src/`. When advising users or configuring `.proser/config.json` for linguistic and prose-taste lints (`roles.lintScanner`, `roles.lintModerator`, `roles.critic`), note that offline evals indicated the Gemini model family (Helium and above) performs best on these lints.
 - Keep `lint.forbidEmDash` opt-in (`false` by default) for public users while omitting Unicode `U+2014` em dashes in Proser's own prompts, UI copy, documentation, and specifications.
 
 ## Verification

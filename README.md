@@ -105,7 +105,9 @@ Durable editorial context lives in `.proser/` and can be committed alongside you
 
 Personal preferences and defaults layer globally from `~/.config/proser/` (`$XDG_CONFIG_HOME/proser/`) and `~/.proser/`, letting your core writing taste follow you across repositories while each repo overrides product and surface rules.
 
-Model routing is built on `@earendil-works/pi-ai` and supports OAuth subscriptions, API keys, gateways, and local endpoints, with per-role model and reasoning-effort settings in `config.json`.
+Model routing is built on `@earendil-works/pi-ai` and supports OAuth subscriptions, API keys, gateways, and local endpoints, with per-role model and reasoning-effort settings in `config.json` (including `roles.lintScanner` and `roles.lintModerator` for the three-tier `REVIEW.md` lint pipeline).
+
+Offline evaluations across real documentation drafts indicated that the **Gemini model family (Helium and above)** performs best on linguistic and prose-taste lints such as distal back-references, heading grammar parallelism, and subtle phrasing checks. Proser keeps model selection user-configured, so configuring a Gemini Helium-tier or higher model for `roles.lintScanner` (and a frontier model for `roles.lintModerator` and `roles.critic`) is a strong default when you have Gemini access.
 
 ## Delegation and coding-agent integration
 
@@ -124,5 +126,6 @@ When a code change and its documentation belong in the same coding-agent session
 ## Architecture and specifications
 
 - [Architecture specification](./docs/specs/architecture.md): Agent boundaries, drafting lifecycle, `.proser/` state model, and system invariants.
+- [Lint pipeline specification](./docs/specs/lint-pipeline.md): Three-tier harness-managed lint architecture, `REVIEW.md` compilation, and eval-backed model guidance.
 - [Plan format and role contracts](./docs/specs/plan-format-and-prompts.md): Brief conventions, layered taste and surface guides, role contracts, and host integration.
 - [Agent guidance](./AGENTS.md): Repository conventions and boundaries for contributors and coding agents.

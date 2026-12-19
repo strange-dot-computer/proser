@@ -104,6 +104,10 @@ export class PiAiClient implements LlmClient {
       });
   }
 
+  supportsPromptCache(provider: string, model: string): boolean {
+    return Boolean(this.models.getModel(provider, model)?.promptCache);
+  }
+
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = this.models.getModel(request.provider, request.model);
     if (!model) {

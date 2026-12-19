@@ -363,10 +363,12 @@ export async function completeWithTerminalTool<T>(params: {
   llm: LlmClient;
   request: Omit<LlmRequest, "tools">;
   tool: LlmToolDefinition;
+  retryInvalidOutput?: boolean;
 }): Promise<T> {
   const messages: LlmMessage[] = [...params.request.messages];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const attempts = params.retryInvalidOutput === false ? 1 : 2;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const response = await params.llm.complete({
       ...params.request,
       messages,
@@ -383,7 +385,7 @@ export async function completeWithTerminalTool<T>(params: {
       return parsed.value;
     }
 
-    if (attempt === 1) {
+    if (attempt === attempts - 1) {
       throw parsed.error;
     }
 
@@ -402,3 +404,65 @@ export async function completeWithTerminalTool<T>(params: {
 
   throw new Error(`Model did not call ${params.tool.name}.`);
 }
+
+export const SUBMIT_LINT_SCAN_TOOL: LlmToolDefinition = {
+  name: "submit_lint_scan",
+  description: "Submit grounded lint candidates.",
+  parameters: {
+    type: "object",
+    properties: { findings: { type: "array", items: { ...LINT_WARNING_SCHEMA, required: ["rule", "quote", "detail", "suggestion"] } } },
+    required: ["findings"],
+  },
+};
+
+export const SUBMIT_LINT_MODERATION_TOOL: LlmToolDefinition = {
+  name: "submit_lint_moderation",
+  description: "Return a verdict for every candidate ID.",
+  parameters: {
+    type: "object",
+    properties: {
+      verdicts: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            verdict: { type: "string", enum: ["keep_blocking", "keep_advisory", "drop"] },
+            dropReason: { type: "string" },
+            suggestion: { type: "string" },
+          },
+          required: ["id", "verdict"],
+        },
+      },
+    },
+    required: ["verdicts"],
+  },
+};
+
+export const SUBMIT_COMPILED_REVIEW_TOOL: LlmToolDefinition = {
+  name: "submit_compiled_review",
+  description: "Classify review rules for harness execution.",
+  parameters: {
+    type: "object",
+    properties: {
+      rules: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            rule: { type: "string" },
+            kind: { type: "string", enum: ["deterministic", "focused_scan", "macro_reviewer"] },
+            lens: { type: "string" },
+            check: { type: "string", enum: ["heading-trailing-period", "unformatted-keyword-heading", "repeated-opener", "em-dash", "banned-pattern"] },
+            patterns: { type: "array", items: { type: "string" } },
+            keywords: { type: "array", items: { type: "string" } },
+            minRun: { type: "integer" },
+          },
+          required: ["id", "rule", "kind"],
+        },
+      },
+    },
+    required: ["rules"],
+  },
+};

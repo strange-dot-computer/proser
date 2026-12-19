@@ -5,6 +5,7 @@ import {
   coldReadDocument,
   compileDocument,
   critiqueDocument,
+  lintDocument,
   getWorkspaceStatus,
   planDocument,
   reviseDocument,
@@ -272,6 +273,15 @@ export function createProserMcpServer(defaultRepoRoot: string): McpServer {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
     },
+  );
+
+  server.tool(
+    "proser_lint",
+    "Run read-only prose lint checks on a document.",
+    { doc: z.string(), provider: z.string().optional(), model: z.string().optional(), cwd: z.string().optional() },
+    async ({ doc, provider, model, cwd }) => ({
+      content: [{ type: "text", text: JSON.stringify(await lintDocument({ repoRoot: cwd ?? defaultRepoRoot, doc, provider, model, llm }), null, 2) }],
+    }),
   );
 
   return server;

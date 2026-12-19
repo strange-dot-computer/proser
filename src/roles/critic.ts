@@ -103,7 +103,7 @@ interface RawPairwisePassResponse {
   preferenceAttribution?: unknown;
 }
 
-function normalizeForQuoteMatch(text: string): string {
+export function normalizeForQuoteMatch(text: string): string {
   return text
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
