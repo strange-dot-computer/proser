@@ -57,7 +57,7 @@ export async function runCompare(cwd: string, inputPath?: string, initialMode?: 
   function openRound(pool: HumanReviewCandidate[], followUp: boolean): ComparisonRound {
     const [a, b] = shuffleBlindOptions(pool);
     return {
-      scoped: Boolean(run.section || run.span),
+      scoped: Boolean(run.section || run.span || run.block),
       options: draftLabels([draftByRank.get(a.rank)!, draftByRank.get(b.rank)!]),
       indicator: multipleRounds ? formatComparisonRound(followUp ? 2 : 1, 2) : undefined,
       async onSubmit(submission) {

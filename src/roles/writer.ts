@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   extractSectionContext,
-  extractSpanContext,
+  extractSpanContext, extractBlockContext, spliceBlock,
   spliceSpan,
   extractPlanInvariants,
   extractMechanicalAnchors,
@@ -266,6 +266,7 @@ export async function runZeroContextWriter(params: {
   anchored?: boolean;
   targetSection?: string;
   targetSpan?: string;
+  targetBlock?: string;
   steerPrompt?: string;
   background?: string;
   peerDocs?: string[];
@@ -307,6 +308,7 @@ export async function runZeroContextWriter(params: {
 
   const before = existingDocRaw ?? "";
   const existingDoc = params.draftBase ?? before;
+  const originalBlock = params.targetBlock ? extractBlockContext(before, params.targetBlock) : undefined;
   const prevEntry = (await loadState(params.repoRoot)).docs[params.docSlug];
   const sessionName = getWriterSessionName(params.docSlug);
   const writerSessionName = params.shadowRubricInWriter ? `${sessionName}.eval-shadow` : sessionName;
@@ -385,8 +387,8 @@ export async function runZeroContextWriter(params: {
       }
     }
 
-    if (params.targetSpan) {
-      const ctx = extractSpanContext(existingDoc, params.targetSpan);
+    if (params.targetBlock || params.targetSpan) {
+      const ctx = originalBlock ? { ...originalBlock, target: existingDoc.slice(originalBlock.before.length, existingDoc.length - originalBlock.after.length) } : extractSpanContext(existingDoc, params.targetSpan!);
       userParts.push("## Frozen preceding context", ctx.before, "## Target passage", ctx.target, "## Frozen following context", ctx.after, "Output only the replacement passage.");
     } else if (effectiveLifecycle === "fresh_section" && params.targetSection) {
       const ctx = extractSectionContext(existingDoc, params.targetSection);
@@ -428,7 +430,7 @@ export async function runZeroContextWriter(params: {
     surfaceGuide: guides.surface,
     allowResearchTools,
     targetSection: params.targetSection,
-    targetSpan: params.targetSpan,
+    targetSpan: params.targetBlock ?? params.targetSpan,
   });
 
   if (guides.product) systemPrompt += `\n\n## Product context\n${guides.product}`;
@@ -553,7 +555,7 @@ export async function runZeroContextWriter(params: {
   }
 
   const finalDoc =
-    params.targetSpan ? spliceSpan(existingDoc, params.targetSpan, parsed.markdown) : effectiveLifecycle === "fresh_section" && params.targetSection
+    params.targetBlock ? spliceBlock(before, params.targetBlock, parsed.markdown) : params.targetSpan ? spliceSpan(existingDoc, params.targetSpan, parsed.markdown) : effectiveLifecycle === "fresh_section" && params.targetSection
       ? spliceSection(existingDoc, params.targetSection, parsed.markdown)
       : `${parsed.markdown}\n`;
 
@@ -621,6 +623,7 @@ export async function runIndependentDraft(params: {
   blindToCurrentDoc: boolean;
   targetSection?: string;
   targetSpan?: string;
+  targetBlock?: string;
   adversarial?: boolean;
   direction?: string;
   background?: string;
@@ -678,8 +681,8 @@ export async function runIndependentDraft(params: {
     }
   }
 
-  if (params.targetSpan) {
-    const ctx = extractSpanContext(before, params.targetSpan);
+  if (params.targetBlock || params.targetSpan) {
+    const ctx = params.targetBlock ? extractBlockContext(before, params.targetBlock) : extractSpanContext(before, params.targetSpan!);
     userParts.push("## Frozen preceding context", ctx.before, "## Frozen following context", ctx.after, "## Target passage", params.blindToCurrentDoc ? "Draft a fresh replacement passage." : ctx.target, "Output only the replacement passage.");
   } else if (isSection && params.targetSection) {
     const ctx = extractSectionContext(before, params.targetSection);
@@ -724,7 +727,7 @@ export async function runIndependentDraft(params: {
     surfaceGuide: guides.surface,
     allowResearchTools,
     targetSection: params.targetSection,
-    targetSpan: params.targetSpan,
+    targetSpan: params.targetBlock ?? params.targetSpan,
   })}${guides.product ? `\n\n## Product context\n${guides.product}` : ""}
 
 Independent drafting rules:
@@ -909,12 +912,12 @@ Independent drafting rules:
     markdown: opt.markdown,
     passage: opt.markdown,
     after:
-      params.targetSpan ? spliceSpan(before, params.targetSpan, opt.markdown) : isSection && params.targetSection
+      params.targetBlock ? spliceBlock(before, params.targetBlock, opt.markdown) : params.targetSpan ? spliceSpan(before, params.targetSpan, opt.markdown) : isSection && params.targetSection
         ? spliceSection(before, params.targetSection, opt.markdown)
         : `${opt.markdown}\n`,
   }));
 
-  if (params.blindToCurrentDoc && !params.targetSpan && !isSection) {
+  if (params.blindToCurrentDoc && !params.targetSpan && !params.targetBlock && !isSection) {
     const anchors = extractMechanicalAnchors(before);
     for (const option of options) {
       if (anchors.leading && !option.after.includes(anchors.leading.trim())) option.after = anchors.leading + option.after;

@@ -637,7 +637,7 @@ describe("Proser interactive Pi extension", () => {
     expect(result.details.compareCommand).toBe(`proser compare ${result.details.runDir}`);
     expect(reply).toContain(result.details.compareCommand);
     expect(reply).toContain("#### Candidate 2 - 4.0/5");
-    expect(reply).toContain("Architecture-first opening.");
+    expect(reply).toContain("[1.1] Architecture-first opening.");
     expect(reply).not.toContain("fast-paced world");
     expect(reply).not.toMatch(/\bfork\b/i);
     expect(await readFile(target, "utf8")).toContain("Workflow-first opening.");
@@ -665,11 +665,27 @@ describe("Proser interactive Pi extension", () => {
 
     const assembled = await h.tools.get("assemble_draft").execute(
       "assemble", { doc: "README.md", run_dir: result.details.runDir,
-        base: "candidate-2", replacements: [{ target_quote: "Architecture-first opening.", replacement: "Combined opening." }] },
+        base: "candidate-2", ops: [{ op: "replace", target: "1.1", with_text: "Combined opening." }] },
       undefined, undefined, ctx,
     );
     expect(assembled.details.assembledOverride).toMatchObject({ base: "candidate-2" });
     expect(await readFile(target, "utf8")).toContain("Combined opening.\n\nCompact body.");
+
+    const numbered = await h.tools.get("read_doc").execute("numbered", { doc: "README.md", numbered: true }, undefined, undefined, ctx);
+    expect(numbered.content[0].text).toContain("[1.1] Combined opening.");
+    const picked = await h.tools.get("assemble_draft").execute("pick", {
+      doc: "README.md", run_dir: result.details.runDir, pick: ["2:1.0", "current:1.1", "2:1.2"],
+    }, undefined, undefined, ctx);
+    expect(picked.details.assembledOverride.pick).toEqual(["2:1.0", "current:1.1", "2:1.2"]);
+    expect(await readFile(target, "utf8")).toBe("# Demo\n\nCombined opening.\n\nCompact body.\n");
+
+    const scoped = await h.tools.get("draft_doc").execute("block", { direction: "Revise the opening.", block: "1.1" }, undefined, undefined, ctx);
+    expect(scoped.details.runDir).toBeTruthy();
+    const scopedReview = JSON.parse(await readFile(path.join(repo, scoped.details.runDir, "review.json"), "utf8"));
+    expect(scopedReview.block).toBe("1.1");
+    const scopedText = await readFile(target, "utf8");
+    expect(scopedText.startsWith("# Demo\n\n")).toBe(true);
+    expect(scopedText.endsWith("\n\nCompact body.\n")).toBe(true);
 
   });
 

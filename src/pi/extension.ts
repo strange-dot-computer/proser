@@ -14,7 +14,7 @@ import { COMPARE_HEADER_COPY } from "../tui/copy.js";
 import { describeReviewRound, listPendingHumanReviews, markHumanReviewIngested, pendingReviewRounds, readHumanReviewCandidate } from "../workspace/human-review.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
-import { assembleMarkdown, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
+import { assembleBlockTree, formatNumberedMarkdown, extractBlockContext, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import {
@@ -1414,6 +1414,7 @@ export function registerProserPiExtension(
     parameters: {
       type: "object",
       properties: {
+        numbered: { type: "boolean", description: "Show block coordinates for assembly and scoped drafting." },
         doc: {
           type: "string",
           description: "Repo-relative markdown path or configured doc slug (e.g. README.md, docs/getting-started.md).",
@@ -1435,7 +1436,7 @@ export function registerProserPiExtension(
         (await readTextIfExists(path.resolve(target.repoRoot, target.entry.target))) ??
         `(target document does not exist yet: ${target.entry.target})`;
       return {
-        content: [{ type: "text", text: content }],
+        content: [{ type: "text", text: params.numbered === true ? formatNumberedMarkdown(content) : content }],
         details: { target: target.entry.target, surface: target.entry.surface },
       };
     },
@@ -1896,6 +1897,7 @@ export function registerProserPiExtension(
           description: "Editorial intent, framing, and structural direction for the draft.",
         },
         span: { type: "string", description: "Exact unique passage to vary." },
+        block: { type: "string", description: "Block ID or range, such as 2.1..2.2." },
         angles: { type: "array", items: { type: "string" }, description: "Distinct exploratory framing angles." },
         section: {
           type: "string",
@@ -1956,6 +1958,7 @@ export function registerProserPiExtension(
         const direction = String(params.direction ?? params.steer_prompt ?? "").trim();
         const explore = params.explore === true;
         const span = typeof params.span === "string" ? params.span : undefined;
+        const block = typeof params.block === "string" ? params.block : undefined;
         const angles = Array.isArray(params.angles) ? params.angles.map(String) : [];
         const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
         const background = typeof params.background === "string" ? params.background : undefined;
@@ -1992,6 +1995,14 @@ export function registerProserPiExtension(
         }
         const beforeOnDisk = await readTextIfExists(absolutePath);
         const before = beforeOnDisk ?? "";
+        if (block !== undefined) {
+          try {
+            if (section || span !== undefined) throw new Error("Provide either section, span, or block.");
+            extractBlockContext(before, block);
+          } catch (error) {
+            return { content: [{ type: "text", text: String(error) }], details: { error: "invalid_block" } };
+          }
+        }
         if (span !== undefined) {
           const context = extractSpanContext(before, span);
           if (section || !context.found) {
@@ -2038,7 +2049,7 @@ export function registerProserPiExtension(
         }
 
         const effectiveLifecycle: WriterLifecycleMode = section ? "fresh_section" : "fresh_doc";
-        const exploratory = explore || (!section && !span && (state?.writerTurnCount ?? 0) === 0);
+        const exploratory = explore || (!section && !span && !block && (state?.writerTurnCount ?? 0) === 0);
         const planContent = entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null;
         const generationTasks: Array<{ label: string; run: () => Promise<{ candidates: DraftCandidate[]; gaps: WriterGap[] }> }> = [];
 
@@ -2053,7 +2064,7 @@ export function registerProserPiExtension(
                   repoRoot,
                   docConfig: entry,
                   direction,
-                  targetSection: section, targetSpan: span,
+                  targetSection: section, targetSpan: span, targetBlock: block,
                   mode: "faithful",
                 });
                 if (parsed.status === "needs_info") {
@@ -2063,7 +2074,7 @@ export function registerProserPiExtension(
                   candidates: [{
                     source: "proposed_faithful",
                     angle: "Requested wording applied faithfully",
-                    after: assembleForkDraft(before, parsed.markdown, section, span),
+                    after: assembleForkDraft(before, parsed.markdown, section, span, block),
                     passage: parsed.markdown,
                     model: forkModelLabel,
                     isProposedFaithful: true,
@@ -2082,7 +2093,7 @@ export function registerProserPiExtension(
                 exec: options?.execOverride,
                 lifecycle: effectiveLifecycle,
                 anchored: true,
-                targetSection: section, targetSpan: span,
+                targetSection: section, targetSpan: span, targetBlock: block,
                 steerPrompt: `Apply the requested wording below faithfully with minimal surrounding integration; keep the proposed phrasing intact rather than rewriting it.\n\n${direction}`,
                 background,
                 dryRun: true,
@@ -2115,7 +2126,7 @@ export function registerProserPiExtension(
                 repoRoot,
                 docConfig: entry,
                 direction,
-                targetSection: section, targetSpan: span,
+                targetSection: section, targetSpan: span, targetBlock: block,
                 mode: "default",
               });
               if (parsed.status === "needs_info") {
@@ -2125,7 +2136,7 @@ export function registerProserPiExtension(
                 candidates: [{
                   source: "history_iterative",
                   angle: "Primary revision",
-                  after: assembleForkDraft(before, parsed.markdown, section, span),
+                  after: assembleForkDraft(before, parsed.markdown, section, span, block),
                   passage: parsed.markdown,
                   model: forkModelLabel,
                 }],
@@ -2151,7 +2162,7 @@ export function registerProserPiExtension(
             run: async () => {
               const result = await runIndependentDraft({
                 repoRoot, docSlug: slug, docConfig: entry, config: adversarial ? challengerConfig : config, llm,
-                blindToCurrentDoc: blind, targetSection: section, targetSpan: span,
+                blindToCurrentDoc: blind, targetSection: section, targetSpan: span, targetBlock: block,
                 direction: guidance, background, peerDocs, allowResearchTools, adversarial,
                 exec: options?.execOverride,
               });
@@ -2419,11 +2430,11 @@ export function registerProserPiExtension(
         const appliedRank = appliedIndex + 1;
         const appliedCand = ranked[appliedIndex]!;
 
-        const passageNorm = section || span ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
+        const passageNorm = section || span || block ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
         const actionableFindings = appliedCand.isProposedFaithful
           ? []
           : repairFindings
-              .filter(({ quote }) => !(section || span) || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
+              .filter(({ quote }) => !(section || span || block) || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
               .slice(0, 2);
         if (actionableFindings.length > 0 && (config.review?.maxRepairPasses ?? 1) > 0 && (preFlightRecord?.status === "critique" || config.review?.autoRepair === true || (config.review?.maxRepairPasses ?? 0) > 0)) {
           const repaired = await runZeroContextWriter({
@@ -2436,7 +2447,7 @@ export function registerProserPiExtension(
             allowResearchTools,
             exec: options?.execOverride,
             lifecycle: effectiveLifecycle,
-            targetSection: section, targetSpan: span ? appliedCand.passage : undefined,
+            targetSection: section, targetSpan: span ? appliedCand.passage : undefined, targetBlock: block,
             draftBase: appliedCand.after,
             dryRun: true,
             background,
@@ -2504,6 +2515,7 @@ export function registerProserPiExtension(
             target: entry.target,
             section: section ?? null,
             span: span ?? null,
+            block: block ?? null,
             explore,
             directDriven,
             appliedCandidate: appliedRank,
@@ -2644,7 +2656,7 @@ export function registerProserPiExtension(
           const cand = ranked[idx]!;
           const rank = idx + 1;
           const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
-          const previewSource = section || span ? cand.passage : cand.after;
+          const previewSource = formatNumberedMarkdown(cand.after);
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
           const tags = [
             ...(idx === appliedIndex ? ["[applied]"] : []),
@@ -2703,19 +2715,22 @@ export function registerProserPiExtension(
   pi.registerTool({
     name: "assemble_draft",
     label: "Assemble Draft",
-    description: "Combine sections and exact passages from current text and ranked candidates deterministically.",
+    description: "Combine numbered Markdown blocks from current text and ranked candidates. Use pick for an ordered sequence or base and ops to patch original block coordinates.",
     parameters: {
       type: "object",
       properties: {
         doc: { type: "string" },
         run_dir: { type: "string" },
         base: { type: "string" },
-        sections: { type: "array", items: { type: "object", properties: {
-          section: { type: "string" }, from: { type: "string" }, source_section: { type: "string" },
-        }, required: ["section", "from"] } },
-        replacements: { type: "array", items: { type: "object", properties: {
-          target_quote: { type: "string" }, replacement: { type: "string" }, from: { type: "string" }, source_section: { type: "string" },
-        }, required: ["target_quote"] } },
+        pick: { type: "array", items: { anyOf: [
+          { type: "string" }, { type: "object", properties: { from: { type: "string" }, block: { type: "string" }, text: { type: "string" } } },
+        ] }, description: "Ordered source:block references or inline text bridges." },
+        ops: { type: "array", items: { type: "object", properties: {
+          op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move"] },
+          target: { type: "string" }, with: { type: "string" }, with_text: { type: "string" },
+          before: { type: "string" }, after: { type: "string" },
+        }, required: ["op", "target"] } },
+        include_frontmatter: { type: "boolean" },
         reason: { type: "string" },
       },
       required: ["run_dir"],
@@ -2746,11 +2761,12 @@ export function registerProserPiExtension(
             if (text !== null) sources[match[1]] = sources[`candidate-${match[1]}`] = text;
           }
           const operations = {
-            base: String(params.base ?? "current"),
-            sections: (Array.isArray(params.sections) ? params.sections : []).map(op => ({ section: String(op.section), from: String(op.from), sourceSection: op.source_section })),
-            replacements: (Array.isArray(params.replacements) ? params.replacements : []).map(op => ({ targetQuote: String(op.target_quote), replacement: op.replacement, from: op.from, sourceSection: op.source_section })),
+            base: typeof params.base === "string" ? params.base : undefined,
+            pick: Array.isArray(params.pick) ? params.pick : undefined,
+            ops: Array.isArray(params.ops) ? params.ops : undefined,
+            include_frontmatter: typeof params.include_frontmatter === "boolean" ? params.include_frontmatter : undefined,
           };
-          const markdown = assembleMarkdown({ sources, ...operations });
+          const markdown = assembleBlockTree({ sources, ...operations });
           signal?.throwIfAborted();
           const state = (await loadState(repoRoot)).docs[slug];
           await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
@@ -3047,6 +3063,7 @@ export function registerProserPiExtension(
           description: "Optional repo-relative doc path or slug to anchor surrounding context and bound plan.",
         },
         span: { type: "string", description: "Exact unique passage to vary." },
+        block: { type: "string", description: "Block ID or range, such as 2.1..2.2." },
         angles: { type: "array", items: { type: "string" }, description: "Distinct exploratory framing angles." },
         section: {
           type: "string",
@@ -3093,7 +3110,8 @@ export function registerProserPiExtension(
         const explicitDoc = typeof params.doc === "string" && params.doc.trim() ? params.doc.trim() : undefined;
         const section = typeof params.section === "string" && params.section.trim() ? params.section.trim() : undefined;
         const span = typeof params.span === "string" ? params.span : undefined;
-        const effectiveDoc = explicitDoc ?? ((section || span) && focusedDoc ? focusedDoc : undefined);
+        const block = typeof params.block === "string" ? params.block : undefined;
+        const effectiveDoc = explicitDoc ?? ((section || span || block) && focusedDoc ? focusedDoc : undefined);
         const surface = typeof params.surface === "string" && params.surface.trim()
           ? (params.surface.trim() as DocSurface)
           : effectiveDoc
@@ -3117,14 +3135,14 @@ export function registerProserPiExtension(
           ...(proposals ? { proposals } : {}),
           ...(effectiveDoc ? { doc: effectiveDoc } : {}),
           ...(section ? { section } : {}),
-          span, angles: Array.isArray(params.angles) ? params.angles.map(String) : undefined,
+          span, block, angles: Array.isArray(params.angles) ? params.angles.map(String) : undefined,
           ...(typeof params.context === "string" && params.context.trim() ? { context: params.context.trim() } : {}),
           ...(typeof params.surface === "string" && params.surface.trim() ? { surface } : {}),
           ...(count !== undefined ? { count } : {}),
         });
 
         const headerLines: string[] = [
-          `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
+          `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : result.block ? ` :: block ${result.block}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
           `Goal: ${result.goal}`,
         ];
         if (result.coldChallengerOutscoredEditorial) {

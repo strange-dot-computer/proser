@@ -1,7 +1,7 @@
 import path from "node:path";
 import {
   extractSectionContext,
-  extractSpanContext,
+  extractSpanContext, extractBlockContext,
   extractPlanInvariants,
   isLeadSection,
   normalizeHeading,
@@ -39,6 +39,7 @@ export interface ExploreWordingParams {
   doc?: string;
   section?: string;
   span?: string;
+  block?: string;
   angles?: string[];
   context?: string;
   surface?: DocSurface;
@@ -62,6 +63,7 @@ export interface ExploreWordingResult {
   surface: DocSurface;
   doc?: string;
   section?: string;
+  block?: string;
   ranked: RankedWordingOption[];
   closeCall: boolean;
   pairwiseRationale?: string;
@@ -355,6 +357,7 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
   let docExcerpt: string | undefined;
   let planContent: string | undefined;
 
+  if (params.block !== undefined && (!docParam || sectionParam || params.span !== undefined)) throw new Error("A block requires a document and cannot be combined with a section or span.");
   if (params.span !== undefined && (!docParam || sectionParam)) throw new Error("A span requires a document and cannot be combined with a section.");
   if (docParam) {
     const resolved = resolveDocEntry(params.config, docParam);
@@ -368,7 +371,10 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
       absDoc ? readTextIfExists(absDoc) : Promise.resolve(null),
       absPlan ? readTextIfExists(absPlan) : Promise.resolve(null),
     ]);
-    if (params.span !== undefined) {
+    if (params.block !== undefined) {
+      const block = extractBlockContext(rawDoc ?? "", params.block);
+      docExcerpt = ["Frozen preceding context:", block.before, "Target passage:", block.target, "Frozen following context:", block.after].join("\n");
+    } else if (params.span !== undefined) {
       const span = extractSpanContext(rawDoc ?? "", params.span);
       if (!span.found) throw new Error("The span must match exactly once.");
       docExcerpt = [span.before, "Target passage:", span.target, span.after].join("\n");
@@ -656,6 +662,7 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
     surface: resolvedSurface,
     ...(resolvedTarget ? { doc: resolvedTarget } : {}),
     ...(sectionParam ? { section: sectionParam } : {}),
+    ...(params.block !== undefined ? { block: params.block } : {}),
     ranked,
     closeCall,
     ...(pairwiseRationale ? { pairwiseRationale } : {}),

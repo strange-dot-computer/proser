@@ -105,12 +105,11 @@ it("matches spans across line endings and rejects missing or ambiguous passages"
   expect(() => spliceSpan(doc, "missing", "y")).toThrow(/not found/);
 });
 
-it("assembles sections and spans from named sources", async () => {
-  const { assembleMarkdown } = await import("../src/markdown/sections.js");
-  const sources = { base: "## A\n\nold\n\n## B\n\nkeep\n", candidate: "## A\n\nnew\n" };
-  expect(assembleMarkdown({ base: "base", sources, sections: [{ section: "A", from: "candidate" }], replacements: [{ targetQuote: "keep", replacement: "done" }] })).toContain("new\n\n## B\n\ndone");
-  expect(() => assembleMarkdown({ base: "missing", sources })).toThrow(/source/i);
-  expect(() => assembleMarkdown({ base: "base", sources, sections: [{ section: "missing", from: "candidate" }] })).toThrow(/section/i);
+it("assembles original block coordinates after deleting an earlier sibling", async () => {
+  const { assembleBlockTree } = await import("../src/markdown/sections.js");
+  const sources = { current: "## A\n\nfirst\n\nsecond\n\nthird\n", "2": "## B\n\nnew\n" };
+  expect(assembleBlockTree({ sources, ops: [{ op: "delete", target: "1.1" }, { op: "replace", target: "1.3", with: "2:1.1" }] })).toBe("## A\n\nsecond\n\nnew\n");
+  expect(() => assembleBlockTree({ sources, ops: [{ op: "delete", target: "1" }, { op: "delete", target: "1.1" }] })).toThrow(/overlap/i);
 });
 
 it("removes active angles while retaining structured invariants", async () => {
@@ -129,10 +128,13 @@ it("extracts leading mechanical blocks and trailing legal sections", async () =>
   expect(anchors.trailing).toBe("## License\n\nMIT\n\n## Trademarks\n\nNames\n");
 });
 
-it("uses the destination heading when assembling a differently named source section", async () => {
-  const { assembleMarkdown } = await import("../src/markdown/sections.js");
-  const result = assembleMarkdown({ base: "base", sources: { base: "## Destination\n\nold\n", other: "## Source\n\nnew\n" }, sections: [{ section: "Destination", from: "other", sourceSection: "Source" }] });
-  expect(result).toBe("## Destination\n\nnew\n");
+it("numbers nested headings, fences and list items and assembles picks", async () => {
+  const { assembleBlockTree, formatNumberedMarkdown, parseMarkdownBlocks, resolveBlockSpan } = await import("../src/markdown/sections.js");
+  const current = "---\ntitle: X\n---\n\n# Title\n\nLead\n\n## Body\n\n### Nested\n\n- one\n- two\n\n~~~md\n# hidden\n~~~\n";
+  expect(formatNumberedMarkdown(current)).toContain("[2.1.1.2] - two");
+  expect(formatNumberedMarkdown(current)).toContain("[2.1.2] ~~~md\n# hidden");
+  expect(resolveBlockSpan(parseMarkdownBlocks(current), "2.1.0..2.1.1").target).toBe("### Nested\n\n- one\n- two");
+  expect(assembleBlockTree({ sources: { current }, pick: ["current:2.1.1.2", "current:2.1.1.1", "current:1"] })).toBe("---\ntitle: X\n---\n\n- two\n- one\n\n# Title\n\nLead\n");
 });
 
 it("respects heading depth, ambiguity, and H1 boundaries", () => {
@@ -144,4 +146,33 @@ it("respects heading depth, ambiguity, and H1 boundaries", () => {
   const result = spliceSection(doc, "### Setup", "## Setup\n\nNew child");
   expect(result).toContain("### Setup\n\nNew child\n\n# Next");
   expect(result).not.toContain("### Setup\n\n## Setup");
+});
+
+it("addresses preambles, repeated H1 headings, tables and multiline HTML", async () => {
+  const { formatNumberedMarkdown, extractBlockContext, spliceBlock } = await import("../src/markdown/sections.js");
+  const doc = "Lead\r\n\r\n# First\r\n\r\nA | B\r\n--- | ---\r\n1 | 2\r\n\r\n<div>\r\n\r\n## hidden\r\n</div>\r\n\r\n# Second\r\n\r\nLead\r\n";
+  expect(formatNumberedMarkdown(doc)).toContain("[2.1] A | B\r\n--- | ---\r\n1 | 2");
+  expect(formatNumberedMarkdown(doc)).toContain("[2.2] <div>\r\n\r\n## hidden");
+  expect(extractBlockContext(doc, "3.0").target).toBe("# Second");
+  expect(extractBlockContext(doc, "3.0..1").target).toBe("# Second\r\n\r\nLead");
+  expect(spliceBlock(doc, "3.1", "New")).toBe(doc.slice(0, -6) + "New\r\n");
+  expect(() => extractBlockContext(doc, "4.1")).toThrow(/not found/);
+});
+
+it("moves original nodes and inserts beside a deleted node without shifting later targets", async () => {
+  const { assembleBlockTree } = await import("../src/markdown/sections.js");
+  const sources = { current: "## A\r\n\r\na\r\n\r\nb\r\n\r\nc\r\n" };
+  expect(assembleBlockTree({ sources, ops: [
+    { op: "delete", target: "1.1" },
+    { op: "insert_after", target: "1.1", with_text: "first" },
+    { op: "move", target: "1.3", before: "1.2" },
+  ] })).toBe("## A\r\n\r\nfirst\r\n\r\nc\r\n\r\nb\r\n");
+  expect(assembleBlockTree({ sources, ops: [
+    { op: "replace", target: "1.2", with_text: "new" },
+    { op: "insert_after", target: "1.1", with_text: "bridge" },
+  ] })).toBe("## A\r\n\r\na\r\n\r\nbridge\r\n\r\nnew\r\n\r\nc\r\n");
+  expect(() => assembleBlockTree({ sources, ops: [
+    { op: "delete", target: "1" },
+    { op: "insert_after", target: "1.2", with_text: "bad" },
+  ] })).toThrow(/overlap/i);
 });

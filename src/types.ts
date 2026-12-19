@@ -561,6 +561,7 @@ export interface HumanReviewRecord extends Omit<HumanReviewRound, "winner" | "bl
   target: string;
   section: string | null;
   span?: string | null;
+  block?: string | null;
   winner: HumanReviewOption | "tie" | "blend" | "none";
   appliedToDoc: boolean;
   blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;

@@ -1,3 +1,5 @@
+import { splitFrontmatter } from "./blocks.js";
+
 export interface MarkdownSection {
   heading: string;
   normalizedHeading: string;
@@ -27,12 +29,6 @@ export function stripHeadingPrefix(text: string): string {
 
 export function normalizeHeading(text: string): string {
   return stripHeadingPrefix(text).toLowerCase().replace(/\s+/g, " ");
-}
-
-export function splitFrontmatter(markdown: string): { frontmatter: string; body: string } {
-  const frontmatter = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)/m.exec(markdown);
-  const prefix = frontmatter?.index === 0 ? frontmatter[0] : "";
-  return { frontmatter: prefix, body: markdown.slice(prefix.length) };
 }
 
 export function readFrontmatterField(
@@ -295,47 +291,7 @@ export function spliceSpan(markdown: string, targetQuote: string, replacement: s
   return context.before + trimOuterBlankLines(replacement).replace(/\r?\n/g, newline) + context.after;
 }
 
-export interface AssembleSectionOp { section: string; from: string; sourceSection?: string }
-export interface AssembleSpanOp { targetQuote: string; replacement?: string; from?: string; sourceSection?: string }
-
-function sourceText(sources: Record<string, string>, key: string): string {
-  if (!Object.hasOwn(sources, key)) throw new Error(`Source "${key}" was not found.`);
-  return sources[key];
-}
-
-function sectionText(markdown: string, heading: string): string {
-  if (isLeadSection(heading)) return parseMarkdownSections(markdown).preamble.trim();
-  const nested = findNestedSection(markdown, heading);
-  if (nested) return markdown.slice(nested.start, nested.end).trim();
-  const section = parseMarkdownSections(markdown).sections.find((item) => item.normalizedHeading === normalizeHeading(heading));
-  if (!section) throw new Error(`Section "${heading}" was not found in source.`);
-  return section.content.trim();
-}
-
-export function assembleMarkdown(params: { base: string; sources: Record<string, string>; sections?: AssembleSectionOp[]; replacements?: AssembleSpanOp[] }): string {
-  let result = sourceText(params.sources, params.base);
-  for (const op of params.sections ?? []) {
-    let replacement = sectionText(sourceText(params.sources, op.from), op.sourceSection ?? op.section);
-    if (op.sourceSection && normalizeHeading(op.sourceSection) !== normalizeHeading(op.section) && !isLeadSection(op.section)) {
-      const nested = findNestedSection(result, op.section);
-      const destination = nested?.heading ?? `## ${stripHeadingPrefix(op.section)}`;
-      replacement = replacement.replace(/^#{2,3}[ \t]+[^\r\n]*/, destination);
-    }
-    const context = extractSectionContext(result, op.section);
-    if (context.ambiguous) throw new Error(`Section "${op.section}" is ambiguous; prefix ## or ### to disambiguate.`);
-    if (!context.found) throw new Error(`Section "${op.section}" was not found in document.`);
-    result = spliceSection(result, op.section, replacement);
-  }
-  for (const op of params.replacements ?? []) {
-    let replacement = op.replacement;
-    if (replacement === undefined) {
-      if (!op.from || !op.sourceSection) throw new Error("Span replacement requires replacement text or a source and source section.");
-      replacement = sectionText(sourceText(params.sources, op.from), op.sourceSection);
-    }
-    result = spliceSpan(result, op.targetQuote, replacement);
-  }
-  return result;
-}
+export * from "./blocks.js";
 
 export function extractPlanInvariants(planMarkdown: string | null | undefined, options: { strict?: boolean } = {}): string | null {
   if (!planMarkdown?.trim()) return null;

@@ -8,6 +8,7 @@ export interface ComparableRun {
   target: string;
   section: string | null;
   span?: string | null;
+  block?: string | null;
   timestamp: string;
   ranked: HumanReviewCandidate[];
   judgeWinnerRank: number | null;
@@ -71,6 +72,7 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
     target?: string;
     section?: string | null;
     span?: string | null;
+    block?: string | null;
     timestamp?: string;
     ranked?: HumanReviewCandidate[];
     pairwise?: { winner?: string } | null;
@@ -89,6 +91,7 @@ export async function loadComparableRun(repoRoot: string, runDir: string): Promi
     target: data.target,
     section: data.section ?? null,
     span: data.span ?? null,
+    block: data.block ?? null,
     timestamp: data.timestamp ?? "",
     ranked,
     judgeWinnerRank: data.pairwise?.winner === "tie" ? null : ranked[0].rank,
@@ -304,7 +307,7 @@ export async function saveHumanReviewRound(params: {
     };
     const record: HumanReviewRecord = previous
       ? { ...previous, followUpRounds: [round] }
-      : { ...round, runDir, target: run.target, section: run.section, span: run.span ?? null, appliedToDoc: false };
+      : { ...round, runDir, target: run.target, section: run.section, span: run.span ?? null, block: run.block ?? null, appliedToDoc: false };
     await saveHumanReview(repoRoot, record);
     return record;
   }, 5_000);

@@ -186,6 +186,7 @@ describe("exploreWording", () => {
 
       let sawSectionExcerpt = false;
       let sawBoundPlan = false;
+      let sawFrozenBlock = false;
       const llm: LlmClient = {
         async complete(request) {
           const toolNames = (request.tools ?? []).map((t) => t.name);
@@ -193,6 +194,7 @@ describe("exploreWording", () => {
           if (toolNames.includes("submit_wording_options")) {
             if (prompt.includes("Existing architecture paragraph.")) sawSectionExcerpt = true;
             if (prompt.includes("Reader: backend engineers")) sawBoundPlan = true;
+            if (prompt.includes("Frozen preceding context:") && prompt.includes("Target passage:\nExisting architecture paragraph.") && prompt.includes("Frozen following context:")) sawFrozenBlock = true;
             return {
               text: "",
               stopReason: "toolUse",
@@ -276,6 +278,12 @@ describe("exploreWording", () => {
       expect(result.section).toBe("Architecture");
       expect(result.closeCall).toBe(true);
       expect(result.coldChallengerOutscoredEditorial).toBe(false);
+      const blockResult = await exploreWording({
+        repoRoot, config, llm, goal: "Tighten the paragraph.", doc: "README.md", block: "2.1",
+        count: 2, shuffle: (items) => [...items],
+      });
+      expect(blockResult.block).toBe("2.1");
+      expect(sawFrozenBlock).toBe(true);
       expect(await readFile(path.join(repoRoot, "README.md"), "utf8")).toBe(originalDoc);
     } finally {
       await rm(repoRoot, { recursive: true, force: true });
