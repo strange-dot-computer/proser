@@ -5,6 +5,11 @@ import type { PiGuardContextLike, PiClassifierModelLike } from "./intent-guard.j
 
 export function createPiAwareLlmClient(ctx: PiGuardContextLike, fallback?: LlmClient): LlmClient {
   return {
+    supportsPromptCache(provider, model) {
+      const registered = ctx.modelRegistry?.find(provider, model);
+      return Boolean(registered && "promptCache" in registered && registered.promptCache)
+        || Boolean(fallback?.supportsPromptCache?.(provider, model));
+    },
     async complete(request) {
       const registry = ctx.modelRegistry;
       const model = registry?.find(request.provider, request.model);

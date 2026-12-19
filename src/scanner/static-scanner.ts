@@ -27,6 +27,9 @@ const IGNORED_DIRS = new Set([
 
 export interface StaticScanOptions {
   forbidEmDash?: boolean;
+  forbidHeadingTrailingPeriod?: boolean;
+  headingKeywords?: string[];
+  repeatedOpenerMinRun?: number;
   bannedPatterns?: string[];
   coldOpenJargon?: string[];
   maxParagraphWords?: number;
@@ -47,26 +50,18 @@ export function extractHeadingAnchors(markdown: string): {
   anchors: string[];
   duplicates: { heading: string; line: number }[];
 } {
-  const lines = markdown.split("\n");
   const seenCounts = new Map<string, number>();
   const anchors: string[] = [];
   const duplicates: { heading: string; line: number }[] = [];
-
-  let inFence = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (/^```|^~~~/.test(line.trim())) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+  for (const { text: line, line: lineNum, fenced } of markdownBodyLines(markdown)) {
+    if (fenced) continue;
     const match = /^#{1,6}\s+(.+?)\s*$/.exec(line);
     if (!match) continue;
     const heading = match[1].trim();
     const baseSlug = githubAnchorSlug(heading);
     const count = seenCounts.get(baseSlug) ?? 0;
     if (count > 0) {
-      duplicates.push({ heading, line: i + 1 });
+      duplicates.push({ heading, line: lineNum });
       anchors.push(`${baseSlug}-${count}`);
     } else {
       anchors.push(baseSlug);
@@ -302,9 +297,8 @@ async function lintTargetMarkdown(
   options?: StaticScanOptions,
 ): Promise<ScanLintIssue[]> {
   const issues: ScanLintIssue[] = [];
-  const lines = markdown.split("\n");
   const { duplicates } = extractHeadingAnchors(markdown);
-  const checkEmDash = options?.forbidEmDash ?? true;
+  const checkEmDash = options?.forbidEmDash ?? false;
   const bannedPatterns = compileBannedPatterns(options?.bannedPatterns);
 
   for (const dup of duplicates) {
@@ -315,18 +309,26 @@ async function lintTargetMarkdown(
     });
   }
 
-  let inFence = false;
   const linkRegex = /(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineNum = i + 1;
-
-    if (/^```|^~~~/.test(line.trim())) {
-      inFence = !inFence;
-      continue;
+  issues.push(...repeatedOpenerIssues(markdown, options?.repeatedOpenerMinRun ?? 3));
+  for (const { text: line, line: lineNum, fenced } of markdownBodyLines(markdown)) {
+    if (fenced) continue;
+    const heading = /^ {0,3}#{1,6}\s+(.+?)\s*$/.exec(line)?.[1]?.replace(/\s+#+$/, "");
+    if (heading) {
+      const visible = heading.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[`*_~]/g, "");
+      if (options?.forbidHeadingTrailingPeriod && visible.endsWith(".") && !visible.endsWith("...")) {
+        issues.push({ kind: "heading-trailing-period", line: lineNum, message: "Remove the heading's trailing period." });
+      }
+      const plain = heading.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, " ").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+      for (const keyword of new Set(options?.headingKeywords ?? [])) {
+        if (!keyword.trim()) continue;
+        const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(plain)) {
+          issues.push({ kind: "unformatted-keyword-heading", line: lineNum, message: `Format "${keyword}" as inline code in the heading.` });
+        }
+      }
     }
-    if (inFence) continue;
 
     if (checkEmDash && line.includes("\u2014")) {
       issues.push({
@@ -411,6 +413,68 @@ const PROSE_PATTERNS = [
     message: "Check whether a more concrete verb would fit this passage.",
   },
 ] as const;
+
+function repeatedOpenerIssues(markdown: string, minimum: number): ScanLintIssue[] {
+  if (minimum <= 0) return [];
+  const issues: ScanLintIssue[] = [];
+  const runs = new Map<string, { word: string; count: number; line: number }>();
+  let paragraph = false;
+  let opening = false;
+  let level = 0;
+  const sectionHadProse = new Map<number, boolean>();
+  const listIndents = new Set<number>();
+  function clearLists() {
+    for (const indent of listIndents) runs.delete(`list-${indent}`);
+    listIndents.clear();
+  }
+  function add(key: string, text: string, line: number) {
+    const word = text.match(WORD_PATTERN)?.[0]?.toLowerCase();
+    if (!word) { runs.delete(key); return; }
+    const old = runs.get(key);
+    const run = old?.word === word ? { ...old, count: old.count + 1 } : { word, count: 1, line };
+    runs.set(key, run);
+    if (run.count === minimum && !issues.some(issue => issue.line === run.line)) {
+      issues.push({ kind: "repeated-opener", line: run.line, message: `Consecutive prose units open with "${word}".` });
+    }
+  }
+  for (const { text, line, fenced } of markdownBodyLines(markdown)) {
+    if (fenced || /^\s*(?:[-*_]\s*){3,}$/.test(text)) {
+      runs.delete("paragraph"); paragraph = false; clearLists();
+      if (opening) { runs.delete(`section-${level}`); opening = false; }
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})\s/.exec(text);
+    if (heading) {
+      const nextLevel = heading[1].length;
+      for (const depth of sectionHadProse.keys()) if (depth > nextLevel) { sectionHadProse.delete(depth); runs.delete(`section-${depth}`); }
+      if (sectionHadProse.get(nextLevel) === false) runs.delete(`section-${nextLevel}`);
+      level = nextLevel; sectionHadProse.set(level, false); opening = true; paragraph = false;
+      runs.delete("paragraph"); clearLists(); continue;
+    }
+    if (!text.trim()) { paragraph = false; continue; }
+    const list = /^(\s*)(?:[-+*]|\d+[.)])\s+(.+)/.exec(text);
+    if (list) {
+      const indent = list[1].length;
+      for (const deeper of listIndents) {
+        if (deeper > indent) {
+          listIndents.delete(deeper);
+          runs.delete(`list-${deeper}`);
+        }
+      }
+      listIndents.add(indent);
+      add(`list-${indent}`, list[2], line);
+      runs.delete("paragraph"); paragraph = true;
+      if (opening) { opening = false; runs.delete(`section-${level}`); } continue;
+    }
+    if (paragraph) continue;
+    if (listIndents.size && /^\s+\S/.test(text)) continue;
+    clearLists();
+    add("paragraph", text, line);
+    if (opening) { add(`section-${level}`, text, line); sectionHadProse.set(level, true); opening = false; }
+    paragraph = true;
+  }
+  return issues;
+}
 
 export function analyzeProse(markdown: string, options?: StaticScanOptions): ProseTelemetryReport {
   const paragraphs: Array<{ line: number; text: string; beforeFence: boolean }> = [];

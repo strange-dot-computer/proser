@@ -9,6 +9,7 @@ import {
   coldReadDocument,
   compileDocument,
   critiqueDocument,
+  lintDocument,
   getWorkspaceStatus,
   planDocument,
   reviseDocument,
@@ -88,6 +89,7 @@ Usage:
   proser compare [path] [--flow|--viewport]
   proser status [doc]
   proser scan <doc>
+  proser lint <doc> [--provider <id>] [--model <id>]
   proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--research-mode host|local|auto] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
   proser compile <doc> [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--steer "<note>"] [--facts "<background>"] [--provider <id>] [--model <id>]
   proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--research-mode host|local|auto] [--verify] [--cold-read] [--auto-repair] [--provider <id>] [--model <id>]
@@ -441,6 +443,13 @@ async function main(): Promise<void> {
     if (!doc) throw new Error("Usage: proser cold-read <doc>");
     const result = await coldReadDocument({ repoRoot, doc, provider, model, llm });
     console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (command === "lint") {
+    const doc = positionals[1];
+    if (!doc) throw new Error("Usage: proser lint <doc>");
+    console.log(JSON.stringify(await lintDocument({ repoRoot, doc, provider, model, llm }), null, 2));
     return;
   }
 

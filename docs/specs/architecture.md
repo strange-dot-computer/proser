@@ -49,8 +49,9 @@ Proser addresses all three by operating as a clean-room writing harness built on
   │   ├─► supports follow-up turns (`continue`) and clean resets (`fresh_*`)     │
   │   └─► optional `needs_info` escape hatch; opt-in code-read tools             │
   │                                                                              │
-  │  Stage 3: Non-blocking Post-Write Review Passes                              │
-  │   ├─► Deterministic output lint (always on, 0 tokens)                        │
+  │  Stage 3: Non-blocking Post-Write Review & Lint Passes                       │
+  │   ├─► Harness-Managed Lint Pipeline (Tier 1 static -> Tier 2 fast scan ->    │
+  │   │   Tier 3 conditional heavy Moderator; see docs/specs/lint-pipeline.md)   │
   │   ├─► Blind Cold-Reader critic (optional / on demand)                        │
   │   └─► Factual Verifier (on demand or delegated back to host coding agent)    │
   └──────────────────────────────────────────────────────────────────────────────┘
@@ -112,6 +113,7 @@ Runtime state lives under `.proser/state/`. Proser writes `.proser/state/.gitign
 | **Active Writer session** | `.proser/state/sessions/<doc-slug>.writer.jsonl` | Short-lived session; rotated on `fresh_*` directives | Writer |
 | **Workspace state & telemetry** | `.proser/state/state.json` | Authoritative compile hashes and Writer session telemetry | Harness |
 | **Scan & fact snapshots** | `.proser/state/facts/<doc-slug>.{scan,facts}.json` | Derived repo evidence | Static Scanner / Researcher / Host |
+| **Compiled review rule plan** | `.proser/state/compiled-review-rules.json` | Derived disposable projection (hash-keyed to `REVIEW.md`) | Lint Pipeline |
 | **Review verdicts** | `.proser/state/verdicts/<doc-slug>.json` | Derived post-write critique snapshot | Cold-Reader / Verifier |
 
 ### Reconciliation rules
@@ -169,7 +171,10 @@ proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"]
 
 ## 6. Provider and configuration model
 
-Proser delegates LLM transport and OAuth/API-key auth to `@earendil-works/pi-ai` and never hardcodes a model vendor or default model. Users configure `defaults` or per-role `provider`/`model`/`reasoning` in `.proser/config.json` or `~/.config/proser/config.json`, or supply them at call time.
+Proser delegates LLM transport and OAuth/API-key auth to `@earendil-works/pi-ai` and never hardcodes a model vendor or default model. Users configure `defaults` or per-role `provider`/`model`/`reasoning` (including `roles.lintScanner` and `roles.lintModerator`, detailed in [Lint Pipeline Specification](./lint-pipeline.md)) in `.proser/config.json` or `~/.config/proser/config.json`, or supply them at call time.
+
+> [!NOTE]
+> Offline evaluations across 31 documentation drafts indicated that the **Gemini model family (`gemini-helium` and above)** performed strongest on linguistic and prose-taste lints (distal demonstratives, heading parallelism, subtle phrasing checks). While Proser stays vendor-agnostic in code, configuring a Gemini Helium-class or higher model for `roles.lintScanner` (and a frontier model for `roles.lintModerator` / `roles.critic`) is the recommended starting point.
 
 Indicative `.proser/config.json`:
 

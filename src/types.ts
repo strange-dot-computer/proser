@@ -5,7 +5,9 @@ export type RoleName =
   | "verifier"
   | "coldReader"
   | "critic"
-  | "tasteObserver";
+  | "tasteObserver"
+  | "lintScanner"
+  | "lintModerator";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -41,6 +43,9 @@ export interface ProserGuidesConfig {
 }
 
 export interface ProserLintConfig {
+  forbidHeadingTrailingPeriod?: boolean;
+  headingKeywords?: string[];
+  repeatedOpenerMinRun?: number;
   requireFrontmatter?: boolean;
   requireDefaultSections?: boolean;
   forbidImperativeHeadings?: boolean;
@@ -60,6 +65,9 @@ export interface ProserScanConfig {
 }
 
 export interface ProserReviewConfig {
+  lintPipeline?: boolean;
+  lintStrategy?: "auto" | "single_pass" | "clustered" | "fanout";
+  lintModeration?: boolean;
   preFlightGate?: boolean;
   maxRepairPasses?: number;
   classifierTriage?: boolean;
@@ -183,7 +191,7 @@ export interface ProserState {
 }
 
 export interface ScanLintIssue {
-  kind: "broken-link" | "em-dash" | "duplicate-heading" | "banned-pattern";
+  kind: "broken-link" | "em-dash" | "duplicate-heading" | "banned-pattern" | "repeated-opener" | "heading-trailing-period" | "unformatted-keyword-heading";
   line: number;
   message: string;
   detail?: string;
@@ -325,6 +333,7 @@ export interface EditorialCritiqueFinding {
 }
 
 export interface ReviewerLintWarning {
+  severity?: "blocking" | "advisory";
   rule?: string;
   section?: string;
   quote: string;
@@ -464,6 +473,7 @@ export interface LlmResponse {
 }
 
 export interface LlmClient {
+  supportsPromptCache?(provider: string, model: string): boolean;
   complete(request: LlmRequest): Promise<LlmResponse>;
 }
 
@@ -579,4 +589,31 @@ export interface HumanReviewRecord extends Omit<HumanReviewRound, "winner" | "bl
   blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;
   followUpRounds?: HumanReviewRound[];
   followUpSkipped?: true;
+}
+
+export interface CompiledReviewRule {
+  id: string;
+  rule: string;
+  kind: "deterministic" | "focused_scan" | "macro_reviewer";
+  lens?: string;
+  check?: "heading-trailing-period" | "unformatted-keyword-heading" | "repeated-opener" | "em-dash" | "banned-pattern";
+  patterns?: string[];
+  keywords?: string[];
+  minRun?: number;
+}
+export interface CompiledReviewPlan {
+  hash: string;
+  rules: CompiledReviewRule[];
+}
+export interface LintFinding extends ReviewerLintWarning {
+  severity: "blocking" | "advisory";
+}
+export interface LintPipelineResult {
+  deterministic: ScanLintIssue[];
+  findings: LintFinding[];
+  warnings: string[];
+  dropped: { id: string; quote: string; reason: string }[];
+  plan?: { hash: string; cached: boolean; deterministicCount: number; focusedCount: number; macroCount: number };
+  models?: { scanner?: string; moderator?: string };
+  strategy?: "single_pass" | "clustered" | "fanout";
 }
