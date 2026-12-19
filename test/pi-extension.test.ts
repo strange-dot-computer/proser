@@ -2588,4 +2588,240 @@ describe("Proser interactive Pi extension", () => {
     expect(outText).toContain("Add a short terminal snippet.");
     expect(outText).not.toContain('Remaining review notes on applied draft:\n- [Intro] "First weak line."');
   });
+
+  it("routes writer, review, and product promotions via before_agent_start, manage_taste, and /proser-taste", async () => {
+    const repo = await makeTempRepo();
+    await saveShadowRubric(repo, [
+      {
+        id: "no-distal-those",
+        title: "Keep direct your/this phrasing",
+        rule: "Flag robotic distal swaps like 'those tables'.",
+        target: "review",
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+      {
+        id: "connected-beats",
+        title: "Connect short declarative beats",
+        rule: "Join related clauses naturally instead of stacking clipped sentences.",
+        target: "writer",
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+      {
+        id: "dialect-scope",
+        title: "Keep SQL dialect scope open",
+        rule: "Treat PostgreSQL as first-class today and SQLite as a real production backend.",
+        target: "product",
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+      {
+        id: "readme-early-proof",
+        title: "Show runnable proof early",
+        rule: "Put a minimal runnable command in the first two screens.",
+        target: "surface",
+        surfaces: ["readme"],
+        status: "active",
+        source: "chat_critique",
+        evidenceCount: 2,
+        confidence: 2 / 3,
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+    ]);
+
+    const fakeLlm: LlmClient = {
+      async complete(req): Promise<LlmResponse> {
+        if (req.role === "tasteObserver") {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "align-review",
+              name: "submit_alignment",
+              arguments: {
+                mutations: [
+                  {
+                    kind: "add",
+                    explicit: true,
+                    entry: {
+                      id: "no-license-lead",
+                      title: "Keep license out of leading adjectives",
+                      rule: "Flag leading adjectives like 'Apache 2.0-licensed' in opening sentences.",
+                      target: "review",
+                    },
+                  },
+                  {
+                    kind: "add",
+                    explicit: true,
+                    entry: {
+                      id: "quickstart-no-prereq-banner",
+                      title: "Skip prerequisite banners",
+                      rule: "Start directly with the first command instead of a prerequisites box.",
+                      target: "surface",
+                      surfaces: ["quickstart"],
+                    },
+                  },
+                ],
+              },
+            }],
+          };
+        }
+        return { text: "# Demo\n", toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: fakeLlm });
+    const ctx = h.makeCtx(repo);
+
+    // Explicit review and surface promotions report their actual destination files rather than .proser/TASTE.md
+    const start = await h.handlers.get("before_agent_start")![0](
+      { prompt: "Never lead opening sentences with 'Apache 2.0-licensed' as an adjective, and skip prerequisite banners on quickstarts." },
+      ctx,
+    );
+    expect(start.message?.content).toContain("Saved to .proser/REVIEW.md:");
+    expect(start.message?.content).toContain("Saved to .proser/surfaces/quickstart.md:");
+    expect(start.message?.content).not.toContain("Saved to .proser/TASTE.md:");
+    expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep license out of leading adjectives");
+    expect(await readFile(path.join(repo, ".proser/surfaces/quickstart.md"), "utf8")).toContain("Skip prerequisite banners");
+
+    // manage_taste promote omits target -> honors entry.target ("review")
+    const promotedReview = await h.tools.get("manage_taste").execute(
+      "mt-review",
+      { action: "promote", id: "no-distal-those" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promotedReview.details.status).toBe("promoted");
+    expect(promotedReview.details.path).toBe(path.join(repo, ".proser", "REVIEW.md"));
+    expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep direct your/this phrasing");
+
+    // manage_taste promote omits target -> honors entry.target ("writer")
+    const promotedWriter = await h.tools.get("manage_taste").execute(
+      "mt-writer",
+      { action: "promote", id: "connected-beats" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promotedWriter.details.status).toBe("promoted");
+    expect(promotedWriter.details.path).toBe(path.join(repo, ".proser", "WRITER.md"));
+    expect(await readFile(path.join(repo, ".proser/WRITER.md"), "utf8")).toContain("Connect short declarative beats");
+
+    // manage_taste promote omits target -> honors entry.target ("surface") and entry.surfaces[0]
+    const promotedSurface = await h.tools.get("manage_taste").execute(
+      "mt-surface",
+      { action: "promote", id: "readme-early-proof" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(promotedSurface.details.status).toBe("promoted");
+    expect(promotedSurface.details.path).toBe(path.join(repo, ".proser", "surfaces", "readme.md"));
+    expect(await readFile(path.join(repo, ".proser/surfaces/readme.md"), "utf8")).toContain("Show runnable proof early");
+
+    // /proser-taste promote accepts explicit product target (and also defaults from entry.target)
+    await h.commands.get("proser-taste").handler("promote dialect-scope product", ctx);
+    expect(h.notices.at(-1)).toContain(path.join(".proser", "PRODUCT.md"));
+    expect(await readFile(path.join(repo, ".proser/PRODUCT.md"), "utf8")).toContain("Keep SQL dialect scope open");
+  });
+
+  it("surfaces non-blocking reviewer lintWarnings from draft_doc on passing drafts without auto-repair", async () => {
+    const repo = await makeTempRepo();
+    await writeFile(
+      path.join(repo, ".proser/config.json"),
+      JSON.stringify({
+        defaults: { provider: "mock", model: "mock" },
+        review: { maxRepairPasses: 1 },
+        docs: { readme: { target: "README.md", surface: "readme" } },
+      }),
+    );
+    await writeFile(path.join(repo, "README.md"), "# Demo\n\nOld opening.\n");
+
+    const draftText = "# Demo\n\nDemo compiles your rules into SQL against those tables.\n";
+    let writerCalls = 0;
+    const llm: LlmClient = {
+      async complete(request) {
+        const toolNames = (request.tools ?? []).map((t) => t.name);
+        if (toolNames.includes("submit_draft_options")) {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "multi",
+              name: "submit_draft_options",
+              arguments: {
+                options: [{ angle: "direct", markdown: draftText }],
+              },
+            }],
+          };
+        }
+        if (toolNames.includes("submit_review")) {
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "rev",
+              name: "submit_review",
+              arguments: {
+                status: "pass",
+                pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                summary: "Strong draft with one reviewer lint warning.",
+                findings: [],
+                lintWarnings: [
+                  {
+                    rule: "distal-backrefs",
+                    section: "__lead__",
+                    quote: "against those tables.",
+                    detail: "Uses distal 'those tables' instead of 'your tables'.",
+                    suggestion: "Replace with 'against your tables.'",
+                  },
+                ],
+              },
+            }],
+          };
+        }
+        writerCalls += 1;
+        return { text: draftText, toolCalls: [], stopReason: "stop" };
+      },
+    };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: llm });
+    const ctx = h.makeCtx(repo);
+    const res = await h.tools.get("draft_doc").execute(
+      "tc-lint-warn",
+      { doc: "README.md", direction: "Rewrite the opening." },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(res.details.status).toBe("ok");
+    expect(writerCalls).toBe(0);
+    expect(res.details.lintWarnings).toEqual([
+      {
+        rule: "distal-backrefs",
+        section: "__lead__",
+        quote: "against those tables.",
+        detail: "Uses distal 'those tables' instead of 'your tables'.",
+        suggestion: "Replace with 'against your tables.'",
+      },
+    ]);
+    const outText = res.content[0].text;
+    expect(outText).toContain("Reviewer lint warnings:");
+    expect(outText).toContain("against those tables.");
+    expect(outText).toContain("Replace with 'against your tables.'");
+  });
 });
