@@ -128,7 +128,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlockTree {
     } else {
       const table = pipe(first.text) || (first.text.includes("|") && tableDelimiter(lines[i + 1]?.text ?? ""));
       i++;
-      while (i < lines.length && lines[i].text.trim() && (table ? lines[i].text.includes("|") : quote(first.text) ? quote(lines[i].text) : !special(lines[i].text))) i++;
+      while (i < lines.length && lines[i].text.trim() && (table ? lines[i].text.includes("|") : quote(first.text) ? (quote(lines[i].text) || !special(lines[i].text)) : !special(lines[i].text))) i++;
     }
     const end = lines[i - 1].end;
     add(id, first.start, end, "block", parent);
@@ -144,8 +144,10 @@ export function resolveBlockSpan(tree: MarkdownBlockTree, spec: string) {
   const endId = ids.at(-1)!;
   const siblingId = ids.length === 2 && ids[0].includes(".") && !endId.includes(".")
     ? ids[0].slice(0, ids[0].lastIndexOf(".") + 1) + endId : endId;
-  const last = tree.nodes.get(siblingId) ?? tree.nodes.get(endId);
+  const last = tree.nodes.get(siblingId);
   if (!first || !last) throw new Error(`Block "${spec}" was not found. Use numbered Markdown to find valid IDs.`);
+  const parentPrefix = (id: string) => id.includes(".") ? id.slice(0, id.lastIndexOf(".")) : "";
+  if (ids.length === 2 && parentPrefix(first.id) !== parentPrefix(last.id)) throw new Error(`Block range "${spec}" crosses different parent blocks. Choose sibling endpoints.`);
   const start = Math.min(first.start, last.start);
   const end = Math.max(first.end, last.end);
   return { start, end, before: tree.markdown.slice(0, start), target: tree.markdown.slice(start, end), after: tree.markdown.slice(end) };
@@ -165,6 +167,16 @@ export function formatNumberedMarkdown(markdown: string): string {
   let result = markdown;
   for (const node of leaves.reverse()) result = result.slice(0, node.start) + `[${node.id}] ` + result.slice(node.start);
   return result;
+}
+
+export function formatNumberedExcerpt(after: string, before: string): string {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = after.length, oldEnd = before.length;
+  while (end > start && oldEnd > start && after[end - 1] === before[oldEnd - 1]) { end--; oldEnd--; }
+  const leaves = [...parseMarkdownBlocks(after).nodes.values()].filter(node => !node.children.length);
+  const selected = leaves.filter(node => node.end > start && node.start < end || (start === end && node.start <= start && node.end >= start));
+  return selected.map(node => `[${node.id}] ${after.slice(node.start, node.end)}`).join("\n\n");
 }
 
 export type BlockPick = string | { from?: string; block?: string; text?: string };
@@ -188,8 +200,8 @@ export function assembleBlockTree(params: { sources: Record<string, string>; pic
     if (!trees.has(key)) trees.set(key, parseMarkdownBlocks(params.sources[key]));
     return trees.get(key)!;
   };
-  type Part = { text: string; item: boolean };
-  const part = (tree: MarkdownBlockTree, node: MarkdownBlock): Part => ({ text: tree.markdown.slice(node.start, node.end), item: node.kind === "item" });
+  type Part = { text: string; item: boolean; tree?: MarkdownBlockTree; start?: number; end?: number };
+  const part = (tree: MarkdownBlockTree, node: MarkdownBlock): Part => ({ tree, start: node.start, end: node.end, text: tree.markdown.slice(node.start, node.end), item: node.kind === "item" });
   const leaves = (tree: MarkdownBlockTree) => [...tree.nodes.values()].filter(node => !node.children.length);
   const parts = (tree: MarkdownBlockTree, spec: string) => {
     const { start, end } = resolveBlockSpan(tree, spec);
@@ -277,5 +289,15 @@ export function assembleBlockTree(params: { sources: Record<string, string>; pic
     }
   }
   const newline = style.markdown.includes("\r\n") ? "\r\n" : "\n";
-  return output.map((p, i) => (i ? (p.item && output[i - 1].item ? newline : newline + newline) : "") + p.text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "").replace(/\r?\n/g, newline)).join("") + (output.length && style.markdown.endsWith("\n") ? newline : "");
+  return output.map((p, i) => {
+    const prev = output[i - 1];
+    let separator = "";
+    if (prev) {
+      const between = prev.tree && prev.tree === p.tree && prev.end! <= p.start!
+        ? prev.tree.markdown.slice(prev.end, p.start) : undefined;
+      separator = between !== undefined && /^[\r\n \t]*$/.test(between)
+        ? between : p.item && prev.item ? newline : newline + newline;
+    }
+    return separator + p.text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "").replace(/\r?\n/g, newline);
+  }).join("") + (output.length ? newline : "");
 }

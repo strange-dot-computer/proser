@@ -2,12 +2,10 @@ import path from "node:path";
 import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-works/pi-ai";
 import type { PiClassifierResultLike } from "../pi/intent-guard.js";
 import { extractSectionContext, extractSpanContext, extractBlockContext, spliceBlock, isLeadSection, spliceSection, spliceSpan } from "../markdown/sections.js";
-import type { DocConfig, DraftDispatchStrategy, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
+import type { DocConfig, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
 import { createDefaultConfig, resolveProductGuide } from "../workspace/config.js";
 import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
 import { parseWriterOutput } from "./writer.js";
-
-export const DRAFT_STRATEGIES = ["fork_only", "fork_and_fresh", "fresh_only"] as const;
 
 export type DraftClassifier = (
   state: Record<string, unknown>,
@@ -16,36 +14,6 @@ export type DraftClassifier = (
 
 export function isFlagshipSurface(surface: string): boolean {
   return ["landing", "readme", "start-here"].includes(surface);
-}
-
-export async function routeDraftStrategy(input: {
-  lifecycle: WriterLifecycleMode;
-  surface: string;
-  targetSection?: string;
-  latestUserTurn: string;
-  writerTurnCount: number;
-  consecutiveTonalRevisions: number;
-}, classify?: DraftClassifier): Promise<DraftDispatchStrategy> {
-  if (input.consecutiveTonalRevisions >= 2) return "fresh_only";
-
-  const flagshipLead = isLeadSection(input.targetSection ?? "") && isFlagshipSurface(input.surface);
-  const structural = /\b(structural|restructur\w*|rethink|reorganiz\w*)\b/i.test(input.latestUserTurn);
-  if (input.lifecycle === "fresh_doc" || flagshipLead || structural) return "fork_and_fresh";
-
-  const result = await classify?.(input, {
-    strategy: {
-      type: "choice",
-      instructions: "Select the drafting strategy for this editorial revision.",
-      criteria: {
-        fork_only: "Surgical polish with a stable direction.",
-        fork_and_fresh: "Structural rethink or first full draft.",
-        fresh_only: "Repeated reversals in tone or voice call for a fresh start.",
-      },
-    },
-  });
-  const choice = result?.strategy?.type === "choice" ? result.strategy.choice : undefined;
-  return DRAFT_STRATEGIES.find((strategy) => strategy === choice) ??
-    (input.lifecycle === "continue" && input.writerTurnCount > 0 ? "fork_only" : "fresh_only");
 }
 
 export async function draftsCollapsed(

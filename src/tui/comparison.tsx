@@ -238,7 +238,7 @@ function Comparison({ screen: initialScreen, target, initialMode, scoped }: Comp
       setReview((state) => ({ ...state, focus: "verdict" }));
       return;
     }
-    void finishReview(() => round.onSubmit({ winner: (verdict ?? "none") === "none" && round.scoped === undefined ? "tie" : verdict ?? "none", feedback: feedback.feedback, annotations }));
+    void finishReview(() => round.onSubmit({ winner: verdict ?? "none", feedback: feedback.feedback, annotations }));
   };
 
   const skip = () => {
@@ -432,15 +432,7 @@ function Comparison({ screen: initialScreen, target, initialMode, scoped }: Comp
   </Box>;
 }
 
-type LegacyComparisonProps = Omit<ComparisonProps, "screen"> & {
-  screen: Reveal | (Omit<ComparisonRound, "onSubmit"> & {
-    onSubmit(input: Omit<ReviewSubmission, "winner"> & { winner: Exclude<HumanReviewVerdict, "none"> }): Promise<ComparisonScreen>;
-  });
-};
-
-export function runComparison(props: LegacyComparisonProps): Promise<Result>;
-export function runComparison(props: ComparisonProps): Promise<Result>;
-export async function runComparison(props: ComparisonProps | LegacyComparisonProps): Promise<Result> {
+export async function runComparison(props: ComparisonProps): Promise<Result> {
   const app = render(<Comparison {...props as ComparisonProps} />, {
     incrementalRendering: true,
     exitOnCtrlC: false,

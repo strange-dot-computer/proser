@@ -296,7 +296,6 @@ export type ReviewerPillarScores = Record<ReviewerPillar, RubricTier>;
 
 export type PairwiseMargin = "A++" | "A+" | "tie" | "B+" | "B++";
 
-export type DraftDispatchStrategy = "fork_only" | "fork_and_fresh" | "fresh_only";
 
 export type SlopTriageDefectKind =
   | "essay_preamble"

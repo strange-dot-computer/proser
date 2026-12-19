@@ -176,3 +176,23 @@ it("moves original nodes and inserts beside a deleted node without shifting late
     { op: "insert_after", target: "1.2", with_text: "bad" },
   ] })).toThrow(/overlap/i);
 });
+
+it("preserves loose list separators and terminates output from an empty current document", async () => {
+  const { assembleBlockTree } = await import("../src/markdown/blocks.js");
+  expect(assembleBlockTree({ sources: { current: "# H\n\n- a\n\n- b\n" }, pick: ["current:1"] })).toBe("# H\n\n- a\n\n- b\n");
+  expect(assembleBlockTree({ sources: { current: "", other: "# H" }, pick: ["other:1"] })).toBe("# H\n");
+});
+
+it("requires range endpoints to be siblings", async () => {
+  const { parseMarkdownBlocks, resolveBlockSpan } = await import("../src/markdown/blocks.js");
+  const tree = parseMarkdownBlocks("# One\n\nFirst\n\n# Two\n\nSecond\n");
+  expect(() => resolveBlockSpan(tree, "1.1..2")).toThrow();
+  expect(() => resolveBlockSpan(tree, "1.1..2.1")).toThrow(/parent/);
+});
+
+it("treats lazy blockquote continuation as one block", async () => {
+  const { parseMarkdownBlocks } = await import("../src/markdown/blocks.js");
+  const tree = parseMarkdownBlocks("# H\n\n> first\ncontinued\n");
+  expect(tree.nodes.get("1.1")?.end).toBe("# H\n\n> first\ncontinued".length);
+  expect(tree.nodes.has("1.2")).toBe(false);
+});

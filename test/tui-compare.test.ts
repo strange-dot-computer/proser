@@ -8,7 +8,6 @@ import { draftLabels, shuffleBlindOptions } from "../src/tui/blind-options.js";
 import { COMPARE_REVIEW_COPY, formatVerdictRadio } from "../src/tui/copy.js";
 import { resolveComparison, runCompare } from "../src/tui/compare.js";
 import { runComparison, type ComparisonScreen } from "../src/tui/comparison.js";
-import { runInteractiveEvalBlind } from "../src/tui/eval-blind.js";
 import { loadHumanReview } from "../src/workspace/human-review.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
@@ -102,31 +101,6 @@ it.each([2, 3])("skips a %i-candidate run before any vote without writing a revi
     await runCompare(repo);
     expect(await loadHumanReview(repo, runDir)).toBeNull();
   });
-});
-
-it("checkpoints an eval blind Skip and advances to the next battle", async () => {
-  const repo = await mkdtemp(path.join(os.tmpdir(), "proser-eval-blind-"));
-  try {
-    const battles = ["first", "second"].map((id) => ({
-      id, fixtureId: id, a: { draft: "A", label: "Model A" }, b: { draft: "B", label: "Model B" }, judgment: { winner: "A" },
-    }));
-    await writeFile(path.join(repo, "summary.json"), JSON.stringify({ battles }));
-    vi.mocked(runComparison).mockImplementationOnce(async ({ screen, target }) => {
-      expect(target).toBe("first");
-      expect(await roundScreen(screen).onSkip()).toBeUndefined();
-      return "next";
-    }).mockImplementationOnce(async ({ target }) => {
-      expect(target).toBe("second");
-      expect(JSON.parse(await readFile(path.join(repo, "blind-reviews.json"), "utf8")))
-        .toMatchObject([{ battleId: "first", human: "skip", note: "" }]);
-      return "quit";
-    });
-    expect(await runInteractiveEvalBlind(repo)).toMatchObject({ reviewed: 0 });
-    expect(runComparison).toHaveBeenCalledTimes(2);
-  } finally {
-    vi.mocked(runComparison).mockReset();
-    await rm(repo, { recursive: true, force: true });
-  }
 });
 
 it("wraps at word boundaries and preserves wide glyphs and oversized tokens", () => {

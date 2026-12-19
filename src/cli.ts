@@ -17,7 +17,6 @@ import {
 } from "./engine/revise.js";
 import { bootstrapWorkspace } from "./roles/bootstrap.js";
 import { parseReaderModeFlags } from "./tui/reader-mode.js";
-import { handleEval } from "./eval/command.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
 import { startMcpStdioServer } from "./mcp/server.js";
 import type {
@@ -98,19 +97,8 @@ Usage:
   proser pi [doc] [--paseo] [-- <extra pi CLI flags>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
   proser mcp [--cwd <repo-root>]
-  proser eval mine index [--repos <repo1,repo2>]
-  proser eval mine extract [--repos <repo1,repo2>] [--holdout-repos <repo1,repo2>] [--tier S|M|L] [--model <provider/model>] [--max-sessions N] [--max-windows N] [--max-tokens N]
-  proser eval calibrate [--pairs <path>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--max-tokens N] [--via-pi]
-  proser eval run [--fixtures <dir>] [--variants v0,v1,v2,v3,v4,v4_shadow_in_writer] [--track A|B|both] [--max-fixtures N] [--max-tokens N]
-                  [--run-id <id>] [--judges <provider/model,...>] [--generators <provider/model,...>] [--model <provider/model>] [--adapters <module>] [--via-pi]
-  proser eval blind <run-dir> [--export-shadow <path>] [--flow|--viewport]
 
 For proser pi, --paseo selects Paseo for both coding and exploration.
-
-Eval defaults to V0–V2 on both tracks. Select V3, V4, or the Writer ablation with
---variants. Override any variant with --adapters and a local executors map.
-Use the same --judges and --generators for calibration
-and matrix runs. Repeat a run with the same --run-id to reuse its checkpoints.
 
 Compare opens a 1:1 blind review and annotation workspace (saving verdicts
 and feedback without modifying target files) for a run directory, doc-slug
@@ -236,10 +224,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === "eval") {
-    await handleEval(repoRoot, positionals.slice(1), flags);
-    return;
-  }
+
 
   if (command === "mcp") {
     await startMcpStdioServer(repoRoot);

@@ -1,33 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { draftsCollapsed, routeDraftStrategy } from "../src/roles/fork-drafter.js";
+import { draftsCollapsed } from "../src/roles/fork-drafter.js";
 import { classifyDraftSlop } from "../src/roles/critic.js";
 
-const revision = {
-  lifecycle: "continue",
-  surface: "readme",
-  latestUserTurn: "Tighten the wording in the opening.",
-  writerTurnCount: 3,
-  consecutiveTonalRevisions: 0,
-} as const;
-
 describe("drafting classifier fallbacks", () => {
-  it.each([
-    ["surgical revision", {}, "fork_only"],
-    ["flagship opening", { targetSection: "__lead__" }, "fork_and_fresh"],
-    ["structural pivot", { latestUserTurn: "Rethink the document." }, "fork_and_fresh"],
-    ["initial full draft", { lifecycle: "fresh_doc", writerTurnCount: 0 }, "fork_and_fresh"],
-    ["second tonal reversal", { consecutiveTonalRevisions: 2 }, "fresh_only"],
-    ["new Writer without reusable history", { writerTurnCount: 0 }, "fresh_only"],
-  ] as const)("routes %s when a classifier is unavailable", async (_name, change, expected) => {
-    expect(await routeDraftStrategy({ ...revision, ...change })).toBe(expected);
-  });
-
-  it("accepts a classifier routing decision for an ambiguous local revision", async () => {
-    expect(await routeDraftStrategy(revision, async () => ({
-      strategy: { type: "choice", choice: "fork_and_fresh", probabilities: { fork_and_fresh: 0.9 } },
-    }))).toBe("fork_and_fresh");
-  });
-
   it("requires a confident paraphrase judgment to collapse different text", async () => {
     const original = "Run the CLI to produce a signed artifact.";
     const alternative = "The CLI produces a signed artifact.";

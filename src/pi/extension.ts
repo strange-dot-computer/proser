@@ -14,6 +14,7 @@ import { COMPARE_HEADER_COPY } from "../tui/copy.js";
 import { describeReviewRound, listPendingHumanReviews, markHumanReviewIngested, pendingReviewRounds, readHumanReviewCandidate } from "../workspace/human-review.js";
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
+import { formatNumberedExcerpt } from "../markdown/blocks.js";
 import { assembleBlockTree, formatNumberedMarkdown, extractBlockContext, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
@@ -2656,7 +2657,7 @@ export function registerProserPiExtension(
           const cand = ranked[idx]!;
           const rank = idx + 1;
           const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
-          const previewSource = formatNumberedMarkdown(cand.after);
+          const previewSource = section || span || block ? formatNumberedExcerpt(cand.after, before) : formatNumberedMarkdown(cand.after);
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
           const tags = [
             ...(idx === appliedIndex ? ["[applied]"] : []),

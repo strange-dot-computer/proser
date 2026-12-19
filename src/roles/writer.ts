@@ -34,7 +34,6 @@ import {
 import {
   getWriterSnapshotPath,
   loadShadowRubric,
-  selectActiveShadowChecks,
 } from "../workspace/shadow-rubric.js";
 import { loadState, saveState } from "../workspace/state.js";
 import { runInvestigator, type CommandExecutor } from "./investigator.js";
@@ -273,7 +272,6 @@ export async function runZeroContextWriter(params: {
   tonalCorrection?: boolean;
   dryRun?: boolean;
   draftBase?: string;
-  shadowRubricInWriter?: boolean;
   allowResearchTools?: boolean;
   exec?: CommandExecutor;
   llm: LlmClient;
@@ -311,7 +309,7 @@ export async function runZeroContextWriter(params: {
   const originalBlock = params.targetBlock ? extractBlockContext(before, params.targetBlock) : undefined;
   const prevEntry = (await loadState(params.repoRoot)).docs[params.docSlug];
   const sessionName = getWriterSessionName(params.docSlug);
-  const writerSessionName = params.shadowRubricInWriter ? `${sessionName}.eval-shadow` : sessionName;
+  const writerSessionName = sessionName;
   const priorSession = await loadSessionMessages(params.repoRoot, writerSessionName);
 
   // Resolve effective lifecycle: normalize legacy mode -> lifecycle, and upgrade `continue` when no prior session exists.
@@ -435,13 +433,6 @@ export async function runZeroContextWriter(params: {
 
   if (guides.product) systemPrompt += `\n\n## Product context\n${guides.product}`;
 
-  if (params.shadowRubricInWriter) {
-    const entries = selectActiveShadowChecks(await loadShadowRubric(params.repoRoot));
-    if (entries.length > 0) {
-      systemPrompt += "\n\n## Style targets\n" +
-        entries.map((entry) => `- ${entry.rule}`).join("\n");
-    }
-  }
 
   let finalText = "";
   const maxSteps = allowResearchTools ? MAX_WRITER_TOOL_STEPS : 1;

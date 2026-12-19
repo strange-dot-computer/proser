@@ -681,6 +681,8 @@ describe("Proser interactive Pi extension", () => {
 
     const scoped = await h.tools.get("draft_doc").execute("block", { direction: "Revise the opening.", block: "1.1" }, undefined, undefined, ctx);
     expect(scoped.details.runDir).toBeTruthy();
+    expect(scoped.content[0].text).toContain("[2.1] Context draft.");
+    expect(scoped.content[0].text).not.toContain("[1.2] Compact body.");
     const scopedReview = JSON.parse(await readFile(path.join(repo, scoped.details.runDir, "review.json"), "utf8"));
     expect(scopedReview.block).toBe("1.1");
     const scopedText = await readFile(target, "utf8");
