@@ -13,7 +13,7 @@ import { loadHumanReview } from "../src/workspace/human-review.js";
 import { classifyDiff, jumpSection, layoutReader, parseReaderMarkdown, wrapWords } from "../src/tui/reader.js";
 import { parseReaderModeFlags } from "../src/tui/reader-mode.js";
 import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange, paneLineRegions, reviewDockLayout } from "../src/tui/review-layout.js";
-import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts } from "../src/tui/state.js";
+import { cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, mouseWheelLines, parseMouse, readerMode, readerPair, readerView, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts, isSubmitShortcut } from "../src/tui/state.js";
 
 vi.mock("../src/tui/comparison.js", () => ({ runComparison: vi.fn() }));
 
@@ -165,7 +165,7 @@ it("blinds only A and B and offers only the two picks or a tie", () => {
     { label: "Option A", markdown: "Second finalist" },
     { label: "Option B", markdown: "First finalist" },
   ]);
-  expect(verdicts).toEqual(["A", "B", "tie"]);
+  expect(verdicts).toEqual(["A", "B", "none"]);
 });
 
 it("chooses a responsive default, preserves manual view selection, and cycles options", () => {
@@ -428,13 +428,13 @@ it.each([
 });
 
 it("marks the picked verdict as a radio option without shifting click targets", () => {
-  const layout = (picked: "A" | "B" | "tie") => controlRegions(1, verdicts.map((verdict) => ({
+  const layout = (picked: "A" | "B" | "none") => controlRegions(1, verdicts.map((verdict) => ({
     label: formatVerdictRadio(verdict, verdict === picked), hit: { kind: "verdict", verdict },
   })));
   expect(formatVerdictRadio("A", true)).toBe("(●) A");
   expect(formatVerdictRadio("tie", false)).toBe("( ) Tie");
   expect(layout("A")).toEqual(layout("B"));
-  expect(hitTest(layout("tie"), 8, 1)).toEqual({ kind: "verdict", verdict: "B" });
+  expect(hitTest(layout("none"), 8, 1)).toEqual({ kind: "verdict", verdict: "B" });
 });
 
 it("hit-tests the rendered right edge of form actions, including after wrapping", () => {
@@ -515,4 +515,10 @@ it("exits from non-TTY compare with an actionable error before resolving runs", 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("recognizes terminal submit shortcuts without inserting escape sequences", () => {
+  expect(isSubmitShortcut("\x1b[27;5;13~", {}, true)).toBe(true);
+  expect(isSubmitShortcut("\n", {}, true)).toBe(false);
+  expect(updateTextInput({ feedback: "", cursor: 0 }, "[27;5;14~", {})).toEqual({ feedback: "", cursor: 0 });
 });

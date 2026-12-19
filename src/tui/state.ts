@@ -108,7 +108,7 @@ export interface ReviewState {
   composer?: { annotation: HumanReviewAnnotation; input: TextInput };
 }
 
-export const verdicts = ["A", "B", "tie"] as const;
+export const verdicts = ["A", "B", "none"] as const;
 
 export function initialReview(columns: number, mode?: ReaderMode): ReviewState {
   return {
@@ -216,6 +216,12 @@ function wordBoundary(feedback: string, cursor: number, lineLimit: number, step:
   return cursor + step * distance;
 }
 
+export function isSubmitShortcut(input: string, key: Partial<Key>, inComposer = false): boolean {
+  return Boolean((key.ctrl && key.return) || /^(?:\x1b)?\[(?:13;5[u~]|27;5;13~)$/.test(input) ||
+    (key.ctrl && input.toLowerCase() === "s") || (!inComposer &&
+    ((key.ctrl && input.toLowerCase() === "j") || (input === "\n" && !key.return && !key.shift && !key.meta))));
+}
+
 export function updateTextInput(state: TextInput, input: string, key: Partial<Key>, paste = false): TextInput {
   const { feedback, cursor, undo = [] } = state;
   const move = (position: number) => position === cursor ? state : { ...state, cursor: position };
@@ -277,7 +283,7 @@ export function updateTextInput(state: TextInput, input: string, key: Partial<Ke
     if (meta("d")) return edit(cursor, forwardWord());
     if (backward || input === "\x7f" || input === "\x08") return edit(previous(), cursor);
     if (control("d")) return edit(cursor, next());
-    if (key.ctrl || key.meta || key.super) return state;
+    if (key.ctrl || key.meta || key.super || /^(?:\x1b)?\[[0-9;:<=>?]*[@-~]$/.test(input)) return state;
   }
 
   return edit(cursor, cursor, key.return ? "\n" : terminalText(input));

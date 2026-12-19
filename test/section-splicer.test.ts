@@ -89,3 +89,48 @@ describe("markdown section parser and splicer", () => {
     expect(updated).not.toContain("Run `proser init` to create `.proser/`.");
   });
 });
+
+it("splices an H3 without replacing its siblings", () => {
+  const doc = "## Parent\n\n### First\n\nOld\n\n### Second\n\nKeep\n";
+  expect(spliceSection(doc, "### First", "New")).toBe("## Parent\n\n### First\n\nNew\n\n### Second\n\nKeep\n");
+});
+
+it("matches spans across line endings and rejects missing or ambiguous passages", async () => {
+  const { extractSpanContext, spliceSpan } = await import("../src/markdown/sections.js");
+  const doc = "before\r\none\r\ntwo\r\nafter";
+  expect(extractSpanContext(doc, "\none\ntwo\n")).toMatchObject({ found: true, startLine: 2, endLine: 3, matchCount: 1 });
+  expect(spliceSpan(doc, "one\ntwo", "\nnew\n")).toBe("before\r\nnew\r\nafter");
+  expect(extractSpanContext("x x", "x").matchCount).toBe(2);
+  expect(() => spliceSpan("x x", "x", "y")).toThrow(/multiple/);
+  expect(() => spliceSpan(doc, "missing", "y")).toThrow(/not found/);
+});
+
+it("assembles sections and spans from named sources", async () => {
+  const { assembleMarkdown } = await import("../src/markdown/sections.js");
+  const sources = { base: "## A\n\nold\n\n## B\n\nkeep\n", candidate: "## A\n\nnew\n" };
+  expect(assembleMarkdown({ base: "base", sources, sections: [{ section: "A", from: "candidate" }], replacements: [{ targetQuote: "keep", replacement: "done" }] })).toContain("new\n\n## B\n\ndone");
+  expect(() => assembleMarkdown({ base: "missing", sources })).toThrow(/source/i);
+  expect(() => assembleMarkdown({ base: "base", sources, sections: [{ section: "missing", from: "candidate" }] })).toThrow(/section/i);
+});
+
+it("removes active angles while retaining structured invariants", async () => {
+  const { extractPlanInvariants } = await import("../src/markdown/sections.js");
+  expect(extractPlanInvariants("Intro\n\n## Active angle\n\nsecret\n\n## Locked invariants\n\nfacts\n")).toBe("Intro\n\n## Locked invariants\n\nfacts");
+  expect(extractPlanInvariants("unstructured", { strict: true })).toBeNull();
+  expect(extractPlanInvariants("## Active angle\n\nsecret")).toBeNull();
+});
+
+it("extracts leading mechanical blocks and trailing legal sections", async () => {
+  const { extractMechanicalAnchors } = await import("../src/markdown/sections.js");
+  const doc = "---\ntitle: X\n---\n\n<!-- note -->\n\n# Title\n\n## Body\n\nText\n\n## License\n\nMIT\n\n## Trademarks\n\nNames\n";
+  const anchors = extractMechanicalAnchors(doc);
+  expect(anchors.leading).toContain("<!-- note -->");
+  expect(anchors.leading).toContain("title: X");
+  expect(anchors.trailing).toBe("## License\n\nMIT\n\n## Trademarks\n\nNames\n");
+});
+
+it("uses the destination heading when assembling a differently named source section", async () => {
+  const { assembleMarkdown } = await import("../src/markdown/sections.js");
+  const result = assembleMarkdown({ base: "base", sources: { base: "## Destination\n\nold\n", other: "## Source\n\nnew\n" }, sections: [{ section: "Destination", from: "other", sourceSection: "Source" }] });
+  expect(result).toBe("## Destination\n\nnew\n");
+});

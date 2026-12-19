@@ -12,7 +12,7 @@ import { controlRegions, hitTest, layoutFormActions, layoutTextInput, lineRange,
 import type { ReaderMode } from "./reader-mode.js";
 import {
   cycleReviewFocus, deleteAnnotation, escapeReview, initialReview, moveReviewVertically, parseMouse, readerMode, readerPair, readerView,
-  saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts, type ReaderState, type TextInput,
+  isSubmitShortcut, saveAnnotation, startAnnotation, updateAnnotationInput, updateReader, updateTextInput, verdicts, type ReaderState, type TextInput,
 } from "./state.js";
 
 export interface Reveal {
@@ -31,6 +31,7 @@ const emptyDrafts = [{ label: "", markdown: "" }, { label: "", markdown: "" }] a
 export interface ComparisonRound {
   options: readonly [{ label: string; markdown: string }, { label: string; markdown: string }];
   indicator?: string;
+  scoped?: boolean;
   onSubmit(input: ReviewSubmission): Promise<ComparisonScreen>;
   onSkip(): Promise<Reveal | void> | Reveal | void;
 }
@@ -41,6 +42,7 @@ export interface ComparisonProps {
   screen: ComparisonScreen;
   target: string;
   initialMode?: ReaderMode;
+  scoped?: boolean;
 }
 
 type Result = "next" | "quit";
@@ -90,7 +92,7 @@ function inputRows(input: TextInput, layout: ReturnType<typeof layoutTextInput>,
   });
 }
 
-function Comparison({ screen: initialScreen, target, initialMode }: ComparisonProps) {
+function Comparison({ screen: initialScreen, target, initialMode, scoped }: ComparisonProps) {
   const { exit } = useApp();
   const { stdout, write } = useStdout();
   const { columns, lines } = useDimensions();
@@ -154,6 +156,11 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
     classifyDiff(markdown[rightIndex].map(({ key }) => key), markdown[leftIndex].map(({ key }) => key)),
     leftWidth - gutter, 1, false,
   ) : undefined, [stacked, flow, reveal, markdown, rightIndex, leftIndex, leftWidth, gutter]);
+  useEffect(() => {
+    if (!round || !(round.scoped ?? scoped)) return;
+    const first = layout.rows.findIndex((row) => row.changed);
+    if (first >= 0) setReader((state) => ({ ...state, offset: Math.max(0, first - 2) }));
+  }, [round]);
   const allRows = stackedLayout ? [...layout.rows, { changed: false }, ...stackedLayout.rows] : layout.rows;
   const composerActions = layoutFormActions(1, columns, [], [
     { label: COPY.cancel, hit: { kind: "cancelAnnotation" } },
@@ -197,7 +204,7 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
   };
 
   const finishReview = async (action: () => ComparisonScreen | void | Promise<ComparisonScreen | void>) => {
-    if (saving.current || review.composer) return;
+    if (saving.current) return;
     saving.current = true;
     setBusy(true);
     setError(undefined);
@@ -222,14 +229,16 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
   };
 
   const submit = () => {
-    if (!round || saving.current || review.composer) return;
-    const { verdict, feedback, annotations } = review;
-    if (!verdict) {
+    if (!round || saving.current) return;
+    const effective = review.composer ? (review.composer.input.feedback.trim() ? saveAnnotation(review) : { ...review, composer: undefined }) : review;
+    if (review.composer) setReview(effective);
+    const { verdict, feedback, annotations } = effective;
+    if (!verdict && !feedback.feedback.trim() && !annotations.length) {
       setError(COPY.verdictRequired);
       setReview((state) => ({ ...state, focus: "verdict" }));
       return;
     }
-    void finishReview(() => round.onSubmit({ winner: verdict, feedback: feedback.feedback, annotations }));
+    void finishReview(() => round.onSubmit({ winner: (verdict ?? "none") === "none" && round.scoped === undefined ? "tie" : verdict ?? "none", feedback: feedback.feedback, annotations }));
   };
 
   const skip = () => {
@@ -305,11 +314,11 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
       }));
       return;
     }
+    if (isSubmitShortcut(input, key, Boolean(review.composer))) { submit(); return; }
     if (review.composer) {
       setReview((state) => updateAnnotationInput(state, input, key));
       return;
     }
-    if ((key.ctrl && key.return) || /^\[13;5(?:u|~)$/.test(input)) { submit(); return; }
     if (key.tab) { setReview((state) => cycleReviewFocus(state, key.shift)); return; }
     if ((key.upArrow || key.downArrow) && !(review.focus === "feedback" && key.super)) {
       setReview((state) => moveReviewVertically(state, key.upArrow ? -1 : 1, columns));
@@ -329,11 +338,11 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
     } else if (review.focus === "save" && key.return) {
       submit();
     } else if (review.focus === "verdict") {
-      const selected = verdicts.indexOf(review.verdict ?? "tie");
+      const selected = verdicts.indexOf(review.verdict === "tie" ? "none" : review.verdict ?? "none");
       const typed = input.toLowerCase();
-      const verdict = typed === "a" ? "A" : typed === "b" ? "B" : typed === "t" ? "tie"
+      const verdict = typed === "a" ? "A" : typed === "b" ? "B" : (typed === "t" || typed === "n") ? "none"
         : key.leftArrow || key.rightArrow ? verdicts[(selected + (key.leftArrow ? 2 : 1)) % 3]
-        : key.return && !review.verdict ? "tie" : undefined;
+        : key.return && !review.verdict ? "none" : undefined;
       if (verdict) {
         setReview((state) => ({ ...state, verdict }));
         setError(undefined);
@@ -423,8 +432,16 @@ function Comparison({ screen: initialScreen, target, initialMode }: ComparisonPr
   </Box>;
 }
 
-export async function runComparison(props: ComparisonProps): Promise<Result> {
-  const app = render(<Comparison {...props} />, {
+type LegacyComparisonProps = Omit<ComparisonProps, "screen"> & {
+  screen: Reveal | (Omit<ComparisonRound, "onSubmit"> & {
+    onSubmit(input: Omit<ReviewSubmission, "winner"> & { winner: Exclude<HumanReviewVerdict, "none"> }): Promise<ComparisonScreen>;
+  });
+};
+
+export function runComparison(props: LegacyComparisonProps): Promise<Result>;
+export function runComparison(props: ComparisonProps): Promise<Result>;
+export async function runComparison(props: ComparisonProps | LegacyComparisonProps): Promise<Result> {
+  const app = render(<Comparison {...props as ComparisonProps} />, {
     incrementalRendering: true,
     exitOnCtrlC: false,
     kittyKeyboard: { mode: "auto", flags: ["disambiguateEscapeCodes"] },

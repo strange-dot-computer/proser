@@ -27,9 +27,10 @@ function revealRound(round: HumanReviewRecord | HumanReviewRound, title?: string
     })] : [];
   });
   if (round.winner === "tie") rows.push(COMPARE_REVEAL_COPY.tiePick);
+  if (round.winner === "none") rows.push(COMPARE_REVEAL_COPY.nonePick);
   return {
     title, rows,
-    agreement: round.agreedWithJudge === null
+    agreement: round.winner === "none" ? COMPARE_REVEAL_COPY.judgeAgreement.neutral : round.agreedWithJudge === null
       ? COMPARE_REVEAL_COPY.noJudgePick
       : COMPARE_REVEAL_COPY.judgeAgreement[round.agreedWithJudge ? "agreed" : "overrode"],
   };
@@ -56,6 +57,7 @@ export async function runCompare(cwd: string, inputPath?: string, initialMode?: 
   function openRound(pool: HumanReviewCandidate[], followUp: boolean): ComparisonRound {
     const [a, b] = shuffleBlindOptions(pool);
     return {
+      scoped: Boolean(run.section || run.span),
       options: draftLabels([draftByRank.get(a.rank)!, draftByRank.get(b.rank)!]),
       indicator: multipleRounds ? formatComparisonRound(followUp ? 2 : 1, 2) : undefined,
       async onSubmit(submission) {

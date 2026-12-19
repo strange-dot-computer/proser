@@ -345,7 +345,7 @@ export interface EditorialCritique {
 }
 
 export interface PairwiseReviewResult {
-  winner: "A" | "B" | "tie";
+  winner: "A" | "B" | "tie" | "none";
   positionSwappedAgreement: boolean;
   scoresA: ReviewerPillarScores;
   scoresB: ReviewerPillarScores;
@@ -533,7 +533,7 @@ export interface HumanReviewCandidate {
   angle: string | null;
 }
 
-export type HumanReviewVerdict = "A" | "B" | "tie";
+export type HumanReviewVerdict = "A" | "B" | "tie" | "none";
 
 export interface HumanReviewAnnotation {
   id: string;
@@ -560,6 +560,7 @@ export interface HumanReviewRecord extends Omit<HumanReviewRound, "winner" | "bl
   runDir: string;
   target: string;
   section: string | null;
+  span?: string | null;
   winner: HumanReviewOption | "tie" | "blend" | "none";
   appliedToDoc: boolean;
   blindMapping: Partial<Record<HumanReviewOption, HumanReviewCandidate>>;

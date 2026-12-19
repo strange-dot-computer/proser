@@ -123,10 +123,24 @@ export function parseMarkdownSections(markdown: string): ParsedMarkdownDoc {
   return { frontmatter, preamble, sections };
 }
 
+function findNestedSection(markdown: string, target: string): { start: number; end: number; heading: string } | undefined {
+  const lines = markdown.split("\n");
+  const headings = [...markdownBodyLines(markdown)].filter(({ text, fenced }) => !fenced && /^#{2,3}[ \t]+/.test(text));
+  const index = headings.findIndex(({ text }) => normalizeHeading(text) === normalizeHeading(target));
+  if (index < 0 || !/^###[ \t]+/.test(headings[index].text)) return undefined;
+  const startLine = headings[index].line - 1;
+  const endLine = headings[index + 1]?.line ? headings[index + 1].line - 1 : lines.length;
+  const start = lines.slice(0, startLine).reduce((n, line) => n + line.length + 1, 0);
+  const end = endLine === lines.length ? markdown.length : lines.slice(0, endLine).reduce((n, line) => n + line.length + 1, 0);
+  return { start, end, heading: headings[index].text.trimEnd() };
+}
+
 export function extractSectionContext(
   markdown: string,
   targetHeading: string,
 ): SectionContext {
+  const nested = findNestedSection(markdown, targetHeading);
+  if (nested) return { targetHeading: stripHeadingPrefix(nested.heading), found: true, before: markdown.slice(0, nested.start).trimEnd(), after: markdown.slice(nested.end).trimEnd() };
   const parsed = parseMarkdownSections(markdown);
   if (isLeadSection(targetHeading)) {
     return {
@@ -172,6 +186,13 @@ export function spliceSection(
   targetHeading: string,
   replacementSection: string,
 ): string {
+  const nested = findNestedSection(markdown, targetHeading);
+  if (nested) {
+    const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+    const replacement = replacementSection.trim();
+    const content = /^###[ \t]+/.test(replacement) ? replacement : `${nested.heading}${newline}${newline}${replacement}`;
+    return markdown.slice(0, nested.start) + content + newline + (nested.end < markdown.length ? newline : "") + markdown.slice(nested.end);
+  }
   const parsed = parseMarkdownSections(markdown);
   if (isLeadSection(targetHeading)) {
     const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
@@ -210,4 +231,119 @@ export function spliceSection(
   }
 
   return `${parts.join("\n\n")}\n`;
+}
+
+export interface SpanContext {
+  found: boolean;
+  target: string;
+  before: string;
+  after: string;
+  startLine: number;
+  endLine: number;
+  matchCount: number;
+}
+
+function trimOuterBlankLines(text: string): string {
+  return text.replace(/^(?:[ \t]*\r?\n)+/, "").replace(/(?:\r?\n[ \t]*)+$/, "");
+}
+
+export function extractSpanContext(markdown: string, targetQuote: string): SpanContext {
+  const quote = trimOuterBlankLines(targetQuote).replace(/\r\n/g, "\n");
+  const offsets: number[] = [];
+  let normalized = "";
+  for (let i = 0; i < markdown.length; i++) {
+    offsets.push(i);
+    if (markdown[i] === "\r" && markdown[i + 1] === "\n") i++;
+    normalized += markdown[i];
+  }
+  offsets.push(markdown.length);
+  const matches: number[] = [];
+  if (quote) {
+    let index = normalized.indexOf(quote);
+    while (index !== -1) {
+      matches.push(index);
+      index = normalized.indexOf(quote, index + 1);
+    }
+  }
+  if (matches.length !== 1) return { found: false, target: quote, before: markdown, after: "", startLine: 0, endLine: 0, matchCount: matches.length };
+  const start = matches[0];
+  const before = markdown.slice(0, offsets[start]);
+  const target = markdown.slice(offsets[start], offsets[start + quote.length]);
+  const startLine = (before.match(/\n/g)?.length ?? 0) + 1;
+  return { found: true, target, before, after: markdown.slice(offsets[start + quote.length]), startLine, endLine: startLine + (target.match(/\n/g)?.length ?? 0), matchCount: 1 };
+}
+
+export function spliceSpan(markdown: string, targetQuote: string, replacement: string): string {
+  const context = extractSpanContext(markdown, targetQuote);
+  if (!context.matchCount) throw new Error("Target span was not found in document.");
+  if (!context.found) throw new Error("Target span matched multiple locations; include adjacent lines to make it unique.");
+  const newline = context.target.includes("\r\n") || (!context.target.includes("\n") && markdown.includes("\r\n")) ? "\r\n" : "\n";
+  return context.before + trimOuterBlankLines(replacement).replace(/\r?\n/g, newline) + context.after;
+}
+
+export interface AssembleSectionOp { section: string; from: string; sourceSection?: string }
+export interface AssembleSpanOp { targetQuote: string; replacement?: string; from?: string; sourceSection?: string }
+
+function sourceText(sources: Record<string, string>, key: string): string {
+  if (!Object.hasOwn(sources, key)) throw new Error(`Source "${key}" was not found.`);
+  return sources[key];
+}
+
+function sectionText(markdown: string, heading: string): string {
+  if (isLeadSection(heading)) return parseMarkdownSections(markdown).preamble.trim();
+  const nested = findNestedSection(markdown, heading);
+  if (nested) return markdown.slice(nested.start, nested.end).trim();
+  const section = parseMarkdownSections(markdown).sections.find((item) => item.normalizedHeading === normalizeHeading(heading));
+  if (!section) throw new Error(`Section "${heading}" was not found in source.`);
+  return section.content.trim();
+}
+
+export function assembleMarkdown(params: { base: string; sources: Record<string, string>; sections?: AssembleSectionOp[]; replacements?: AssembleSpanOp[] }): string {
+  let result = sourceText(params.sources, params.base);
+  for (const op of params.sections ?? []) {
+    let replacement = sectionText(sourceText(params.sources, op.from), op.sourceSection ?? op.section);
+    if (op.sourceSection && normalizeHeading(op.sourceSection) !== normalizeHeading(op.section) && !isLeadSection(op.section)) {
+      const nested = findNestedSection(result, op.section);
+      const destination = nested?.heading ?? `## ${stripHeadingPrefix(op.section)}`;
+      replacement = replacement.replace(/^#{2,3}[ \t]+[^\r\n]*/, destination);
+    }
+    if (!extractSectionContext(result, op.section).found) throw new Error(`Section "${op.section}" was not found in document.`);
+    result = spliceSection(result, op.section, replacement);
+  }
+  for (const op of params.replacements ?? []) {
+    let replacement = op.replacement;
+    if (replacement === undefined) {
+      if (!op.from || !op.sourceSection) throw new Error("Span replacement requires replacement text or a source and source section.");
+      replacement = sectionText(sourceText(params.sources, op.from), op.sourceSection);
+    }
+    result = spliceSpan(result, op.targetQuote, replacement);
+  }
+  return result;
+}
+
+export function extractPlanInvariants(planMarkdown: string | null | undefined, options: { strict?: boolean } = {}): string | null {
+  if (!planMarkdown?.trim()) return null;
+  const parsed = parseMarkdownSections(planMarkdown);
+  const structured = parsed.sections.some((section) => ["locked invariants", "active angle"].includes(section.normalizedHeading));
+  if (options.strict && !structured) return null;
+  const parts = [parsed.frontmatter + parsed.preamble, ...parsed.sections.filter((section) => section.normalizedHeading !== "active angle").map((section) => section.content)];
+  return parts.map((part) => part.trim()).filter(Boolean).join("\n\n") || null;
+}
+
+export function extractMechanicalAnchors(markdown: string): { leading: string | null; trailing: string | null } {
+  const { frontmatter, body } = splitFrontmatter(markdown);
+  let length = 0;
+  const block = /^(?:[ \t]*\r?\n)*[ \t]*(?:<!--[\s\S]*?-->|<([A-Za-z][\w:-]*)\b[^>]*>[\s\S]*?<\/\1\s*>|<[^>]+\/>)[ \t]*(?:\r?\n|$)/;
+  for (;;) {
+    const match = block.exec(body.slice(length));
+    if (!match) break;
+    length += match[0].length;
+  }
+  const leading = frontmatter + body.slice(0, length);
+  const sections = parseMarkdownSections(markdown).sections;
+  const legal = /^(?:license(?:\s*(?:and|&)\s*trademarks?)?|trademarks?|copyright(?:\s*(?:and|&)\s*license)?)$/i;
+  let index = sections.length;
+  while (index > 0 && legal.test(sections[index - 1].normalizedHeading)) index--;
+  const trailing = index < sections.length ? markdown.split("\n").slice(sections[index].startLine).join("\n") : null;
+  return { leading: leading.trim() ? leading : null, trailing };
 }
