@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   extractSectionContext,
@@ -18,10 +20,11 @@ import type {
 } from "../types.js";
 import {
   resolveDocEntry,
+  slugifyDoc,
   resolveLayeredGuides,
   resolveRoleConfig,
 } from "../workspace/config.js";
-import { readTextIfExists } from "../workspace/fs.js";
+import { readTextIfExists, writeFileAtomic, ensureProserStateDir } from "../workspace/fs.js";
 import { renderShadowRubricForReviewer } from "./critic.js";
 import {
   completeWithTerminalTool,
@@ -59,6 +62,8 @@ export interface RankedWordingOption {
 }
 
 export interface ExploreWordingResult {
+  exploreId: string;
+  span?: string;
   goal: string;
   surface: DocSurface;
   doc?: string;
@@ -657,7 +662,9 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
     firstEditorialIdx >= 0 &&
     firstColdIdx < firstEditorialIdx;
 
-  return {
+  const result: ExploreWordingResult = {
+    exploreId: randomUUID(),
+    span: params.span,
     goal,
     surface: resolvedSurface,
     ...(resolvedTarget ? { doc: resolvedTarget } : {}),
@@ -670,4 +677,83 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
     writerModel: `${writerRole.provider}/${writerRole.model}`,
     reviewerModel: `${criticRole.provider}/${criticRole.model}`,
   };
+  const root = await explorationRoot(params.repoRoot);
+  const slug = resolvedTarget ? resolveDocEntry(params.config, resolvedTarget).slug : "unanchored";
+  const folder = path.join(root, explorationFolder(slug));
+  await mkdir(folder, { recursive: true });
+  if (await realpath(folder) !== folder) throw new Error("Unsafe exploration directory.");
+  await writeFileAtomic(path.join(folder, result.exploreId + ".json"), JSON.stringify({ ...result, id: result.exploreId, timestamp: new Date().toISOString() }));
+  return result;
+}
+
+async function explorationRoot(repoRoot: string): Promise<string> {
+  const root = path.join(await realpath(repoRoot), ".proser/state/explorations");
+  for (const parent of [path.dirname(path.dirname(root)), path.dirname(root)]) {
+    const actual = await realpath(parent).catch(() => parent);
+    if (actual !== parent) throw new Error("Unsafe exploration parent.");
+  }
+  await ensureProserStateDir(repoRoot);
+  await mkdir(root, { recursive: true });
+  if (await realpath(root) !== root) throw new Error("Unsafe exploration root.");
+  return root;
+}
+
+function explorationFolder(slug: string): string {
+  return /^[a-zA-Z0-9_-]+$/.test(slug) ? slug : encodeURIComponent(slug).replace(/\./g, "%2E");
+}
+
+async function loadExplorationFile(root: string, folder: string, id: string, doc: string): Promise<ExploreWordingResult | undefined> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return undefined;
+  try {
+    const candidate = path.join(root, folder, id + ".json");
+    if (!(await lstat(candidate)).isFile() || await realpath(candidate) !== candidate) return undefined;
+    const data = JSON.parse(await readTextIfExists(candidate) ?? "null");
+    if (data?.id === id &&
+        (data.doc === undefined || (typeof data.doc === "string" && data.doc === doc)) &&
+        Array.isArray(data.ranked) &&
+        data.ranked.every((option: unknown) => {
+          if (!option || typeof option !== "object") return false;
+          const { rank, text } = option as { rank?: unknown; text?: unknown };
+          return typeof rank === "number" && Number.isFinite(rank) && typeof text === "string";
+        })) return data;
+  } catch { return undefined; }
+}
+
+export async function loadExploration(repoRoot: string, id: string, doc: string): Promise<ExploreWordingResult | undefined> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return undefined;
+  try {
+    const root = path.join(await realpath(repoRoot), ".proser/state/explorations");
+    if (await realpath(root) !== root) return undefined;
+    for (const folder of await readdir(root, { withFileTypes: true })) {
+      if (!folder.isDirectory()) continue;
+      const result = await loadExplorationFile(root, folder.name, id, doc);
+      if (result) return result;
+    }
+  } catch { return undefined; }
+}
+
+export async function resolveExploreRef(repoRoot: string, doc: string, ref: string): Promise<string> {
+  const match = /^explore:([a-zA-Z0-9_-]+):([1-9]\d*)$/.exec(ref);
+  const result = match && await loadExploration(repoRoot, match[1], doc);
+  const option = result && result.ranked.find(option => option.rank === Number(match![2]));
+  if (!option || typeof option.text !== "string") throw new Error("Invalid exploration reference: " + ref);
+  return option.text;
+}
+
+
+export async function matchesExploredText(repoRoot: string, doc: string, text: string, slug = slugifyDoc(doc)): Promise<boolean> {
+  try {
+    const root = path.join(await realpath(repoRoot), ".proser/state/explorations");
+    if (await realpath(root) !== root) return false;
+    for (const folder of new Set([explorationFolder(slug), "unanchored"])) {
+      const directory = path.join(root, folder);
+      if (await realpath(directory).catch(() => "") !== directory) continue;
+      for (const file of await readdir(directory, { withFileTypes: true })) {
+        if (!file.isFile() || !file.name.endsWith(".json")) continue;
+        const result = await loadExplorationFile(root, folder, file.name.slice(0, -5), doc);
+        if (result?.ranked.some(option => option.text === text)) return true;
+      }
+    }
+  } catch { return false; }
+  return false;
 }

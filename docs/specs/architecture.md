@@ -250,3 +250,10 @@ Pi is the default when no backend or command is configured. Setting `PROSER_ENAB
 | Always-amnesiac single-turn Writer that never sees `<doc>.md` on full compiles | **Rejected** | Wipes phrasing the author already likes during small polishes and increases latency/token cost on trivial edits |
 | Unbounded single-session Writer (never rotating) | **Rejected** | Reproduces multi-turn patch rot and staccato over-correction after 2+ consecutive tonal fixes |
 | Always-on internal Code Researcher + Factual Verifier + silent auto-repair | **Rejected (made opt-in / host-yieldable)** | Duplicates repo context the driving coding agent already has on cheaper subscription quota and mutates prose without author visibility |
+
+
+### Localized document changes
+
+`explore_wording` persists ranked options under `.proser/state/explorations/<slug-or-unanchored>/<id>.json` and returns references of the form `explore:<id>:<rank>`. Editorial applies selected wording and mechanical edits through `patch_doc`, which combines block and exact-span operations under a document lock. Native edit and write are restricted to editorial configuration, guides and briefs. `assemble_draft` recombines candidates from a required run directory.
+
+The intent guard fast-passes mechanical block operations and valid explored wording with small seam adjustments. Other inline prose is classified using recent conversation and human review context. Mechanical or user-directed wording passes, while single-option assent and open-ended drafting receive a diversification nudge that allows an intentional repeat. Publication triggers lint and a diff-scoped critic seam review.

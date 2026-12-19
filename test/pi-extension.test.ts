@@ -7,7 +7,7 @@ import { registerProserPiExtension, type PiExtensionApiLike } from "../src/pi/ex
 import type { LlmClient, LlmRequest, LlmResponse } from "../src/types.js";
 import { initWorkspace, loadConfig, saveConfig } from "../src/workspace/config.js";
 import { loadShadowRubric, saveShadowRubric } from "../src/workspace/shadow-rubric.js";
-import { loadState, saveState } from "../src/workspace/state.js";
+import { loadState, saveState, loadScanSnapshot } from "../src/workspace/state.js";
 
 const tempDirs: string[] = [];
 
@@ -89,6 +89,85 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("patches multiple operations atomically, records provenance and reports seam review", async () => {
+    const repo = await makeTempRepo();
+    const file = path.join(repo, "README.md");
+    await writeFile(file, "# Demo\n\nInitial text.\n\nKeep this sentence.\n\nRemove this.\n");
+    const folder = path.join(repo, ".proser/state/explorations/readme");
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, "sample.json"), JSON.stringify({ id: "sample", doc: "README.md", ranked: [{ rank: 1, text: "Use a similar split." }] }));
+    const h = createHarness();
+    let fail = false;
+    await writeFile(path.join(repo, ".proser/REVIEW.md"), "Prefer concrete phrases.");
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: {
+      async complete(req) {
+        const tool = req.tools?.[0].name;
+        if (fail && !tool) throw new Error("Unavailable");
+        if (tool) {
+          const result = tool === "submit_compiled_review"
+            ? { rules: [{ id: "voice", rule: "Prefer concrete phrases", kind: "focused_scan" }] }
+            : tool === "submit_lint_scan"
+              ? { findings: [{ quote: "Use a similar approach.", detail: "Be concrete.", suggestion: "Clarify." }] }
+              : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Use a command." }] };
+          return { text: JSON.stringify(result), toolCalls: [], stopReason: "stop" };
+        }
+        expect(JSON.stringify(req.messages)).toContain("Patched document");
+        return { text: JSON.stringify({ findings: ["Check the transition."] }), toolCalls: [], stopReason: "stop" };
+      },
+    } });
+    const patch = (ops: object[]) => h.tools.get("patch_doc").execute("id", { ops }, undefined, undefined, h.makeCtx(repo));
+    const result = await patch([
+      { op: "replace", target: "1.1", explore_ref: "explore:sample:1", with_text: "Use a similar approach." },
+      { op: "replace_span", span: "Keep this", with_text: "Retain this" },
+      { op: "delete", target: "1.3" },
+    ]);
+    const expected = "# Demo\n\nUse a similar approach.\n\nRetain this sentence.\n";
+    expect(await readFile(file, "utf8")).toBe(expected);
+    expect(result.details.seamReview.findings).toEqual(["Check the transition."]);
+    expect(result.details.postLint.findings[0].severity).toBe("advisory");
+    expect(await loadScanSnapshot(repo, "readme")).toEqual(result.details.postScan);
+    const log = await readFile(path.join(repo, ".proser/state/coach-log.jsonl"), "utf8");
+    expect(log).toContain("explore:sample:1");
+    expect(log).toContain("doc_patch");
+    expect((await loadState(repo)).docs.readme.lastCompiledHash).toBeTruthy();
+    expect((await patch([{ op: "replace_span", span: "missing", with_text: "bad" }])).details.error).toBe("patch_failed");
+    expect(await readFile(file, "utf8")).toBe(expected);
+    fail = true;
+    const degraded = await patch([{ op: "replace_span", span: "Retain", with_text: "Keep" }]);
+    expect(degraded.details.seamReview.warning).toContain("Unavailable");
+    expect(degraded.details.postLint.findings[0].severity).toBe("advisory");
+    await rm(path.join(repo, ".proser/state/coach-log.jsonl"));
+    await mkdir(path.join(repo, ".proser/state/coach-log.jsonl"));
+    const scanPath = path.join(repo, ".proser/state/facts/readme.scan.json");
+    await rm(scanPath);
+    await mkdir(scanPath);
+    const persisted = await patch([{ op: "replace_span", span: "Keep", with_text: "Retain" }]);
+    expect(persisted.details.error).toBeUndefined();
+    expect(persisted.details.published).toBe(true);
+    expect(persisted.details.persistenceWarnings).toEqual(expect.arrayContaining([expect.stringContaining("Coach log"), expect.stringContaining("Scan snapshot")]));
+    expect(persisted.details.postLint.findings[0].severity).toBe("advisory");
+    expect(await readFile(file, "utf8")).toContain("Retain this sentence.");
+
+  });
+
+  it("rejects patch targets outside the allowed Markdown document boundary", async () => {
+    const repo = await makeTempRepo();
+    const outside = await makeTempRepo();
+    await mkdir(path.join(repo, "src"));
+    await writeFile(path.join(repo, "src/types.ts"), "Original");
+    await writeFile(path.join(repo, ".proser/state/private.md"), "Original");
+    await writeFile(path.join(repo, ".proser/guide.md"), "Original");
+    await writeFile(path.join(outside, "outside.md"), "Original");
+    await symlink(path.join(outside, "outside.md"), path.join(repo, "escape.md"));
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    for (const doc of ["src/types.ts", ".proser/state/private.md", ".proser/guide.md", "escape.md"]) {
+      const result = await h.tools.get("patch_doc").execute("id", { doc, ops: [{ op: "replace_span", span: "Original", with_text: "Changed" }] }, undefined, undefined, h.makeCtx(repo));
+      expect(result.details.error, doc).toBe("patch_failed");
+      expect(await readFile(path.join(repo, doc), "utf8")).toBe("Original");
+    }
+  });
+
   it("lints assembled and selected drafts after publication", async () => {
     const repo = await makeTempRepo();
     const run = ".proser/state/runs/readme/run";

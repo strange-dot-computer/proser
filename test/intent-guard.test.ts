@@ -72,7 +72,7 @@ describe("Proser Pi tool_call intent guard", () => {
     expect(await guard.evaluate(dispatch, shortBudget, { cwd: "/repo" })).toMatchObject({ block: true });
   });
 
-  it("allows native edit on .proser/ plans/guides and turn-scoped surgical doc edits when explicitly requested", async () => {
+  it("allows native edit on .proser/ plans/guides and blocks target doc edits even when explicitly requested", async () => {
     const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-guard-edit-"));
     try {
       await mkdir(path.join(repoRoot, ".proser/plans"), { recursive: true });
@@ -130,7 +130,7 @@ describe("Proser Pi tool_call intent guard", () => {
           { ...surgicalCtx, cwd: repoRoot },
           { ...target, latestUserTurn: "I provided my feedback", humanReviewContext: 'README.md: Replace "Old phrase." with "Exact phrase."' },
         ),
-      ).toBeUndefined();
+      ).toMatchObject({ block: true });
       expect(
         await guard.evaluate(
           { toolName: "write", input: { path: "README.md", content: "# Full overwrite" } },
@@ -140,7 +140,7 @@ describe("Proser Pi tool_call intent guard", () => {
         ),
       ).toMatchObject({ block: true });
 
-      expect(JSON.stringify(surgicalCalls)).toContain("humanReviewContext");
+      expect(surgicalCalls).toHaveLength(0);
 
       // Low-confidence surgical approval (< 0.80) stays blocked
       const { ctx: lowConfCtx } = makeClassifierCtx("explicit_surgical_edit", 0.72);
@@ -157,6 +157,56 @@ describe("Proser Pi tool_call intent guard", () => {
     }
   });
 
+
+  it("fast-passes explored options and nudges unexplored prose once using conversation context", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-patch-guard-"));
+    try {
+      const folder = path.join(repoRoot, ".proser/state/explorations/readme");
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, "sample.json"), JSON.stringify({ id: "sample", doc: "README.md", ranked: [{ rank: 1, text: "Use a similar split for this document." }] }));
+      await writeFile(path.join(repoRoot, "README.md"), "# Demo\n\nOriginal block text.\n");
+      const { ctx, classifyCalls } = makeClassifierCtx("single_option_rubber_stamp");
+      const guard = createToolCallIntentGuard();
+      const target = { repoRoot, focusedDoc: "README.md", recentConversation: "Assistant: Rewrite this passage. User: yes" };
+      const call = (toolName: string, ops: unknown[]) => guard.evaluate({ toolName, input: { ops } }, config, { ...ctx, cwd: repoRoot }, target);
+      expect(await call("patch_doc", [{ op: "replace", target: "1", explore_ref: "explore:sample:1", with_text: "Use a similar approach for this document." }])).toBeUndefined();
+      expect(classifyCalls).toHaveLength(0);
+      const ops = [{ op: "replace", target: "1.1", with_text: "A completely rewritten passage with a different structure." }];
+      expect(await call("patch_doc", ops)).toMatchObject({ block: true });
+      expect(JSON.stringify(classifyCalls)).toContain(target.recentConversation);
+      expect(classifyCalls[0].context.state.excerpts).toEqual([{ originalText: "Original block text.", proposedText: ops[0].with_text }]);
+      expect(await call("patch_doc", ops)).toBeUndefined();
+      expect(await call("assemble_draft", ops)).toMatchObject({ block: true });
+      expect(await call("assemble_draft", ops)).toBeUndefined();
+      const mechanical = makeClassifierCtx("mechanical_or_user_dictated");
+      expect(await guard.evaluate({ toolName: "patch_doc", input: { ops } }, config, mechanical.ctx, target)).toBeUndefined();
+    } finally { await rm(repoRoot, { recursive: true, force: true }); }
+  });
+
+  it("bounds explored seam changes and aggregate candidate bridges", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-patch-boundaries-"));
+    try {
+      const folder = path.join(repoRoot, ".proser/state/explorations/readme");
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, "short.json"), JSON.stringify({ id: "short", doc: "README.md", ranked: [{ rank: 1, text: "Deploy locally." }] }));
+      const { ctx, classifyCalls } = makeClassifierCtx("open_ended_drafting");
+      const guard = createToolCallIntentGuard();
+      const target = { repoRoot, focusedDoc: "README.md" };
+      const call = (toolName: string, input: object) => guard.evaluate({ toolName, input }, config, { ...ctx, cwd: repoRoot }, target);
+      expect(await call("patch_doc", { ops: [{ op: "replace", target: "1", explore_ref: "explore:short:1", with_text: "DEPLOY locally!" }] })).toBeUndefined();
+      expect(classifyCalls).toHaveLength(0);
+      expect(await call("patch_doc", { ops: [{ op: "replace", target: "1", explore_ref: "explore:short:1", with_text: "Deploy globally." }] })).toMatchObject({ block: true });
+      await writeFile(path.join(folder, "long.json"), JSON.stringify({ id: "long", doc: "README.md", ranked: [{ rank: 1, text: "Use this simple tool for local situations only." }] }));
+      expect(await call("patch_doc", { ops: [{ op: "replace", target: "1", explore_ref: "explore:long:1", with_text: "Use this simple tool for extraordinarily-long-unrelated situations only." }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { pick: ["1:1", { text: "In practice" }, "2:2", { text: "For example" }, "1:3"] })).toBeUndefined();
+      expect(await call("assemble_draft", { pick: ["1:1", { text: "First fragment" }, { text: "Second fragment" }, { text: "Third fragment", op: "delete" }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { pick: [{ text: "A short draft" }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { base: "1", pick: [{ text: "A short draft" }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { pick: ["1:1", { text: "one two three four five" }, { text: "six seven eight nine" }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { pick: ["1:1", { text: "A full sentence.", with_text: "and" }] })).toMatchObject({ block: true });
+      expect(await call("assemble_draft", { pick: ["1:1", { text: "# Heading" }] })).toMatchObject({ block: true });
+    } finally { await rm(repoRoot, { recursive: true, force: true }); }
+  });
 
   it("allows configured plans and guides without allowing targets or internal state", async () => {
     const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-config-guard-"));
