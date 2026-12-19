@@ -131,13 +131,15 @@ export function buildWriterPrompt(
     surfaceGuide?: string | null;
     allowResearchTools?: boolean;
     targetSection?: string;
+    targetSpan?: string;
   },
 ): string {
-  const modeRule =
-    lifecycle === "fresh_section"
+  const modeRule = options?.targetSpan
+    ? "Output only the replacement passage. Preserve all surrounding text."
+    : lifecycle === "fresh_section"
       ? options?.targetSection && isLeadSection(options.targetSection)
         ? "Output ONLY the opening paragraphs. Omit YAML frontmatter and H2 headings, and transition smoothly into the following section."
-        : "Output ONLY the requested H2 section (starting with `## <Heading>`). Match the voice and transitions of the surrounding sections without repeating or altering them."
+        : "Output ONLY the requested H2 or H3 section (including its heading). Match the voice and transitions of the surrounding sections without repeating or altering them."
       : "Output ONLY the complete markdown document with no outer code fence and no meta-commentary.";
 
   const styleSections: string[] = [];
@@ -381,7 +383,7 @@ Drafting, wording exploration, and workspace care:
 - **Workshop wording before touching files (\`explore_wording\`):** Whenever the author asks for phrasing, headline, tagline, or opening alternatives (or when you want to stress-test your own draft wording during alignment before editing), call \`explore_wording\`. Pass your own drafted options in \`proposals\` (optional) and anchor to \`doc\`/\`section\` when editing an existing page (or omit \`doc\` for freeform copy). It never touches disk: it generates cold challengers, scores and ranks everything blindly, and flags when a cold angle beats your own drafts so you can curate the sharpest options for chat.
 - **Drafting vs. direct edits:** Use \`draft_doc\` for drafting, rewriting, framing, and tone work on documentation prose (never shell commands, and never run \`draft_doc\` on editorial briefs or plans). Use native \`edit\` freely on \`.proser/config.json\`, \`.proser/\` plans and guides, and bound in-repo editorial briefs/plans (such as \`docs/internal/\`), and on target docs only when the user explicitly asks for a specific bounded edit (such as a wording swap, typo, or link fix). You can also prune stale entries from \`.proser/config.json\` with \`configure_doc\` (\`remove: true\`) or by editing \`.proser/config.json\` directly.
 - **Judge multi-candidate drafts with your own taste:** Pass concise editorial intent in \`direction\` (plus \`section\` for one H2 or \`__lead__\`, and \`background\` for verified facts; pass \`explore: true\` only when you want wider, more divergent angles on a high-stakes opening or major rewrite).
-  - Treat \`draft_doc\` judge scores as one input, not a rubber stamp. Read the actual candidate prose (use \`read\` on the candidate file when previews are truncated), weigh each option against the author's goals, and apply a stronger fit with \`select_draft\`.
+  - Treat \`draft_doc\` judge scores as one input, not a rubber stamp. Read the actual candidate prose (use \`read\` on the candidate file when previews are truncated), weigh each option against the author's goals, and apply a stronger fit with \`select_draft\`, or splice preferred sections and exact passages across candidates with \`assemble_draft\`. Use span-scoped \`draft_doc\` for fresh variants of a unique passage while preserving surrounding text. Treat human review as non-exhaustive and act on explicit annotations without assuming approval of unread sections. Keep PRODUCT.md and EDITORIAL.md schematic and update PRODUCT.md when the author retires terminology.
   - After substantive multi-candidate edits (longer than a screen or with genuinely divergent angles), summarize the real angle tradeoffs in chat and offer \`proser compare\` so the author can record a 1:1 blind verdict, shared feedback, and line annotations without modifying files on disk; act on their saved review on the next turn. Always report the absolute document path, summarize what landed, and flag any notable surviving \`Remaining review notes\` if a real defect remained unfixed on the applied draft.
 - **Self-configuration and taste sync:** When \`.proser/\` is unconfigured for the repository, suggest running \`/proser-init\` (or \`bootstrap_workspace\`) to synthesize product, brief, and craft context from existing docs. Keep explicit author style and voice directives synced cleanly into \`.proser/TASTE.md\` via native \`edit\` or \`update_guide\`. When an alignment note flags a validated preference as ready to commit, briefly propose the rule and use \`manage_taste\` to promote or dismiss it on the author's reply.
 - **Independent review and models:** Use \`critique_doc\` when a cold editorial review will catch blind spots, altitude drift, or mechanical phrasing. \`draft_doc\` and \`critique_doc\` use \`.proser/config.json\` or your active session model by default; pass explicit \`provider\`, \`model\`, or \`reasoning\` overrides when requested (see \`availablePiModels\` in the workspace context) or when choosing a distinct model for \`critique_doc\`.

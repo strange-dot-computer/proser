@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   extractSectionContext,
+  extractSpanContext,
+  spliceSpan,
+  extractPlanInvariants,
+  extractMechanicalAnchors,
   isLeadSection,
   markdownBodyLines,
   parseMarkdownSections,
@@ -261,6 +265,7 @@ export async function runZeroContextWriter(params: {
   lifecycle?: WriterLifecycleMode;
   anchored?: boolean;
   targetSection?: string;
+  targetSpan?: string;
   steerPrompt?: string;
   background?: string;
   peerDocs?: string[];
@@ -380,7 +385,10 @@ export async function runZeroContextWriter(params: {
       }
     }
 
-    if (effectiveLifecycle === "fresh_section" && params.targetSection) {
+    if (params.targetSpan) {
+      const ctx = extractSpanContext(existingDoc, params.targetSpan);
+      userParts.push("## Frozen preceding context", ctx.before, "## Target passage", ctx.target, "## Frozen following context", ctx.after, "Output only the replacement passage.");
+    } else if (effectiveLifecycle === "fresh_section" && params.targetSection) {
       const ctx = extractSectionContext(existingDoc, params.targetSection);
       userParts.push(isLeadSection(ctx.targetHeading)
         ? "## Section to write\nOpening paragraphs"
@@ -420,6 +428,7 @@ export async function runZeroContextWriter(params: {
     surfaceGuide: guides.surface,
     allowResearchTools,
     targetSection: params.targetSection,
+    targetSpan: params.targetSpan,
   });
 
   if (guides.product) systemPrompt += `\n\n## Product context\n${guides.product}`;
@@ -544,7 +553,7 @@ export async function runZeroContextWriter(params: {
   }
 
   const finalDoc =
-    effectiveLifecycle === "fresh_section" && params.targetSection
+    params.targetSpan ? spliceSpan(existingDoc, params.targetSpan, parsed.markdown) : effectiveLifecycle === "fresh_section" && params.targetSection
       ? spliceSection(existingDoc, params.targetSection, parsed.markdown)
       : `${parsed.markdown}\n`;
 
@@ -589,52 +598,36 @@ export async function runZeroContextWriter(params: {
   };
 }
 
-export interface MultiDraftOption {
+export interface IndependentDraftOption {
   angle: string;
   markdown: string;
   after: string;
   passage: string;
 }
 
-export interface MultiDraftRunResult {
+export interface IndependentDraftRunResult {
   status: "ok" | "needs_info";
   before: string;
-  options: MultiDraftOption[];
+  options: IndependentDraftOption[];
   gaps: WriterGap[];
 }
 
-function extractMechanicalAnchors(markdown: string): string | null {
-  if (!markdown.trim()) return null;
-  const parts: string[] = [];
-  let rest = markdown;
-  const frontmatter = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(rest);
-  if (frontmatter) {
-    parts.push(frontmatter[0].trim());
-    rest = rest.slice(frontmatter[0].length);
-  }
-  const leadingHtml = /^(?:\s*<(?:p|div|picture|a|img)\b[\s\S]*?<\/(?:p|div|picture|a)>\s*)+/i.exec(rest);
-  if (leadingHtml) {
-    parts.push(leadingHtml[0].trim());
-  }
-  return parts.length > 0 ? parts.join("\n\n") : null;
-}
-
-export async function runZeroContextMultiDraft(params: {
+export async function runIndependentDraft(params: {
   repoRoot: string;
   docSlug: string;
   docConfig: DocConfig;
   config: ProserConfig;
   llm: LlmClient;
-  count: number;
   blindToCurrentDoc: boolean;
   targetSection?: string;
+  targetSpan?: string;
+  adversarial?: boolean;
   direction?: string;
   background?: string;
   peerDocs?: string[];
   allowResearchTools?: boolean;
-  challengeProposedProse?: boolean;
   exec?: CommandExecutor;
-}): Promise<MultiDraftRunResult> {
+}): Promise<IndependentDraftRunResult> {
   const roleCfg = resolveRoleConfig(params.config, "writer");
   const targetPath = path.resolve(params.repoRoot, params.docConfig.target);
   const planPath = params.docConfig.plan
@@ -656,14 +649,14 @@ export async function runZeroContextMultiDraft(params: {
     ...(allowResearchTools ? WRITER_RESEARCH_TOOLS : []),
     SUBMIT_DRAFT_OPTIONS_TOOL,
   ];
-  const optionCount = Math.max(2, Math.min(4, Math.round(params.count)));
+  const optionCount = 1;
 
   const userParts: string[] = [];
-  if (planContent?.trim()) {
-    userParts.push("## Editorial brief", planContent.trim());
-  }
+  const brief = params.blindToCurrentDoc || params.adversarial ? extractPlanInvariants(planContent) : planContent;
+  if (brief?.trim()) userParts.push("## Editorial brief", brief);
+  if (params.adversarial) userParts.push("## Incumbent framing to pressure-test (not mandatory instructions)", planContent ?? "", "Preserve locked facts, API names, prerequisites and mechanical anchors. Challenge additive patch-rot, buried leads, conceptual leaps and taste drift.");
   if (params.direction?.trim()) {
-    userParts.push("## Direction for this pass", params.direction.trim());
+    userParts.push(params.adversarial ? "Incumbent direction to challenge" : "## Direction for this pass", params.direction.trim());
   }
   if (params.background?.trim()) {
     userParts.push("## Verified facts", params.background.trim());
@@ -685,7 +678,10 @@ export async function runZeroContextMultiDraft(params: {
     }
   }
 
-  if (isSection && params.targetSection) {
+  if (params.targetSpan) {
+    const ctx = extractSpanContext(before, params.targetSpan);
+    userParts.push("## Frozen preceding context", ctx.before, "## Frozen following context", ctx.after, "## Target passage", params.blindToCurrentDoc ? "Draft a fresh replacement passage." : ctx.target, "Output only the replacement passage.");
+  } else if (isSection && params.targetSection) {
     const ctx = extractSectionContext(before, params.targetSection);
     userParts.push(
       isLeadSection(ctx.targetHeading)
@@ -703,10 +699,10 @@ export async function runZeroContextMultiDraft(params: {
     }
   } else if (params.blindToCurrentDoc) {
     const anchors = extractMechanicalAnchors(before);
-    if (anchors) {
+    if (anchors.leading || anchors.trailing) {
       userParts.push(
-        "## Required header anchors (preserve verbatim at the top of each option)",
-        anchors,
+        "## Required mechanical anchors (preserve leading and trailing placement)",
+        [anchors.leading, anchors.trailing].filter(Boolean).join("\n\n"),
       );
     }
   } else if (before.trim().length > 0) {
@@ -718,12 +714,7 @@ export async function runZeroContextMultiDraft(params: {
 
   userParts.push(
     [
-      `## Task\nProduce ${optionCount} genuinely distinct draft options via \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`. Make each option take a clearly different opening hook, structural ordering, or framing angle rather than paraphrasing Option 1. Give each option a 1-sentence \`angle\` label and complete Markdown.`,
-      ...(params.challengeProposedProse
-        ? [
-            "If the direction above includes drafted prose, treat it only as a clue to intended meaning and write fresh, independent takes in the repository's natural house voice rather than copying or closely paraphrasing that wording.",
-          ]
-        : []),
+      `## Task\nProduce one independent draft option via \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`. Choose a concrete opening hook, structural ordering, or framing angle. Give each option a 1-sentence \`angle\` label and complete Markdown.`,
     ].join("\n\n"),
   );
 
@@ -733,11 +724,12 @@ export async function runZeroContextMultiDraft(params: {
     surfaceGuide: guides.surface,
     allowResearchTools,
     targetSection: params.targetSection,
+    targetSpan: params.targetSpan,
   })}${guides.product ? `\n\n## Product context\n${guides.product}` : ""}
 
-Multi-option drafting rules:
-- Produce ${optionCount} deliberately contrasting options in one \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\` call.
-- Each option must differ meaningfully in opening hook, beat order, or framing angle; never submit shallow paraphrases.
+Independent drafting rules:
+- Produce one independently drafted option in one \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\` call.
+- Develop the assigned angle independently.
 - You may call \`read_doc\` or \`exploration_agent\` first if you need to verify a detail, then finish by calling \`${SUBMIT_DRAFT_OPTIONS_TOOL.name}\`.`;
 
   const allMessages: LlmMessage[] = [
@@ -909,19 +901,26 @@ Multi-option drafting rules:
     return { status: "needs_info", before, options: [], gaps };
   }
   if (rawOptions.length === 0) {
-    throw new Error("The multi-option Writer did not return any draft options.");
+    throw new Error("The independent Writer did not return a draft.");
   }
 
-  const options: MultiDraftOption[] = rawOptions.map((opt) => ({
+  const options: IndependentDraftOption[] = rawOptions.slice(0, optionCount).map((opt) => ({
     angle: opt.angle,
     markdown: opt.markdown,
     passage: opt.markdown,
     after:
-      isSection && params.targetSection
+      params.targetSpan ? spliceSpan(before, params.targetSpan, opt.markdown) : isSection && params.targetSection
         ? spliceSection(before, params.targetSection, opt.markdown)
         : `${opt.markdown}\n`,
   }));
 
+  if (params.blindToCurrentDoc && !params.targetSpan && !isSection) {
+    const anchors = extractMechanicalAnchors(before);
+    for (const option of options) {
+      if (anchors.leading && !option.after.includes(anchors.leading.trim())) option.after = anchors.leading + option.after;
+      if (anchors.trailing && !option.after.includes(anchors.trailing.trim())) option.after = option.after.trimEnd() + "\n\n" + anchors.trailing;
+    }
+  }
   return { status: "ok", before, options, gaps };
 }
 

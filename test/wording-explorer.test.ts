@@ -49,10 +49,7 @@ describe("exploreWording", () => {
                 id: "gen",
                 name: "submit_wording_options",
                 arguments: {
-                  options: [
-                    { angle: "mechanism-first", text: challenger1 },
-                    { angle: "architecture-contrast", text: challenger2 },
-                  ],
+                  options: [requests.filter(r => r.role === "writer").length === 1 ? { angle: "mechanism-first", text: challenger1 } : { angle: "architecture-contrast", text: challenger2 }],
                 },
               }],
             };
@@ -203,10 +200,7 @@ describe("exploreWording", () => {
                 id: "gen",
                 name: "submit_wording_options",
                 arguments: {
-                  options: [
-                    { angle: "a1", text: "The compiler lowers policies into SQL predicates at query time." },
-                    { angle: "a2", text: "Policies execute inside Postgres as generated SQL filters." },
-                  ],
+                  options: [prompt.includes("Challenge incumbent") ? { angle: "a1", text: "The compiler lowers policies into SQL predicates at query time." } : { angle: "a2", text: "Policies execute inside Postgres as generated SQL filters." }],
                 },
               }],
             };

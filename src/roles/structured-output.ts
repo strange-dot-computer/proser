@@ -212,14 +212,14 @@ export const SUBMIT_EVAL_PAIRWISE_TOOL: LlmToolDefinition = {
 export const SUBMIT_DRAFT_OPTIONS_TOOL: LlmToolDefinition = {
   name: "submit_draft_options",
   description:
-    "Submit 2 to 3 deliberately contrasting Markdown draft options (with a 1-sentence angle summary for each) and end the drafting pass.",
+    "Submit one independently drafted Markdown option and its angle summary.",
   parameters: {
     type: "object",
     properties: {
       options: {
         type: "array",
         minItems: 1,
-        maxItems: 4,
+        maxItems: 1,
         items: {
           type: "object",
           properties: {

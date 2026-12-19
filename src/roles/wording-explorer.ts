@@ -1,6 +1,8 @@
 import path from "node:path";
 import {
   extractSectionContext,
+  extractSpanContext,
+  extractPlanInvariants,
   isLeadSection,
   normalizeHeading,
   parseMarkdownSections,
@@ -36,6 +38,8 @@ export interface ExploreWordingParams {
   proposals?: string[];
   doc?: string;
   section?: string;
+  span?: string;
+  angles?: string[];
   context?: string;
   surface?: DocSurface;
   count?: number;
@@ -101,12 +105,14 @@ const REVIEWER_PILLARS: readonly ReviewerPillar[] = [
 
 const SUBMIT_WORDING_OPTIONS_TOOL: LlmToolDefinition = {
   name: "submit_wording_options",
-  description: "Return distinct cold candidate wording options scoped strictly to the requested passage.",
+  description: "Return one independent wording option scoped to the requested passage.",
   parameters: {
     type: "object",
     properties: {
       options: {
         type: "array",
+        minItems: 1,
+        maxItems: 1,
         items: {
           type: "object",
           properties: {
@@ -228,7 +234,7 @@ function extractAnchoredExcerpt(markdown: string, section?: string): string {
     currentSection = parsed.preamble.trim();
   } else {
     const norm = normalizeHeading(section);
-    currentSection = parsed.sections.find((s) => s.normalizedHeading === norm)?.content.trim() ?? "";
+    currentSection = parsed.sections.find((s) => s.normalizedHeading === norm)?.content.trim() ?? markdown.slice(ctx.before.length, markdown.length - ctx.after.length).trim();
   }
   const parts: string[] = [];
   if (ctx.before.trim()) {
@@ -281,8 +287,8 @@ function buildGeneratorSystemPrompt(
   hasProposals: boolean,
 ): string {
   const sections = [
-    `You are a technical writer generating ${count} genuinely distinct candidate wording options for a "${surface}" passage.`,
-    "Keep every option scoped strictly to the requested passage (tagline, heading, opening, or paragraph). Vary structure, rhythm, and entry angle across options rather than swapping synonyms. Do not write a full document unless asked.",
+    `You are a technical writer generating one independent wording option for a "${surface}" passage.`,
+    "Keep every option scoped strictly to the requested passage (tagline, heading, opening, or paragraph). Develop a distinct structure, rhythm, and entry angle. Do not write a full document unless asked.",
     "Omit Unicode em dashes everywhere.",
   ];
   if (hasProposals) {
@@ -349,6 +355,7 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
   let docExcerpt: string | undefined;
   let planContent: string | undefined;
 
+  if (params.span !== undefined && (!docParam || sectionParam)) throw new Error("A span requires a document and cannot be combined with a section.");
   if (docParam) {
     const resolved = resolveDocEntry(params.config, docParam);
     resolvedTarget = resolved.entry.target;
@@ -361,12 +368,16 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
       absDoc ? readTextIfExists(absDoc) : Promise.resolve(null),
       absPlan ? readTextIfExists(absPlan) : Promise.resolve(null),
     ]);
-    if (rawDoc) {
+    if (params.span !== undefined) {
+      const span = extractSpanContext(rawDoc ?? "", params.span);
+      if (!span.found) throw new Error("The span must match exactly once.");
+      docExcerpt = [span.before, "Target passage:", span.target, span.after].join("\n");
+    } else if (rawDoc) {
       const excerpt = extractAnchoredExcerpt(rawDoc, sectionParam);
       if (excerpt) docExcerpt = excerpt;
     }
     if (rawPlan?.trim()) {
-      planContent = rawPlan.trim().slice(0, 4_000);
+      planContent = extractPlanInvariants(rawPlan)?.slice(0, 4_000);
     }
   }
 
@@ -416,7 +427,7 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
     );
   }
 
-  const generated = await completeWithTerminalTool<RawGeneratedOptionsResponse>({
+  const generated = await Promise.all(Array.from({ length: count }, (_, index) => completeWithTerminalTool<RawGeneratedOptionsResponse>({
     llm: params.llm,
     tool: SUBMIT_WORDING_OPTIONS_TOOL,
     request: {
@@ -427,15 +438,15 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
       systemPrompt: buildGeneratorSystemPrompt(
         resolvedSurface,
         guides,
-        count,
+        1,
         editorialProposals.length > 0,
       ),
-      messages: [{ role: "user", content: generatorUserBlocks.join("\n\n") }],
+      messages: [{ role: "user", content: [...generatorUserBlocks, index === 0 ? "Challenge incumbent wording against taste and reader altitude." : (params.angles?.[index - 1] ?? "Develop an independent framing.")].join("\n\n") }],
     },
-  });
+  })));
 
   const coldChallengers: CandidateOption[] = [];
-  for (const rawOption of generated.options ?? []) {
+  for (const rawOption of generated.flatMap((result) => (result.options ?? []).slice(0, 1))) {
     if (coldChallengers.length >= count) break;
     const text = typeof rawOption?.text === "string" ? rawOption.text.trim() : "";
     if (!text || seenTexts.has(text)) continue;
