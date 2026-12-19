@@ -2644,7 +2644,7 @@ export function registerProserPiExtension(
           const cand = ranked[idx]!;
           const rank = idx + 1;
           const relFile = runDirRel ? `${runDirRel}/candidate-${rank}.md` : `candidate-${rank}.md`;
-          const previewSource = section ? cand.passage : cand.after;
+          const previewSource = section || span ? cand.passage : cand.after;
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
           const tags = [
             ...(idx === appliedIndex ? ["[applied]"] : []),
@@ -2729,10 +2729,9 @@ export function registerProserPiExtension(
           const runsRoot = path.resolve(getProserStateDir(repoRoot), "runs");
           const runAbs = path.resolve(repoRoot, String(params.run_dir));
           const rel = path.relative(runsRoot, runAbs);
-          const realRoot = await realpath(runsRoot);
           const realRun = await realpath(runAbs);
           if (rel.split(path.sep).length !== 2 || rel.startsWith("..") || path.isAbsolute(rel) ||
-              !realRun.startsWith(realRoot + path.sep)) throw new Error("Invalid run directory.");
+              realRun !== path.join(await realpath(repoRoot), path.relative(path.resolve(repoRoot), runAbs))) throw new Error("Invalid run directory.");
           const reviewPath = await realpath(path.join(realRun, "review.json"));
           if (!reviewPath.startsWith(realRun + path.sep)) throw new Error("Invalid review file.");
           const review = JSON.parse(await readTextIfExists(reviewPath) ?? "{}");

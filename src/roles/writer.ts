@@ -392,7 +392,7 @@ export async function runZeroContextWriter(params: {
       const ctx = extractSectionContext(existingDoc, params.targetSection);
       userParts.push(isLeadSection(ctx.targetHeading)
         ? "## Section to write\nOpening paragraphs"
-        : `## Section to write\n## ${ctx.targetHeading}`);
+        : `## Section to write\n${ctx.headingLine ?? `## ${ctx.targetHeading}`}`);
       if (params.draftBase !== undefined) {
         userParts.push("## Current draft to repair", existingDoc);
       }
@@ -686,7 +686,7 @@ export async function runIndependentDraft(params: {
     userParts.push(
       isLeadSection(ctx.targetHeading)
         ? "## Section to write\nOpening paragraphs"
-        : `## Section to write\n## ${ctx.targetHeading}`,
+        : `## Section to write\n${ctx.headingLine ?? `## ${ctx.targetHeading}`}`,
     );
     if (!params.blindToCurrentDoc && before.trim().length > 0) {
       userParts.push("## Current document (for reference; reshape the target section freely)", before.trim());

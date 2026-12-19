@@ -134,3 +134,14 @@ it("uses the destination heading when assembling a differently named source sect
   const result = assembleMarkdown({ base: "base", sources: { base: "## Destination\n\nold\n", other: "## Source\n\nnew\n" }, sections: [{ section: "Destination", from: "other", sourceSection: "Source" }] });
   expect(result).toBe("## Destination\n\nnew\n");
 });
+
+it("respects heading depth, ambiguity, and H1 boundaries", () => {
+  const doc = "## Setup\n\nParent\n\n### Setup\n\nChild\n\n# Next\n\nKeep\n";
+  expect(extractSectionContext(doc, "Setup")).toMatchObject({ found: false, ambiguous: true });
+  expect(extractSectionContext(doc, "### Setup")).toMatchObject({ found: true, headingLine: "### Setup", after: "# Next\n\nKeep" });
+  expect(extractSectionContext(doc, "## Setup")).toMatchObject({ found: true, headingLine: "## Setup" });
+  expect(() => spliceSection(doc, "Setup", "New")).toThrow(/prefix.*##.*###/i);
+  const result = spliceSection(doc, "### Setup", "## Setup\n\nNew child");
+  expect(result).toContain("### Setup\n\nNew child\n\n# Next");
+  expect(result).not.toContain("### Setup\n\n## Setup");
+});

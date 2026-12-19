@@ -15,6 +15,8 @@ export interface ParsedMarkdownDoc {
 export interface SectionContext {
   targetHeading: string;
   found: boolean;
+  headingLine?: string;
+  ambiguous?: boolean;
   before: string;
   after: string;
 }
@@ -125,8 +127,8 @@ export function parseMarkdownSections(markdown: string): ParsedMarkdownDoc {
 
 function findNestedSection(markdown: string, target: string): { start: number; end: number; heading: string } | undefined {
   const lines = markdown.split("\n");
-  const headings = [...markdownBodyLines(markdown)].filter(({ text, fenced }) => !fenced && /^#{2,3}[ \t]+/.test(text));
-  const index = headings.findIndex(({ text }) => normalizeHeading(text) === normalizeHeading(target));
+  const headings = [...markdownBodyLines(markdown)].filter(({ text, fenced }) => !fenced && /^#{1,3}[ \t]+/.test(text));
+  const index = headings.findIndex(({ text }) => /^###[ \t]+/.test(text) && normalizeHeading(text) === normalizeHeading(target));
   if (index < 0 || !/^###[ \t]+/.test(headings[index].text)) return undefined;
   const startLine = headings[index].line - 1;
   const endLine = headings[index + 1]?.line ? headings[index + 1].line - 1 : lines.length;
@@ -139,8 +141,13 @@ export function extractSectionContext(
   markdown: string,
   targetHeading: string,
 ): SectionContext {
-  const nested = findNestedSection(markdown, targetHeading);
-  if (nested) return { targetHeading: stripHeadingPrefix(nested.heading), found: true, before: markdown.slice(0, nested.start).trimEnd(), after: markdown.slice(nested.end).trimEnd() };
+  const level = /^(#{2,3})[ \t]+/.exec(targetHeading.trim())?.[1].length;
+  const matches = [...markdownBodyLines(markdown)].filter(({ text, fenced }) =>
+    !fenced && /^#{2,3}[ \t]+/.test(text) && normalizeHeading(text) === normalizeHeading(targetHeading) &&
+    (!level || text.match(/^#+/)?.[0].length === level));
+  if (matches.length > 1) return { targetHeading: stripHeadingPrefix(targetHeading), found: false, ambiguous: true, before: markdown.trimEnd(), after: "" };
+  const nested = level !== 2 && matches.length === 1 ? findNestedSection(markdown, targetHeading) : undefined;
+  if (nested) return { targetHeading: stripHeadingPrefix(nested.heading), headingLine: nested.heading, found: true, before: markdown.slice(0, nested.start).trimEnd(), after: markdown.slice(nested.end).trimEnd() };
   const parsed = parseMarkdownSections(markdown);
   if (isLeadSection(targetHeading)) {
     return {
@@ -152,7 +159,7 @@ export function extractSectionContext(
   }
   const normTarget = normalizeHeading(targetHeading);
   const cleanTarget = stripHeadingPrefix(targetHeading);
-  const idx = parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
+  const idx = level === 3 ? -1 : parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
 
   if (idx === -1) {
     return {
@@ -175,6 +182,7 @@ export function extractSectionContext(
 
   return {
     targetHeading: parsed.sections[idx].heading,
+    headingLine: `## ${parsed.sections[idx].heading}`,
     found: true,
     before: beforeParts.join("\n\n"),
     after: afterParts.join("\n\n"),
@@ -186,11 +194,17 @@ export function spliceSection(
   targetHeading: string,
   replacementSection: string,
 ): string {
-  const nested = findNestedSection(markdown, targetHeading);
+  const ctx = extractSectionContext(markdown, targetHeading);
+  if (ctx.ambiguous) throw new Error(`Section "${targetHeading}" is ambiguous; prefix ## or ### to disambiguate.`);
+  const level = /^(#{2,3})[ \t]+/.exec(targetHeading.trim())?.[1].length;
+  const nested = level !== 2 && ctx.headingLine?.startsWith("### ") ? findNestedSection(markdown, targetHeading) : undefined;
   if (nested) {
     const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
     const replacement = replacementSection.trim();
-    const content = /^###[ \t]+/.test(replacement) ? replacement : `${nested.heading}${newline}${newline}${replacement}`;
+    const heading = /^(#{2,3})[ \t]+([^\r\n]*)/.exec(replacement);
+    const content = heading && normalizeHeading(heading[0]) === normalizeHeading(nested.heading)
+      ? nested.heading + replacement.slice(heading[0].length)
+      : `${nested.heading}${newline}${newline}${replacement}`;
     return markdown.slice(0, nested.start) + content + newline + (nested.end < markdown.length ? newline : "") + markdown.slice(nested.end);
   }
   const parsed = parseMarkdownSections(markdown);
@@ -207,7 +221,7 @@ export function spliceSection(
   }
   const normTarget = normalizeHeading(targetHeading);
   const cleanTarget = stripHeadingPrefix(targetHeading);
-  const idx = parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
+  const idx = level === 3 ? -1 : parsed.sections.findIndex((s) => s.normalizedHeading === normTarget);
 
   const cleanReplacement = replacementSection.trim();
   const normalizedReplacement = cleanReplacement.startsWith("## ")
@@ -307,7 +321,9 @@ export function assembleMarkdown(params: { base: string; sources: Record<string,
       const destination = nested?.heading ?? `## ${stripHeadingPrefix(op.section)}`;
       replacement = replacement.replace(/^#{2,3}[ \t]+[^\r\n]*/, destination);
     }
-    if (!extractSectionContext(result, op.section).found) throw new Error(`Section "${op.section}" was not found in document.`);
+    const context = extractSectionContext(result, op.section);
+    if (context.ambiguous) throw new Error(`Section "${op.section}" is ambiguous; prefix ## or ### to disambiguate.`);
+    if (!context.found) throw new Error(`Section "${op.section}" was not found in document.`);
     result = spliceSection(result, op.section, replacement);
   }
   for (const op of params.replacements ?? []) {

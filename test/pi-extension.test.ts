@@ -89,6 +89,20 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
+  it("rejects an assembly run through a symlinked runs directory", async () => {
+    const repo = await makeTempRepo();
+    const outside = await mkdtemp(path.join(os.tmpdir(), "proser-outside-"));
+    tempDirs.push(outside);
+    await mkdir(path.join(outside, "readme", "run"), { recursive: true });
+    const runs = path.join(repo, ".proser/state/runs");
+    await rm(runs, { recursive: true, force: true });
+    await symlink(outside, runs);
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    const result = await h.tools.get("assemble_draft").execute("id", { doc: "README.md", run_dir: ".proser/state/runs/readme/run" }, undefined, undefined, h.makeCtx(repo));
+    expect(JSON.stringify(result)).toContain("Invalid run directory");
+  });
+
   it("configures a repo-only brief and routes plan tools to it", async () => {
     const repo = await makeTempRepo();
     await writeFile(path.join(repo, ".proser/config.json"), JSON.stringify({ custom: true, docs: {} }));
