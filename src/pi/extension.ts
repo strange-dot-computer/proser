@@ -1,3 +1,5 @@
+import { createPatch } from "diff";
+import type { PatchOperation } from "../types.js";
 import { runLintPipeline, runLintPipelineWithScan } from "../roles/lint-pipeline.js";
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
@@ -67,7 +69,7 @@ import {
   runIndependentDraft,
   runZeroContextWriter,
 } from "../roles/writer.js";
-import { exploreWording } from "../roles/wording-explorer.js";
+import { exploreWording, resolveExploreRef } from "../roles/wording-explorer.js";
 import { analyzeProse, listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
@@ -93,9 +95,11 @@ import {
   resolveDocEntry,
   resolveCrossFamilyRoleConfig,
   resolveLayeredGuides,
+  resolveRoleConfig,
   resolvePlanLintOptions,
   resolveProductGuide,
   resolveRepoPath,
+  isForbiddenDocPath,
   resolveStaticScanOptions,
   resolveTasteGuide,
   slugifyDoc,
@@ -113,7 +117,6 @@ import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, 
 import {
   captureManualIdeDiff,
   dismissShadowEntry,
-  getWriterSnapshotPath,
   listShadowRubricEntries,
   loadShadowRubric,
   markShadowEntryPromoted,
@@ -304,6 +307,7 @@ const CORE_PROSER_TOOLS = [
   "explore_wording",
   "select_draft",
   "assemble_draft",
+  "patch_doc",
   "critique_doc",
   "lint_doc",
   "manage_taste",
@@ -902,36 +906,9 @@ export function registerProserPiExtension(
       repoRoot,
       focusedDoc,
       latestUserTurn: currentUserTurn || latestUserTurn,
+      recentConversation: extractRecentTurns(ctx, 4),
       humanReviewContext,
     });
-  });
-
-  pi.on("tool_result", async (event: { toolName?: string; input?: Record<string, unknown>; isError?: boolean }, ctx) => {
-    if (event?.toolName !== "edit" || event?.isError) return;
-    const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
-    if (!rawPath) return;
-    try {
-      const { repoRoot, config } = await resolveWorkspace(ctx);
-      const resolvedPath = path.resolve(ctx.cwd, rawPath);
-      const relPosix = path.relative(path.resolve(repoRoot), resolvedPath).split(path.sep).join("/");
-      if (!relPosix || relPosix.startsWith("../") || relPosix.startsWith(".proser/") || !/\.(md|mdx)$/i.test(relPosix)) {
-        return;
-      }
-      const { slug } = resolveDocEntry(config, relPosix);
-      const state = await loadState(repoRoot);
-      const docState = state.docs[slug];
-      if (!docState) return;
-      const updated = await readTextIfExists(resolvedPath);
-      if (updated === null) return;
-      docState.lastCompiledHash = sha256(updated);
-      await saveState(repoRoot, state);
-      const snapshotPath = getWriterSnapshotPath(repoRoot, slug);
-      if (await fileExists(snapshotPath)) {
-        await writeFileAtomic(snapshotPath, updated);
-      }
-    } catch {
-      // Best-effort state sync; never fail a completed tool result.
-    }
   });
 
   const restoreBranch = async (_event: unknown, ctx: PiExtensionContextLike) => {
@@ -1129,7 +1106,7 @@ export function registerProserPiExtension(
         record.target + (record.section ? ` / ${record.section}` : ""),
         record.appliedToDoc
           ? "The legacy review applied its pick to disk."
-          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft, assemble_draft, draft_doc, or an explicitly requested localized edit.",
+          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft, assemble_draft, draft_doc, or patch_doc for directed localized edits.",
         ...await Promise.all(pendingReviewRounds(record).map(async ({ round, index }) => {
           const drafts = Object.fromEntries(await Promise.all(Object.entries(round.blindMapping).map(async ([letter, candidate]) => [letter, await readHumanReviewCandidate(repoRoot, record.runDir, candidate)])));
           return `Round ${index + 1}\n${describeReviewRound(round, drafts)}`;
@@ -2829,6 +2806,123 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
+    name: "patch_doc",
+    label: "Patch Document",
+    description: "Apply localized block or exact-span edits atomically. Use explore_ref for selected wording; use draft_doc for open-ended drafting.",
+    parameters: {
+      type: "object",
+      properties: {
+        doc: { type: "string", description: "Repo-relative Markdown path or configured slug. Defaults to the focused document." },
+        reason: { type: "string", description: "Editorial reason recorded with patch provenance." },
+        provider: { type: "string" },
+        model: { type: "string" },
+        reasoning: { type: "string", enum: ["none", "low", "medium", "high"] },
+        ops: { type: "array", minItems: 1, description: "Atomic operations using original document coordinates.", items: { type: "object", properties: {
+          op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move", "replace_span"], description: "Block operation or exact-span replacement." },
+          target: { type: "string", description: "Original numbered block ID or range, such as 2.1..2.2." },
+          span: { type: "string", description: "Exact text for replace_span. Must occur exactly once in the original document." },
+          before: { type: "string", description: "Original destination block ID for move before." },
+          after: { type: "string", description: "Original destination block ID for move after. Supply exactly one destination." },
+          with_text: { type: "string", description: "Replacement or insertion text. With explore_ref, applies this seam-adjusted text while retaining option provenance." },
+          explore_ref: { type: "string", description: "Persisted wording option in explore:<id>:<rank> format. Supplies exact option text unless with_text is given." },
+        }, required: ["op"] } },
+      },
+      required: ["ops"],
+    },
+    async execute(_id, params, signal, _upd, ctx) {
+      try {
+        const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
+        if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
+        const { repoRoot, slug, entry } = target;
+        const config = applyPerCallRoleOverride(target.config, ["critic", "lintScanner", "lintModerator"], params, ctx);
+        const relative = path.relative(path.resolve(repoRoot), path.resolve(repoRoot, entry.target)).split(path.sep).join("/");
+        const realRelative = await resolveRepoPath(repoRoot, entry.target);
+        for (const candidate of [relative, realRelative]) {
+          if (!/\.mdx?$/i.test(candidate) || candidate.startsWith(".proser/") || isForbiddenDocPath(candidate)) {
+            throw new Error("Unsafe patch document path: " + entry.target);
+          }
+        }
+        return await withDocLock(repoRoot, slug, async () => {
+          const ops = params.ops as PatchOperation[];
+          if (!Array.isArray(ops) || !ops.length) throw new Error("Provide non-empty patch operations.");
+          const before = await readTextIfExists(path.resolve(repoRoot, entry.target));
+          if (before === null) throw new Error("Document does not exist.");
+          const resolved = await Promise.all(ops.map(async op => {
+            if (!["replace", "delete", "insert_before", "insert_after", "move", "replace_span"].includes(op.op)) throw new Error("Unknown patch operation.");
+            if (op.op !== "replace_span" && typeof op.target !== "string") throw new Error("A block operation requires a target.");
+            if (["delete", "move"].includes(op.op) && (op.explore_ref !== undefined || op.with_text !== undefined)) throw new Error("Delete and move cannot introduce text.");
+            if (Object.hasOwn(op, "with")) throw new Error("Use explore_ref or with_text for patch content.");
+            const explored = op.explore_ref ? await resolveExploreRef(repoRoot, entry.target, op.explore_ref) : undefined;
+            return { ...op, with_text: op.with_text ?? explored };
+          }));
+          const blockOps = resolved.filter(op => op.op !== "replace_span");
+          const spans = resolved.filter(op => op.op === "replace_span");
+          const ranges: { start: number; end: number }[] = [];
+          for (const op of spans) {
+            const start = before.indexOf(op.span);
+            if (!op.span || start < 0 || before.indexOf(op.span, start + 1) >= 0 || op.with_text === undefined) throw new Error("A replacement span must match uniquely and supply text.");
+            const end = start + op.span.length;
+            if (ranges.some(range => start < range.end && end > range.start)) throw new Error("Overlapping spans.");
+            for (const block of blockOps) {
+              const range = extractBlockContext(before, block.target);
+              if (start < range.end && end > range.start) throw new Error("Overlapping block and span operations.");
+            }
+            ranges.push({ start, end });
+          }
+          let markdown = blockOps.length ? assembleBlockTree({ sources: { current: before }, base: "current", ops: blockOps }) : before;
+          const replacements = spans.map(op => {
+            const start = markdown.indexOf(op.span);
+            if (start < 0 || markdown.indexOf(op.span, start + 1) >= 0) throw new Error("Span changed during block assembly.");
+            return { start, end: start + op.span.length, text: op.with_text! };
+          }).sort((a, b) => b.start - a.start);
+          for (const replacement of replacements) {
+            markdown = markdown.slice(0, replacement.start) + replacement.text + markdown.slice(replacement.end);
+          }
+          signal?.throwIfAborted();
+          if (await readTextIfExists(path.resolve(repoRoot, entry.target)) !== before) throw new Error("Document changed during patch preparation.");
+          const state = (await loadState(repoRoot)).docs[slug];
+          await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
+            turnCount: state?.writerTurnCount ?? 1, consecutiveTonalRevisions: 0,
+            planContent: entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null });
+          const llm = getLlm(ctx);
+          const { postLint, postScan, warning } = await postPublishScan(repoRoot, entry, config, llm, markdown);
+          const persistenceWarnings: string[] = [];
+          try {
+            await saveScanSnapshot(repoRoot, slug, postScan);
+          } catch (error) { persistenceWarnings.push("Scan snapshot: " + String(error)); }
+          try {
+            const latest = await loadState(repoRoot);
+            if (latest.docs[slug]) {
+              latest.docs[slug].lastReviewFlags = [...new Set(postScan.lintIssues.map(i => `lint:${i.kind}`))];
+              await saveState(repoRoot, latest);
+            }
+          } catch (error) { persistenceWarnings.push("Review flags: " + String(error)); }
+          let seamReview: { findings: string[]; warning?: string } = { findings: [] };
+          try {
+            const role = resolveRoleConfig(config, "critic");
+            const guides = await resolveLayeredGuides(repoRoot, config, entry.surface);
+            const response = await llm.complete({ role: "critic", ...role,
+              systemPrompt: "Review only newly introduced seam/transition glitches, repetition across neighboring passages, and terminology or factual regressions. Return JSON {findings: string[]}. Empty findings when clean. " + [guides.product, guides.taste, guides.surface, guides.review].filter(Boolean).join("\n\n"),
+              messages: [{ role: "user", content: createPatch(entry.target, before, markdown) + "\nPatched document:\n" + markdown }],
+            });
+            if (response.stopReason === "error") throw new Error("Critic failed.");
+            const parsed = JSON.parse(response.text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
+            if (!Array.isArray(parsed.findings) || !parsed.findings.every((f: unknown) => typeof f === "string")) throw new Error("Invalid seam review.");
+            seamReview = { findings: parsed.findings };
+          } catch (error) { seamReview.warning = "Seam review unavailable: " + String(error); }
+          const provenance = { trigger: "doc_patch", doc: entry.target, timestamp: new Date().toISOString(), ops, exploreRefs: ops.flatMap(op => op.explore_ref ? [op.explore_ref] : []), reason: params.reason, postLint, seamReview };
+          try {
+            await appendFile(path.join(await ensureProserStateDir(repoRoot), "coach-log.jsonl"), JSON.stringify(provenance) + "\n");
+          } catch (error) { persistenceWarnings.push("Coach log: " + String(error)); }
+          return { content: [{ type: "text", text: [`Patched ${entry.target} (${ops.length} operations). Static scan found ${postScan.lintIssues.length} lint issues.`, ...formatPostLint(postLint, warning), ...seamReview.findings.map(f => "Seam review: " + f), ...(seamReview.warning ? [seamReview.warning] : []), ...persistenceWarnings].join("\n") }], details: { ...provenance, published: true, postScan, persistenceWarnings, lintWarnings: postLint?.findings ?? [] } };
+        });
+      } catch (error) {
+        return { content: [{ type: "text", text: String(error) }], details: { error: "patch_failed" } };
+      }
+    },
+  });
+
+  pi.registerTool({
     name: "assemble_draft",
     label: "Assemble Draft",
     description: "Combine numbered Markdown blocks from current text and ranked candidates. Use pick for an ordered sequence or base and ops to patch original block coordinates.",
@@ -2839,11 +2933,11 @@ export function registerProserPiExtension(
         run_dir: { type: "string" },
         base: { type: "string" },
         pick: { type: "array", items: { anyOf: [
-          { type: "string" }, { type: "object", properties: { from: { type: "string" }, block: { type: "string" }, text: { type: "string" } } },
+          { type: "string" }, { type: "object", properties: { from: { type: "string" }, block: { type: "string" }, text: { type: "string" }, explore_ref: { type: "string" } } },
         ] }, description: "Ordered source:block references or inline text bridges." },
         ops: { type: "array", items: { type: "object", properties: {
           op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move"] },
-          target: { type: "string" }, with: { type: "string" }, with_text: { type: "string" },
+          target: { type: "string" }, with: { type: "string" }, with_text: { type: "string" }, explore_ref: { type: "string" },
           before: { type: "string" }, after: { type: "string" },
         }, required: ["op", "target"] } },
         include_frontmatter: { type: "boolean" },
@@ -2882,6 +2976,18 @@ export function registerProserPiExtension(
             ops: Array.isArray(params.ops) ? params.ops : undefined,
             include_frontmatter: typeof params.include_frontmatter === "boolean" ? params.include_frontmatter : undefined,
           };
+          for (const op of operations.ops ?? []) {
+            if (op.explore_ref) {
+              const explored = await resolveExploreRef(repoRoot, entry.target, op.explore_ref);
+              op.with_text ??= explored;
+            }
+          }
+          for (const pick of operations.pick ?? []) {
+            if (typeof pick === "object" && pick.explore_ref) {
+              const explored = await resolveExploreRef(repoRoot, entry.target, pick.explore_ref);
+              pick.text ??= explored;
+            }
+          }
           const markdown = assembleBlockTree({ sources, ...operations });
           signal?.throwIfAborted();
           const state = (await loadState(repoRoot)).docs[slug];
@@ -3168,7 +3274,7 @@ export function registerProserPiExtension(
     name: "explore_wording",
     label: "Explore Wording",
     description:
-      "Read-only, passage-scoped wording workshop safe to call during alignment or brainstorming. Optionally pass your own drafted proposals (and optional doc/section or freeform context); generates cold challengers, scores and ranks all options blindly, and returns tradeoffs without modifying any files.",
+      "Read-only, passage-scoped wording workshop safe to call during alignment or brainstorming. Optionally pass your own drafted proposals (and optional doc/section or freeform context); generates cold challengers, scores and ranks all options blindly, and returns tradeoffs and persists option references without modifying documents.",
     parameters: {
       type: "object",
       properties: {
@@ -3267,6 +3373,7 @@ export function registerProserPiExtension(
         const headerLines: string[] = [
           `Wording exploration (${result.surface}${result.doc ? ` | ${result.doc}${result.section ? ` :: ${result.section}` : result.block ? ` :: block ${result.block}` : ""}` : " | unanchored"})${result.closeCall ? " [close call]" : ""}`,
           `Goal: ${result.goal}`,
+          `explore_id: ${result.exploreId}`,
         ];
         if (result.coldChallengerOutscoredEditorial) {
           headerLines.push("Note: A cold challenger outscored Editorial's own proposal(s) in blind ranking.");
@@ -3281,6 +3388,7 @@ export function registerProserPiExtension(
         const blocks = result.ranked.map((opt) => {
           const lines = [
             `#### #${opt.rank} [${opt.source}] - ${opt.average.toFixed(1)}/5 (${formatPillars(opt.pillars)})`,
+            `Reference: explore:${result.exploreId}:${opt.rank}`,
             `Angle: ${opt.angle}`,
             opt.text,
             `Tradeoff: ${opt.tradeoff}`,

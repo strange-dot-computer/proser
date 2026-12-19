@@ -617,3 +617,12 @@ export interface LintPipelineResult {
   models?: { scanner?: string; moderator?: string };
   strategy?: "single_pass" | "clustered" | "fanout";
 }
+
+
+export type PatchOperation = {
+  explore_ref?: string;
+  with_text?: string;
+} & (
+  | { op: "replace_span"; span: string }
+  | { op: "replace" | "delete" | "insert_before" | "insert_after" | "move"; target: string; before?: string; after?: string }
+);

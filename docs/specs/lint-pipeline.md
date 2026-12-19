@@ -11,7 +11,7 @@ Boundaries, authority rules, failure treatment, and invariants in this document 
 Today, Proser runs deterministic checks for broken links, duplicate headings, Unicode em dashes, and literal `bannedPatterns` in `src/scanner/static-scanner.ts`, while stylistic and `REVIEW.md` lints are emitted opportunistically inside `runPairwiseReviewer` and `runEditorialCritic` (`src/roles/critic.ts`). That arrangement has three structural limits:
 
 1. **Attention competition and missed needles:** Asking the pairwise Reviewer to rank candidates on four rubric pillars while scanning every paragraph for mechanical LLM tics causes missed local violations (such as distal demonstratives or trailing non-parallel headings) and duplicate warnings across position-swapped passes.
-2. **Post-repair and standalone blind spots:** When `draft_doc` runs an auto-repair pass, surfaced `lintWarnings` come from the pre-repair review and miss regressions introduced during repair. Manual edits, surgical `edit` patches, and pre-publish audits have no fast standalone lint path short of invoking a full reasoning Reviewer.
+2. **Post-repair and standalone blind spots:** When `draft_doc` runs an auto-repair pass, surfaced `lintWarnings` come from the pre-repair review and miss regressions introduced during repair. Manual edits and pre-publish audits have no fast standalone lint path short of invoking a full reasoning Reviewer.
 3. **Unenforced `REVIEW.md` routing:** Negative rules and micro-style suppressions written in `.proser/REVIEW.md` remain flat prose. Neither the Editorial agent nor the harness separates checks that belong in deterministic code from checks that need focused scanning or full editorial judgment.
 
 This pipeline makes execution strategy selection the harness's job rather than an agent decision, gives every `.proser/REVIEW.md` rule a dedicated execution path, runs automatically on post-repair drafts and on demand (`lint_doc`, `proser lint`, `proser_lint`), and preserves non-blocking review semantics.
@@ -212,3 +212,8 @@ After `draft_doc` finishes optional auto-repair and writes the final draft to di
 4. Stage 3 Moderator prunes `drop` findings, preserves `blocking` and `advisory` findings with upgraded suggestions, and fails safe to grounded scanner warnings if the Moderator errors.
 5. `lint_doc` (Pi), `proser lint <doc>` (CLI), and `proser_lint` (MCP) run the pipeline read-only without modifying `<doc>.md`; `draft_doc` runs the pipeline on the final post-repair draft when `REVIEW.md` rules exist and persists `postLint` in `review.json`.
 6. `npm run typecheck`, `npm run build`, and `npm test` pass cleanly, and `dist/cli.js` remains executable.
+
+
+### Post-patch review
+
+After atomic publication, `patch_doc` runs the static scan and configured lint pipeline, persists the scan snapshot, and updates review flags. A single critic pass reviews the unified patch diff and resulting document against layered guides for transition glitches, newly introduced repetition, and terminology or factual regressions. If the critic fails, the published patch and lint results remain available with a warning. The coach log records patch operations, exploration references, lint results and seam findings.

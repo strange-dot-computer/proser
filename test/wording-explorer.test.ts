@@ -1,13 +1,13 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { exploreWording } from "../src/roles/wording-explorer.js";
+import { exploreWording, loadExploration, matchesExploredText } from "../src/roles/wording-explorer.js";
 import type { LlmClient, LlmRequest } from "../src/types.js";
 import { createDefaultConfig } from "../src/workspace/config.js";
 
 describe("exploreWording", () => {
-  it("works unanchored without a doc on disk, preserves proposals intact, anonymizes before ranking, flags when a cold challenger wins, and never mutates disk", async () => {
+  it("works unanchored without a doc on disk, preserves proposals intact, anonymizes before ranking, flags when a cold challenger wins, and persists ranked options", async () => {
     const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-wording-unanchored-"));
     try {
       await mkdir(path.join(repoRoot, ".proser/surfaces"), { recursive: true });
@@ -168,7 +168,27 @@ describe("exploreWording", () => {
         "state",
         "surfaces",
       ]);
-      expect(await readdir(path.join(repoRoot, ".proser/state"))).toEqual(["shadow-rubric.json"]);
+      expect(JSON.parse(await readFile(path.join(repoRoot, ".proser/state/explorations/unanchored", result.exploreId + ".json"), "utf8")).ranked).toEqual(result.ranked);
+      expect((await loadExploration(repoRoot, result.exploreId, "README.md"))?.ranked).toEqual(result.ranked);
+      expect(await loadExploration(repoRoot, "../escape", "README.md")).toBeUndefined();
+      const folder = path.join(repoRoot, ".proser/state/explorations/unanchored");
+      await symlink(path.join(folder, result.exploreId + ".json"), path.join(folder, "alias.json"));
+      expect(await loadExploration(repoRoot, "alias", "README.md")).toBeUndefined();
+      for (const [id, record] of [
+        ["null-doc", { doc: null, ranked: [{ rank: 1, text: "Option" }] }],
+        ["bad-rank", { ranked: [{ rank: "1", text: "Option" }] }],
+        ["bad-text", { ranked: [{ rank: 1, text: null }] }],
+      ] as const) {
+        await writeFile(path.join(folder, id + ".json"), JSON.stringify({ id, ...record }));
+        expect(await loadExploration(repoRoot, id, "README.md")).toBeUndefined();
+      }
+      const customFolder = path.join(repoRoot, ".proser/state/explorations/custom");
+      await mkdir(customFolder);
+      await writeFile(path.join(customFolder, "custom-id.json"), JSON.stringify({ id: "custom-id", doc: "README.md", ranked: [{ rank: 1, text: "Custom wording" }] }));
+      expect(await matchesExploredText(repoRoot, "README.md", "Custom wording", "custom")).toBe(true);
+      expect(await matchesExploredText(repoRoot, "README.md", "Custom wording", "other")).toBe(false);
+      expect(await matchesExploredText(repoRoot, "README.md", result.ranked[0].text, "other")).toBe(true);
+      expect(await matchesExploredText(repoRoot, "README.md", "Option", "other")).toBe(false);
       const rootEntries = (await readdir(repoRoot)).sort();
       expect(rootEntries).toEqual([".proser"]);
     } finally {
@@ -276,6 +296,8 @@ describe("exploreWording", () => {
       expect(sawBoundPlan).toBe(true);
       expect(result.doc).toBe("README.md");
       expect(result.section).toBe("Architecture");
+      expect(await loadExploration(repoRoot, result.exploreId, "OTHER.md")).toBeUndefined();
+      expect((await loadExploration(repoRoot, result.exploreId, "README.md"))?.ranked).toEqual(result.ranked);
       expect(result.closeCall).toBe(true);
       expect(result.coldChallengerOutscoredEditorial).toBe(false);
       const blockResult = await exploreWording({
