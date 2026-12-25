@@ -819,4 +819,85 @@ describe("skeptical blind Reviewer (single-draft gate & pairwise selector)", () 
       },
     ]);
   });
+
+  it("forwards editorial direction into single-draft critic and pairwise reviewer prompts", async () => {
+    const repo = await makeTempRepo();
+    const docText = "# Demo\n\nDemo validates configs locally.\n";
+    await writeFile(path.join(repo, "README.md"), docText, "utf8");
+    const cfg = await loadConfig(repo);
+    const docConfig = cfg.docs.readme;
+    const direction = "DIRECTION_TOKEN: keep scope to local validation; deliberately omit cloud sync.";
+
+    const singleRequests: LlmRequest[] = [];
+    await runEditorialCritic({
+      repoRoot: repo,
+      docConfig,
+      config: cfg,
+      draft: docText,
+      plan: "## Locked invariants\n- PLAN_TOKEN: peer tone",
+      direction,
+      llm: {
+        async complete(req): Promise<LlmResponse> {
+          singleRequests.push(req);
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "tc-dir-single",
+              name: "submit_review",
+              arguments: {
+                status: "pass",
+                pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                summary: "Clean.",
+                findings: [],
+              },
+            }],
+          };
+        },
+      },
+    });
+    expect(singleRequests).toHaveLength(1);
+    expect(singleRequests[0].systemPrompt).toContain("Editorial direction");
+    const singleMsg = singleRequests[0].messages[0].content;
+    expect(singleMsg).toContain("## Editorial direction for this pass");
+    expect(singleMsg).toContain("DIRECTION_TOKEN");
+    expect(singleMsg.indexOf("## Editorial brief")).toBeLessThan(singleMsg.indexOf("## Editorial direction for this pass"));
+
+    const pairRequests: LlmRequest[] = [];
+    await runPairwiseReviewer({
+      repoRoot: repo,
+      docConfig,
+      config: cfg,
+      draftA: docText,
+      draftB: "# Demo\n\nDemo checks config files offline.\n",
+      plan: null,
+      direction,
+      llm: {
+        async complete(req): Promise<LlmResponse> {
+          pairRequests.push(req);
+          return {
+            text: "",
+            stopReason: "toolUse",
+            toolCalls: [{
+              id: "tc-dir-pair",
+              name: "submit_pairwise_review",
+              arguments: {
+                winner: "A",
+                scoresA: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                scoresB: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
+                rationale: "Matches direction.",
+                remainingDefects: [],
+              },
+            }],
+          };
+        },
+      },
+    });
+    expect(pairRequests).toHaveLength(2);
+    for (const req of pairRequests) {
+      expect(req.systemPrompt).toContain("Editorial direction");
+      expect(req.messages[0].content).toContain("## Editorial direction for this pass");
+      expect(req.messages[0].content).toContain("DIRECTION_TOKEN");
+    }
+  });
 });

@@ -433,4 +433,164 @@ describe("Proser Pi tool_call intent guard", () => {
     expect(proseWrite?.block).toBe(true);
     expect(proseWrite?.reason).toContain("draft_doc");
   });
+
+  it("tracks parallel patch_doc nudges independently across retries", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-patch-parallel-"));
+    try {
+      await writeFile(path.join(repoRoot, "README.md"), "# Demo\n\nFirst paragraph.\n\nSecond paragraph.\n");
+      const { ctx } = makeClassifierCtx("open_ended_drafting");
+      const guard = createToolCallIntentGuard();
+      const target = { repoRoot, focusedDoc: "README.md" };
+      const callA = { toolName: "patch_doc", input: { ops: [{ op: "replace", target: "1.1", with_text: "Rewritten first paragraph with new angle." }] } };
+      const callB = { toolName: "patch_doc", input: { ops: [{ op: "replace", target: "1.2", with_text: "Rewritten second paragraph with new angle." }] } };
+
+      expect(await guard.evaluate(callA, config, { ...ctx, cwd: repoRoot }, target)).toMatchObject({ block: true });
+      expect(await guard.evaluate(callB, config, { ...ctx, cwd: repoRoot }, target)).toMatchObject({ block: true });
+      // Both retries must pass independently without clobbering each other's keys.
+      expect(await guard.evaluate(callA, config, { ...ctx, cwd: repoRoot }, target)).toBeUndefined();
+      expect(await guard.evaluate(callB, config, { ...ctx, cwd: repoRoot }, target)).toBeUndefined();
+      // Repeating a third time after retry clears the key re-arms the nudge.
+      expect(await guard.evaluate(callA, config, { ...ctx, cwd: repoRoot }, target)).toMatchObject({ block: true });
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open on patch_doc when no classifier is available and invokes onDegraded when a configured classifier fails or is unavailable", async () => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-patch-failopen-"));
+    try {
+      await writeFile(path.join(repoRoot, "README.md"), "# Demo\n\nOriginal sentence.\n");
+      const guard = createToolCallIntentGuard();
+      const patchCall = {
+        toolName: "patch_doc",
+        input: { ops: [{ op: "replace", target: "1.1", with_text: "Updated wording for the opening." }] },
+      };
+
+      // No classifier/fast model available -> fails open without blocking or degrading.
+      const noModelWarnings: string[] = [];
+      expect(
+        await guard.evaluate(
+          patchCall,
+          config,
+          { cwd: repoRoot },
+          { repoRoot, focusedDoc: "README.md", onDegraded: (msg) => noModelWarnings.push(msg) },
+        ),
+      ).toBeUndefined();
+      expect(noModelWarnings).toHaveLength(0);
+
+      // Explicitly configured classifier unavailable -> fails open and invokes onDegraded even if an unrelated flash-lite model exists.
+      const configuredUnavailable: ProserConfig = {
+        ...config,
+        intentGuard: { provider: "custom-prov", model: "missing-classifier" },
+      };
+      const unavailableWarnings: string[] = [];
+      expect(
+        await guard.evaluate(
+          patchCall,
+          configuredUnavailable,
+          {
+            cwd: repoRoot,
+            modelRegistry: {
+              find: () => undefined,
+              getAvailable: () => [
+                {
+                  provider: "google-ai-ultra",
+                  id: "gemini-3.5-flash-lite",
+                  api: "google-generative-ai" as const,
+                  reasoning: true,
+                },
+              ],
+              streamSimple: () => {
+                throw new Error("should not silently fall back to unconfigured flash-lite");
+              },
+            },
+          },
+          { repoRoot, focusedDoc: "README.md", onDegraded: (msg) => unavailableWarnings.push(msg) },
+        ),
+      ).toBeUndefined();
+      expect(unavailableWarnings).toHaveLength(1);
+      expect(unavailableWarnings[0]).toContain("custom-prov/missing-classifier");
+
+      // Chat fallback with non-stop stopReason or invalid intent -> fails open and invokes onDegraded.
+      const badChatConfig: ProserConfig = {
+        ...config,
+        intentGuard: { provider: "google-ai-ultra", model: "gemini-3.5-flash-lite" },
+      };
+      const badChatWarnings: string[] = [];
+      const badChatModel = {
+        provider: "google-ai-ultra",
+        id: "gemini-3.5-flash-lite",
+        api: "google-generative-ai" as const,
+      };
+      for (const reply of [
+        { stopReason: "error" as const, text: '{"intent":"open_ended_drafting"}' },
+        { stopReason: "stop" as const, text: '{"intent":"unexpected_label"}' },
+      ]) {
+        expect(
+          await guard.evaluate(
+            patchCall,
+            badChatConfig,
+            {
+              cwd: repoRoot,
+              modelRegistry: {
+                find: (provider, id) => (provider === badChatModel.provider && id === badChatModel.id ? badChatModel : undefined),
+                getAvailable: () => [badChatModel],
+                streamSimple: () => ({
+                  result: async () => ({
+                    role: "assistant" as const,
+                    content: [{ type: "text" as const, text: reply.text }],
+                    api: "google-generative-ai" as const,
+                    provider: badChatModel.provider,
+                    model: badChatModel.id,
+                    usage: {
+                      input: 0,
+                      output: 0,
+                      cacheRead: 0,
+                      cacheWrite: 0,
+                      totalTokens: 0,
+                      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                    },
+                    stopReason: reply.stopReason,
+                    timestamp: Date.now(),
+                  }),
+                }),
+              },
+            },
+            { repoRoot, focusedDoc: "README.md", onDegraded: (msg) => badChatWarnings.push(msg) },
+          ),
+        ).toBeUndefined();
+      }
+      expect(badChatWarnings).toHaveLength(2);
+      expect(badChatWarnings[0]).toContain("stopReason=error");
+      expect(badChatWarnings[1]).toContain("invalid intent");
+
+      // Classifier call throws -> fails open and invokes onDegraded.
+      const errorWarnings: string[] = [];
+      expect(
+        await guard.evaluate(
+          patchCall,
+          configuredUnavailable,
+          {
+            cwd: repoRoot,
+            modelRegistry: {
+              find: () => undefined,
+              getAvailable: () => [],
+              findOfType: (_type, provider, id) => ({ type: "classifier", provider, id, api: "typesafe-system-one" }),
+              classify: async () => {
+                throw new Error("classifier boom");
+              },
+              streamSimple: () => {
+                throw new Error("should not run");
+              },
+            },
+          },
+          { repoRoot, focusedDoc: "README.md", onDegraded: (msg) => errorWarnings.push(msg) },
+        ),
+      ).toBeUndefined();
+      expect(errorWarnings).toHaveLength(1);
+      expect(errorWarnings[0]).toContain("classifier boom");
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  });
 });

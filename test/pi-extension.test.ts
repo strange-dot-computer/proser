@@ -503,7 +503,8 @@ describe("Proser interactive Pi extension", () => {
       "submit_draft_options",
     ]);
     expect(requests[3].systemPrompt).toContain("REVIEWER_ONLY_TOKEN");
-    expect(JSON.stringify(requests[3])).not.toContain("INITIAL_STEER_TOKEN");
+    expect(JSON.stringify(requests[3])).toContain("## Editorial direction for this pass");
+    expect(JSON.stringify(requests[3])).toContain("INITIAL_STEER_TOKEN");
     const repair = JSON.stringify(requests[4]);
     expect(repair).toContain("Name the CLI directly.");
     expect(repair).toContain("FACT_BACKGROUND_TOKEN");
@@ -2434,6 +2435,7 @@ describe("Proser interactive Pi extension", () => {
     await writeFile(path.join(repo, "README.md"), "# Verdict\n\nOld intro.\n", "utf8");
     const forkPrompts: string[] = [];
     const coldPrompts: string[] = [];
+    const criticPrompts: string[] = [];
 
     const h = createHarness();
     registerProserPiExtension(h.fakePi, {
@@ -2469,6 +2471,7 @@ describe("Proser interactive Pi extension", () => {
           }
           if (req.role === "critic") {
             const prompt = req.messages.map((m) => m.content).join("\n");
+            criticPrompts.push(prompt);
             if (req.tools?.some((t) => t.name === "submit_pairwise_review")) {
               const aIsChallenger = prompt.split("DRAFT B:")[0]?.includes("compiles authorization policies");
               return {
@@ -2613,6 +2616,11 @@ describe("Proser interactive Pi extension", () => {
     expect(forkPrompts.some((p) => p.toLowerCase().includes("faithfully"))).toBe(true);
     expect(forkPrompts).toHaveLength(1);
     expect(coldPrompts.some((p) => p.includes("Incumbent framing to pressure-test"))).toBe(true);
+    expect(criticPrompts.length).toBeGreaterThan(0);
+    for (const prompt of criticPrompts) {
+      expect(prompt).not.toContain("## Editorial direction for this pass");
+      expect(prompt).not.toContain("Use this opening wording:");
+    }
 
     // Tool output clearly flags that Candidate 1 scored higher than the applied wording, and select_draft switches cleanly to Candidate 1.
     const outText = draftRes.content[0].text;
@@ -2973,5 +2981,235 @@ describe("Proser interactive Pi extension", () => {
     expect(outText).toContain("Reviewer lint warnings:");
     expect(outText).toContain("against those tables.");
     expect(outText).toContain("Replace with 'against your tables.'");
+  });
+
+  it("forwards direction to cold_blind writers and pairwise judge without a plan file, and keeps adversarial_challenger off arbitrary unconfigured models", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "proser-pi-dir-"));
+    tempDirs.push(repo);
+    await writeFile(path.join(repo, "README.md"), "# Demo\n\nInitial text.\n", "utf8");
+
+    const writerRequests: LlmRequest[] = [];
+    const criticRequests: LlmRequest[] = [];
+    const activeModel = { id: "gemini-4-neon", provider: "google-ai-ultra", api: "google-generative-ai" as const };
+    const arbitraryOtherModel = { id: "gpt-5.6-luna", provider: "openai-codex", api: "openai-responses" as const };
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          if (req.role === "critic") {
+            criticRequests.push(req);
+            if ((req.tools ?? []).some((t) => t.name === "submit_pairwise_review")) {
+              return {
+                text: "",
+                stopReason: "toolUse",
+                toolCalls: [{
+                  id: "pw-dir",
+                  name: "submit_pairwise_review",
+                  arguments: {
+                    winner: "A",
+                    scoresA: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                    scoresB: { altitude: 3, voice_anti_slop: 3, grounding: 3, concision: 3 },
+                    rationale: "Follows direction.",
+                    remainingDefects: [],
+                  },
+                }],
+              };
+            }
+            return {
+              text: "",
+              stopReason: "toolUse",
+              toolCalls: [{
+                id: "sg-dir",
+                name: "submit_review",
+                arguments: {
+                  status: "pass",
+                  pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                  summary: "Good.",
+                  findings: [],
+                },
+              }],
+            };
+          }
+          writerRequests.push(req);
+          return {
+            text: `# Demo\n\nDraft variant ${writerRequests.length} for local-only validation.\n`,
+            toolCalls: [],
+            stopReason: "stop",
+          };
+        },
+      },
+    });
+
+    const ctx = {
+      ...h.makeCtx(repo),
+      model: activeModel,
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          provider === arbitraryOtherModel.provider && id === arbitraryOtherModel.id
+            ? arbitraryOtherModel
+            : undefined,
+        getAvailable: () => [arbitraryOtherModel, activeModel],
+        streamSimple: () => {
+          throw new Error("should not call streamSimple");
+        },
+      },
+    };
+
+    const direction = "DIR_GUARD_TOKEN: focus strictly on local CLI usage and omit billing.";
+    await h.tools.get("draft_doc").execute(
+      "tc-dir-explore",
+      { doc: "README.md", explore: true, direction },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(writerRequests.length).toBeGreaterThanOrEqual(4);
+    for (const req of writerRequests) {
+      expect(req.provider).toBe("google-ai-ultra");
+      expect(req.model).toBe("gemini-4-neon");
+      expect(req.messages.map((m) => m.content).join("\n")).toContain("DIR_GUARD_TOKEN");
+    }
+    expect(criticRequests.length).toBeGreaterThanOrEqual(1);
+    for (const req of criticRequests) {
+      expect(req.messages.map((m) => m.content).join("\n")).toContain("## Editorial direction for this pass");
+      expect(req.messages.map((m) => m.content).join("\n")).toContain("DIR_GUARD_TOKEN");
+    }
+  });
+
+  it("surfaces partial generationErrors in draft_doc output, details, and ui.notify", async () => {
+    const repo = await makeTempRepo();
+    let writerCalls = 0;
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      defaultDoc: "README.md",
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          if (req.role === "critic") {
+            return {
+              text: "",
+              stopReason: "toolUse",
+              toolCalls: [{
+                id: "sg-partial",
+                name: "submit_review",
+                arguments: {
+                  status: "pass",
+                  pillars: { altitude: 4, voice_anti_slop: 4, grounding: 4, concision: 4 },
+                  summary: "Surviving draft is solid.",
+                  findings: [],
+                },
+              }],
+            };
+          }
+          writerCalls += 1;
+          if (writerCalls >= 2) {
+            throw new Error("quota exhausted on secondary attempt");
+          }
+          return { text: "# Demo\n\nSurviving candidate draft.\n", toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+    const ctx = h.makeCtx(repo);
+    const res = await h.tools.get("draft_doc").execute(
+      "tc-partial-err",
+      { doc: "README.md", direction: "Rewrite cleanly." },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(res.details.status).toBe("ok");
+    expect(res.details.generationErrors.length).toBeGreaterThan(0);
+    expect(res.content[0].text).toContain("Warnings / skipped:");
+    expect(res.content[0].text).toContain("- Candidate generation failed: quota exhausted on secondary attempt");
+    expect(res.content[0].text).not.toContain("adversarial_challenger");
+    expect(res.content[0].text).not.toContain("cold_blind");
+    expect(res.content[0].text).not.toContain("history_iterative");
+    expect(res.content[0].text).toContain("(fell back to 1 candidate)");
+    expect(h.notices.some((n) => n.includes("quota exhausted on secondary attempt"))).toBe(true);
+  });
+
+  it("attributes Alignment Coach observations to lastActiveDoc instead of an unrelated alphabetical doc when focusedDoc is unset", async () => {
+    const repo = await makeTempRepo({ registerReadme: false });
+    await writeFile(path.join(repo, "AGENTS.md"), "# Agents\n\nRepo agent instructions.\n", "utf8");
+    await writeFile(path.join(repo, "docs-guide.md"), "# Guide\n\nActual active guide.\n", "utf8");
+    const state = await loadState(repo);
+    state.docs.agents = {
+      target: "AGENTS.md",
+      lastCompiledHash: "old-hash",
+      lastCompiledAt: new Date().toISOString(),
+      writerTurnCount: 2,
+    };
+    await saveState(repo, state);
+
+    const coachPrompts: string[] = [];
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo,
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          if (req.role === "tasteObserver") {
+            coachPrompts.push(req.messages.map((m) => m.content).join("\n"));
+            return {
+              text: "",
+              stopReason: "toolUse",
+              toolCalls: [{
+                id: "align-last-doc",
+                name: "submit_alignment",
+                arguments: { whisper: "Keep guide voice direct.", mutations: [] },
+              }],
+            };
+          }
+          return { text: "ok", toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+    const ctx = h.makeCtx(repo);
+    await h.tools.get("read_doc").execute("tc-read-guide", { doc: "docs-guide.md" }, undefined, undefined, ctx);
+    await h.handlers.get("before_agent_start")![0](
+      { prompt: "Tighten the opening of this guide." },
+      ctx,
+    );
+
+    expect(coachPrompts).toHaveLength(1);
+    expect(coachPrompts[0]).toContain("docs-guide.md");
+    expect(coachPrompts[0]).not.toContain("Repo agent instructions.");
+  });
+
+  it("notifies once on session_start when an explicitly configured role model is unavailable in modelRegistry", async () => {
+    const repo = await makeTempRepo();
+    const cfg = await loadConfig(repo);
+    cfg.roles.critic = { provider: "openai-codex", model: "missing-critic-model" };
+    cfg.roles.writer = { model: "missing-inherited-writer" };
+    await saveConfig(repo, cfg);
+
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    const ctx = {
+      ...h.makeCtx(repo),
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          provider === "opencode" && id === "missing-inherited-writer"
+            ? { provider, id, api: "google-generative-ai" as const }
+            : undefined,
+        getAvailable: () => [{ provider: "opencode", id: "gemini-4-neon", api: "google-generative-ai" as const }],
+        streamSimple: () => {
+          throw new Error("should not run");
+        },
+      },
+    };
+
+    await h.handlers.get("session_start")![0]({}, ctx);
+    await h.handlers.get("session_start")![0]({}, ctx);
+
+    const modelWarnings = h.notices.filter((n) => n.includes("missing-critic-model"));
+    expect(modelWarnings).toHaveLength(1);
+    expect(modelWarnings[0]).toContain("roles.critic");
+    // Catalog-only `find` match missing from `getAvailable()` with inherited defaults.provider also warns.
+    expect(modelWarnings[0]).toContain("roles.writer -> opencode/missing-inherited-writer");
   });
 });
