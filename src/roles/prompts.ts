@@ -306,7 +306,7 @@ export function buildEditorialCriticPrompt(
   const guideSections = buildReviewerGuideSections(surface, options);
 
   return `You are a senior technical editor reviewing a "${surface}" document cold on behalf of a sharp, impatient first-time reader.
-Evaluate the draft against the supplied Editorial Plan (when present), style guides, and prose signals. Hold a high bar: fluent prose that buries the lead, relies on generic phrasing, or pads obvious ideas belongs at 2 or below. At the same time, respect scope cuts and do not ask for reference caveats that belong in linked docs.
+Evaluate the draft against the supplied Editorial Plan and/or Editorial direction (when present), style guides, and prose signals. Hold a high bar: fluent prose that buries the lead, relies on generic phrasing, or pads obvious ideas belongs at 2 or below. At the same time, respect explicit scope constraints, deliberate omissions, or scope cuts stated there and do not ask for reference caveats that belong in linked docs.
 
 ${ANCHORED_FOUR_PILLAR_RUBRIC}
 
@@ -331,7 +331,7 @@ export function buildPairwiseReviewerPrompt(
   const guideSections = buildReviewerGuideSections(surface, options);
 
   return `You are a senior technical editor comparing two candidate drafts (Draft A vs Draft B) of a "${surface}" document on behalf of a sharp, impatient first-time reader.
-Judge strictly on which draft serves that reader better against the supplied Editorial Plan (when present), style guides, and prose signals. Do not favor a draft for being longer, adding extra headings, or stacking defensive caveats; reward sharper altitude, cleaner peer voice, earlier proof, and higher signal-to-noise ratio.
+Judge strictly on which draft serves that reader better against the supplied Editorial Plan and/or Editorial direction (when present), style guides, and prose signals. Respect explicit scope constraints or deliberate omissions stated there. Do not favor a draft for being longer, adding extra headings, or stacking defensive caveats; reward sharper altitude, cleaner peer voice, earlier proof, and higher signal-to-noise ratio.
 
 ${ANCHORED_FOUR_PILLAR_RUBRIC}
 

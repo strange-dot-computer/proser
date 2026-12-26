@@ -158,6 +158,7 @@ export interface PiModelLike {
 
 export interface PiModelRegistryLike {
   find(provider: string, modelId: string): PiModelLike | undefined;
+  hasConfiguredAuth?: (model: PiModelLike) => boolean;
   getAvailable?: () => PiModelLike[];
   findOfType?: (
     type: "classifier",
@@ -576,6 +577,7 @@ export function registerProserPiExtension(
 
   let repoRootOverride = defaultRepoRoot;
   let focusedDoc = defaultDoc;
+  let lastActiveDoc: string | undefined;
   let paseoEnabledOverride = defaultPaseoEnabled;
   let alignmentCoachEnabledOverride: boolean | undefined;
   let displayWhispersOverride: boolean | undefined;
@@ -585,6 +587,100 @@ export function registerProserPiExtension(
   let previousWorkspaceContext: Record<string, string> | undefined;
   let previousGuides: Record<string, string | null> | undefined;
   const workspaceNotices = new Map<string, Set<string>>();
+  const surfacedWarnings = new Set<string>();
+  let lastWarningScopeKey: string | undefined;
+  const getWarningScopeKey = (repoRoot: string, ctx: PiExtensionContextLike): string =>
+    `${path.resolve(repoRoot)}:${ctx.sessionManager?.getSessionId?.() ?? ""}`;
+  const notifyWarningOnce = (
+    ctx: PiExtensionContextLike,
+    key: string,
+    message: string,
+  ): void => {
+    if (surfacedWarnings.has(key)) return;
+    surfacedWarnings.add(key);
+    ctx.ui?.notify?.(message, "warning");
+  };
+  const checkConfiguredModels = (
+    rawConfig: ProserConfig,
+    ctx: PiExtensionContextLike,
+  ): void => {
+    const registry = ctx.modelRegistry;
+    if (!registry || (!registry.getAvailable && !registry.find)) return;
+    const available = registry.getAvailable?.() ?? [];
+    const entries: Array<{
+      label: string;
+      provider: string;
+      model: string;
+      isClassifier?: boolean;
+    }> = [];
+    const addEntry = (
+      label: string,
+      provider?: string,
+      model?: string,
+      isClassifier = false,
+    ) => {
+      const p = provider?.trim();
+      const m = model?.trim();
+      if (p && m) entries.push({ label, provider: p, model: m, isClassifier });
+    };
+    addEntry("defaults", rawConfig.defaults.provider, rawConfig.defaults.model);
+    for (const [role, roleCfg] of Object.entries(rawConfig.roles)) {
+      addEntry(
+        `roles.${role}`,
+        roleCfg?.provider ?? rawConfig.defaults.provider,
+        roleCfg?.model,
+      );
+    }
+    if (rawConfig.intentGuard?.enabled !== false) {
+      addEntry(
+        "intentGuard",
+        rawConfig.intentGuard?.provider ?? rawConfig.defaults.provider,
+        rawConfig.intentGuard?.model,
+        true,
+      );
+    }
+    const unavailableByModel = new Map<string, { roles: string[]; reason: string }>();
+    for (const entry of entries) {
+      if (
+        entry.isClassifier &&
+        registry.findOfType?.("classifier", entry.provider, entry.model)
+      ) {
+        continue;
+      }
+      const found = registry.find?.(entry.provider, entry.model);
+      let reason: string | undefined;
+      if (found && registry.hasConfiguredAuth && !registry.hasConfiguredAuth(found)) {
+        reason = "auth not configured";
+      } else if (available.length > 0) {
+        const inAvailable = available.some(
+          (m) => m.provider === entry.provider && m.id === entry.model,
+        );
+        if (!inAvailable) {
+          reason = "unavailable";
+        }
+      } else if (!registry.getAvailable && !found) {
+        reason = "unavailable";
+      }
+      if (!reason) continue;
+      const modelKey = `${entry.provider}/${entry.model}`;
+      const existing = unavailableByModel.get(modelKey);
+      if (existing) {
+        existing.roles.push(entry.label);
+      } else {
+        unavailableByModel.set(modelKey, { roles: [entry.label], reason });
+      }
+    }
+    if (unavailableByModel.size === 0) return;
+    const parts = Array.from(unavailableByModel.entries()).map(
+      ([modelKey, info]) => `${info.roles.join(", ")} -> ${modelKey} (${info.reason})`,
+    );
+    const key = `missing-models:${parts.join("|")}`;
+    notifyWarningOnce(
+      ctx,
+      key,
+      `Proser configured model(s) unavailable in model registry: ${parts.join("; ")}.`,
+    );
+  };
   const noteWorkspaceChange = (repoRoot: string, notice: string) => {
     const notices = workspaceNotices.get(repoRoot) ?? new Set<string>();
     notices.add(notice);
@@ -802,7 +898,7 @@ export function registerProserPiExtension(
     const codingAgentBackend = resolveCodingAgentBackend(config, paseoEnabledOverride);
     const explorationBackend = resolveExplorationBackend(config, paseoEnabledOverride);
     const paseoEnabled = codingAgentBackend === "paseo" || explorationBackend === "paseo";
-    return { repoRoot, config, codingAgentBackend, paseoEnabled };
+    return { repoRoot, rawConfig, config, codingAgentBackend, paseoEnabled };
   };
 
   const postPublishScan = async (repoRoot: string, entry: DocConfig, config: ProserConfig, llm: LlmClient, draft: string) => {
@@ -873,12 +969,22 @@ export function registerProserPiExtension(
   const observedDiffHashes = new Map<string, string>();
   const pendingObservations = new Set<Promise<void>>();
 
-  const trackBackgroundObservation = (task: Promise<unknown>, label: string): void => {
+  const trackBackgroundObservation = (
+    task: Promise<unknown>,
+    label: string,
+    ctx?: PiExtensionContextLike,
+  ): void => {
     const wrapped = task
       .then(() => undefined)
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        if (!message.includes("MissingModelConfigError") && !message.includes("Missing provider")) {
+        if (ctx) {
+          notifyWarningOnce(
+            ctx,
+            `coach:${label}:${message}`,
+            `Proser ${label} failed: ${message}`,
+          );
+        } else {
           console.error(`[proser] background ${label} failed: ${message}`);
         }
       })
@@ -908,12 +1014,14 @@ export function registerProserPiExtension(
       latestUserTurn: currentUserTurn || latestUserTurn,
       recentConversation: extractRecentTurns(ctx, 4),
       humanReviewContext,
+      onDegraded: (message) => notifyWarningOnce(ctx, `intentGuard:${message}`, message),
     });
   });
 
   const restoreBranch = async (_event: unknown, ctx: PiExtensionContextLike) => {
     resetEditorialContext();
     workspaceNotices.clear();
+    lastActiveDoc = undefined;
     latestUserTurn = "";
     humanReviewContext = "";
     currentUserTurn = "";
@@ -923,7 +1031,13 @@ export function registerProserPiExtension(
     focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
     paseoEnabledOverride = saved.paseoEnabled === null ? undefined : saved.paseoEnabled ?? defaultPaseoEnabled;
     pendingRecalibration = null;
-    const { config, paseoEnabled } = await resolveWorkspace(ctx);
+    const warningScopeKey = getWarningScopeKey(getRepoRoot(ctx), ctx);
+    if (warningScopeKey !== lastWarningScopeKey) {
+      surfacedWarnings.clear();
+      lastWarningScopeKey = warningScopeKey;
+    }
+    const { rawConfig, config, paseoEnabled } = await resolveWorkspace(ctx);
+    checkConfiguredModels(rawConfig, ctx);
     syncActiveTools();
     const resolvedFocus = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.target : undefined;
     ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled, resolvedFocus));
@@ -1163,19 +1277,24 @@ export function registerProserPiExtension(
           return await fn();
         } catch (error: unknown) {
           const message = error instanceof Error ? error.message : String(error);
-          if (!message.includes("MissingModelConfigError") && !message.includes("Missing provider")) {
-            console.error(`[proser] ${label} failed: ${message}`);
-          }
+          notifyWarningOnce(
+            ctx,
+            `coach:${label}:${message}`,
+            `Proser ${label} failed: ${message}`,
+          );
           return undefined;
         }
       };
 
       if (userPrompt) {
-        const observedDoc = focusedResolved?.entry ?? docs.find((d) => d.writerTurnCount > 0);
-        const observedTarget = focusedResolved?.entry.target ?? (observedDoc && "path" in observedDoc ? observedDoc.path : undefined);
-        const observedSurface = focusedResolved?.entry.surface ?? observedDoc?.surface ?? "guide";
-        const observedPlanRel = focusedResolved
-          ? focusedResolved.entry.plan ?? `.proser/plans/${focusedResolved.slug}.plan.md`
+        const lastActiveResolved = !focusedResolved && lastActiveDoc
+          ? resolveDocEntry(config, lastActiveDoc)
+          : undefined;
+        const observedResolved = focusedResolved ?? lastActiveResolved;
+        const observedTarget = observedResolved?.entry.target;
+        const observedSurface = observedResolved?.entry.surface ?? "guide";
+        const observedPlanRel = observedResolved
+          ? observedResolved.entry.plan ?? `.proser/plans/${observedResolved.slug}.plan.md`
           : undefined;
         const [priorDraftExcerpt, brief, latestRunContext] = await Promise.all([
           observedTarget
@@ -1456,6 +1575,7 @@ export function registerProserPiExtension(
           details: { error: "missing_doc", availableDocs: target.availableDocs },
         };
       }
+      lastActiveDoc = target.entry.target;
       const content =
         (await readTextIfExists(path.resolve(target.repoRoot, target.entry.target))) ??
         `(target document does not exist yet: ${target.entry.target})`;
@@ -1592,8 +1712,12 @@ export function registerProserPiExtension(
 
       repoRootOverride = resolved;
       focusedDoc = undefined;
+      lastActiveDoc = undefined;
+      lastWarningScopeKey = getWarningScopeKey(resolved, ctx);
+      surfacedWarnings.clear();
       persistWorkspace(ctx);
-      const { config, paseoEnabled } = await resolveWorkspace(ctx);
+      const { rawConfig, config, paseoEnabled } = await resolveWorkspace(ctx);
+      checkConfiguredModels(rawConfig, ctx);
       syncActiveTools();
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
 
@@ -1659,6 +1783,7 @@ export function registerProserPiExtension(
         }
         const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
         if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { ok: false, error: "missing_doc" } };
+        lastActiveDoc = target.entry.target;
         const patch: Partial<DocConfig> = {
           target: target.entry.target,
           ...(typeof params.plan === "string" ? { plan: params.plan } : {}),
@@ -1698,6 +1823,7 @@ export function registerProserPiExtension(
           details: { error: "missing_doc", availableDocs: target.availableDocs },
         };
       }
+      lastActiveDoc = target.entry.target;
       const planRel = target.entry.plan ?? `.proser/plans/${target.slug}.plan.md`;
       const content =
         (await readTextIfExists(path.resolve(target.repoRoot, planRel))) ??
@@ -1733,6 +1859,7 @@ export function registerProserPiExtension(
           details: { error: "missing_doc", availableDocs: target.availableDocs },
         };
       }
+      lastActiveDoc = target.entry.target;
       const planRel = target.entry.plan ?? `.proser/plans/${target.slug}.plan.md`;
       const content = String(params.content ?? "");
       const lint = lintPlan(content, resolvePlanLintOptions(target.config, target.entry.surface));
@@ -1969,6 +2096,7 @@ export function registerProserPiExtension(
         };
       }
       const { repoRoot, slug, entry } = target;
+      lastActiveDoc = entry.target;
       return withDocLock(repoRoot, slug, async () => {
         const baseConfig = applyPerCallRoleOverride(target.config, ["writer"], params, ctx);
         const config = withCrossFamilyRole(baseConfig, "writer", ctx, ctx.model?.provider, entry.surface);
@@ -2009,6 +2137,7 @@ export function registerProserPiExtension(
                 ctx,
               }),
               "alignment coach (pre-write manual IDE diff)",
+              ctx,
             );
           }
         }
@@ -2171,42 +2300,41 @@ export function registerProserPiExtension(
           });
         }
 
-        const incumbentProvider = fork?.provider ?? config.roles.writer?.provider;
-        const alternate = !params.provider && !params.model && !baseConfig.roles.writer?.provider && !baseConfig.roles.writer?.model
-          ? ctx.modelRegistry?.getAvailable?.().find(model =>
-              model.provider !== incumbentProvider && ctx.modelRegistry?.find(model.provider, model.id))
-          : undefined;
-        const challengerConfig = alternate
-          ? withCrossFamilyRole({ ...config, roles: { ...config.roles, writer: {
-              ...config.roles.writer, provider: alternate.provider, model: alternate.id,
-            } } }, "writer", ctx, incumbentProvider, entry.surface)
-          : config;
         const addWriter = (source: CandidateSource, angle: string, blind: boolean, guidance: string, adversarial = false) => {
           generationTasks.push({
             label: source,
             run: async () => {
               const result = await runIndependentDraft({
-                repoRoot, docSlug: slug, docConfig: entry, config: adversarial ? challengerConfig : config, llm,
+                repoRoot, docSlug: slug, docConfig: entry, config, llm,
                 blindToCurrentDoc: blind, targetSection: section, targetSpan: span, targetBlock: block,
                 direction: guidance, background, peerDocs, allowResearchTools, adversarial,
                 exec: options?.execOverride,
               });
               return { candidates: result.options.map((option) => ({
                 source, angle, after: option.after, passage: option.passage,
-                model: adversarial && alternate ? `${alternate.provider}/${alternate.id}` : writerModelLabel,
+                model: writerModelLabel,
               })), gaps: result.gaps };
             },
           });
         };
         if (!fork && !directDriven) addWriter("cold_iterative", "Convergent synthesizer", false, direction);
         if (before.trim()) addWriter("adversarial_challenger", "Fresh-context adversarial challenger", false, direction, true);
+        const passDirection = directDriven ? undefined : direction;
         if (exploratory) {
           const count = angles.length || 2;
           for (let index = 0; index < count; index++) {
             const angle = angles[index] || ["Lead with reader payoff", "Lead with concrete mechanism"][index % 2];
-            addWriter("cold_blind", angle, true, `Reader goal and assigned framing: ${angle}`);
+            const guidance = passDirection
+              ? `${passDirection}\n\nAssigned framing angle: ${angle}`
+              : `Reader goal and assigned framing: ${angle}`;
+            addWriter("cold_blind", angle, true, guidance);
           }
-          if (explore) addWriter("cold_blind", "Unscripted angle", true, "Choose an independent framing from the reader goal, facts and invariants.");
+          if (explore) {
+            const unscriptedGuidance = passDirection
+              ? `${passDirection}\n\nChoose an independent framing from the editorial direction, facts, and invariants.`
+              : "Choose an independent framing from the reader goal, facts and invariants.";
+            addWriter("cold_blind", "Unscripted angle", true, unscriptedGuidance);
+          }
         }
 
         const settled = await Promise.allSettled(generationTasks.map((task) => task.run()));
@@ -2273,7 +2401,6 @@ export function registerProserPiExtension(
           [
             ...(fork ? [fork.provider] : []),
             ...(config.roles.writer?.provider ? [config.roles.writer.provider] : []),
-            ...(alternate ? [alternate.provider] : []),
           ],
           entry.surface,
         );
@@ -2281,7 +2408,15 @@ export function registerProserPiExtension(
           ? `${reviewerConfig.roles.critic.provider ?? ""}/${reviewerConfig.roles.critic.model}`.replace(/^\//, "")
           : null;
         const shadowRubric = await renderShadowRubricForReviewer(repoRoot);
-        const reviewInputs = { repoRoot, docConfig: entry, config: reviewerConfig, llm, shadowRubric, ...(explore ? { plan: extractPlanInvariants(planContent) } : {}) };
+        const reviewInputs = {
+          repoRoot,
+          docConfig: entry,
+          config: reviewerConfig,
+          llm,
+          shadowRubric,
+          ...(passDirection ? { direction: passDirection } : {}),
+          ...(explore ? { plan: extractPlanInvariants(planContent) } : {}),
+        };
         const triage = (draft: string) =>
           classifyDraftSlop(draft, config.review?.classifierTriage ? classify : undefined);
         const computeAvg = (p: ReviewerPillarScores) =>
@@ -2689,6 +2824,21 @@ export function registerProserPiExtension(
         const survivingLintWarnings = mergeLintWarnings(postLint?.findings, reviewerWarnings, Infinity) ?? [];
         if (postLint?.warnings.length) headerLines.push(...postLint.warnings);
         if (postLintWarning) headerLines.push(postLintWarning);
+        if (generationErrors.length > 0) {
+          const fallbackNote =
+            candidates.length === 1 && generationTasks.length > 1
+              ? " (fell back to 1 candidate)"
+              : "";
+          headerLines.push(
+            `Warnings / skipped:${fallbackNote}`,
+            ...generationErrors.map((e) => `- Candidate generation failed: ${e.error}`),
+          );
+          const errorSummary = generationErrors.map((e) => `${e.label}: ${e.error}`).join("; ");
+          ctx.ui?.notify?.(
+            `draft_doc: ${generationErrors.length} candidate(s) failed${fallbackNote}: ${errorSummary}`,
+            "warning",
+          );
+        }
         if (unresolvedDefects.length > 0) {
           headerLines.push(
             "Remaining review notes on applied draft:",
@@ -2793,6 +2943,7 @@ export function registerProserPiExtension(
             ...(compareCommand ? { compareCommand } : {}),
             ...(pairwiseRationale ? { rationale: pairwiseRationale } : {}),
             remainingDefects: unresolvedDefects,
+            generationErrors,
             ...(survivingLintWarnings.length > 0 ? { lintWarnings: survivingLintWarnings } : {}),
             turnCount: nextTurnCount,
             ...(postLint ? { postLint } : {}),
@@ -2834,6 +2985,7 @@ export function registerProserPiExtension(
         const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
         if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
         const { repoRoot, slug, entry } = target;
+        lastActiveDoc = entry.target;
         const config = applyPerCallRoleOverride(target.config, ["critic", "lintScanner", "lintModerator"], params, ctx);
         const relative = path.relative(path.resolve(repoRoot), path.resolve(repoRoot, entry.target)).split(path.sep).join("/");
         const realRelative = await resolveRepoPath(repoRoot, entry.target);
@@ -2949,6 +3101,7 @@ export function registerProserPiExtension(
       const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
       if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
       const { repoRoot, slug, entry, config } = target;
+      lastActiveDoc = entry.target;
       try {
         return await withDocLock(repoRoot, slug, async () => {
           const runsRoot = path.resolve(getProserStateDir(repoRoot), "runs");
@@ -3055,6 +3208,7 @@ export function registerProserPiExtension(
         };
       }
       const { repoRoot, slug, entry, config } = target;
+      lastActiveDoc = entry.target;
       const runDirArg = String(params.run_dir ?? "").trim();
       const candidateNum = Number(params.candidate);
       const reason = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined;
@@ -3177,6 +3331,7 @@ export function registerProserPiExtension(
               ctx,
             }),
             "alignment coach (candidate selection)",
+            ctx,
           );
         }
 
@@ -3341,10 +3496,14 @@ export function registerProserPiExtension(
         const span = typeof params.span === "string" ? params.span : undefined;
         const block = typeof params.block === "string" ? params.block : undefined;
         const effectiveDoc = explicitDoc ?? ((section || span || block) && focusedDoc ? focusedDoc : undefined);
+        const resolvedEffectiveDoc = effectiveDoc ? resolveDocEntry(baseConfig, effectiveDoc) : undefined;
+        if (resolvedEffectiveDoc) {
+          lastActiveDoc = resolvedEffectiveDoc.entry.target;
+        }
         const surface = typeof params.surface === "string" && params.surface.trim()
           ? (params.surface.trim() as DocSurface)
-          : effectiveDoc
-            ? resolveDocEntry(baseConfig, effectiveDoc).entry.surface
+          : resolvedEffectiveDoc
+            ? resolvedEffectiveDoc.entry.surface
             : "guide";
 
         const overridden = applyPerCallRoleOverride(baseConfig, ["writer", "critic"], params, ctx);
@@ -3747,6 +3906,7 @@ export function registerProserPiExtension(
     async execute(_id, params, _sig, _upd, ctx) {
       const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
       if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
+      lastActiveDoc = target.entry.target;
       const result = await runLintPipeline({ repoRoot: target.repoRoot, docConfig: target.entry, config: target.config, llm: getLlm(ctx) });
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: { ...result } };
     },
@@ -3797,6 +3957,7 @@ export function registerProserPiExtension(
         };
       }
       const { repoRoot, slug, entry } = target;
+      lastActiveDoc = entry.target;
       const config = applyPerCallRoleOverride(
         target.config,
         ["critic", "coldReader"],
@@ -3876,8 +4037,12 @@ export function registerProserPiExtension(
       }
       repoRootOverride = resolved;
       focusedDoc = undefined;
+      lastActiveDoc = undefined;
+      lastWarningScopeKey = getWarningScopeKey(resolved, ctx);
+      surfacedWarnings.clear();
       persistWorkspace(ctx);
-      const { paseoEnabled } = await resolveWorkspace(ctx);
+      const { rawConfig, paseoEnabled } = await resolveWorkspace(ctx);
+      checkConfiguredModels(rawConfig, ctx);
       syncActiveTools();
       ctx.ui?.setStatus?.("proser", formatStatusBar(paseoEnabled));
       ctx.ui?.notify?.(`Switched Proser workspace to ${resolved}`, "info");

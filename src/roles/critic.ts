@@ -63,6 +63,8 @@ export interface EditorialCriticParams {
   draft?: string;
   /** Optional editorial plan override; pass `null` to omit, or omit to load `docConfig.plan` when present. */
   plan?: string | null;
+  /** Optional Editorial direction for this pass. */
+  direction?: string | null;
   telemetry?: ProseTelemetryReport | null;
   slopTriage?: SlopTriageScores | null;
   shadowRubric?: string | null;
@@ -77,6 +79,8 @@ export interface PairwiseReviewerParams {
   draftB: string;
   /** Optional editorial plan override; pass `null` to omit, or omit to load `docConfig.plan` when present. */
   plan?: string | null;
+  /** Optional Editorial direction for this pass. */
+  direction?: string | null;
   shadowRubric?: string | null;
   telemetryA?: ProseTelemetryReport | null;
   telemetryB?: ProseTelemetryReport | null;
@@ -275,6 +279,7 @@ function formatSlopTriage(slopTriage: SlopTriageScores): string {
 function buildSingleDraftUserMessage(params: {
   docContent: string;
   plan: string | null;
+  direction?: string | null;
   telemetry?: ProseTelemetryReport | null;
   slopTriage?: SlopTriageScores | null;
 }): string {
@@ -282,6 +287,10 @@ function buildSingleDraftUserMessage(params: {
 
   if (params.plan) {
     sections.push(`## Editorial brief\n${params.plan}`);
+  }
+  const trimmedDirection = params.direction?.trim();
+  if (trimmedDirection) {
+    sections.push(`## Editorial direction for this pass\n${trimmedDirection}`);
   }
   if (params.telemetry) {
     sections.push(`## Draft metrics\n${formatTelemetry(params.telemetry)}`);
@@ -318,6 +327,7 @@ function formatPairwiseDraftBlock(
 
 function buildPairwiseUserMessage(params: {
   plan: string | null;
+  direction?: string | null;
   slotA: {
     draft: string;
     telemetry?: ProseTelemetryReport | null;
@@ -332,6 +342,10 @@ function buildPairwiseUserMessage(params: {
   const sections: string[] = [];
   if (params.plan) {
     sections.push(`## Editorial brief\n${params.plan}`);
+  }
+  const trimmedDirection = params.direction?.trim();
+  if (trimmedDirection) {
+    sections.push(`## Editorial direction for this pass\n${trimmedDirection}`);
   }
   sections.push(
     formatPairwiseDraftBlock(
@@ -597,6 +611,7 @@ export async function runEditorialCritic(
           content: buildSingleDraftUserMessage({
             docContent,
             plan,
+            direction: params.direction,
             telemetry: params.telemetry,
             slopTriage: params.slopTriage,
           }),
@@ -676,6 +691,7 @@ export async function runPairwiseReviewer(
 
   const forwardMessage = buildPairwiseUserMessage({
     plan,
+    direction: params.direction,
     slotA: {
       draft: params.draftA,
       telemetry: params.telemetryA,
@@ -690,6 +706,7 @@ export async function runPairwiseReviewer(
 
   const swappedMessage = buildPairwiseUserMessage({
     plan,
+    direction: params.direction,
     slotA: {
       draft: params.draftB,
       telemetry: params.telemetryB,
