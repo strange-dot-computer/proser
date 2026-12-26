@@ -127,6 +127,75 @@ describe("TasteObserver trigger gate, stateless extraction, and relevance filter
     expect((await loadShadowRubric(repoRoot)).map(({ status }) => status)).toEqual(["promoted", "hypothesis"]);
   });
 
+  it.each(["taste", "surface"] as const)("writes integrated %s additions and refinements with one call per turn", async (target) => {
+    const relativeFile = target === "taste" ? "TASTE.md" : "surfaces/readme.md";
+    let calls = 0;
+    async function observe(kind: "add" | "refine", rule: string, integratedContent: string) {
+      const directive = { title: "Reader footing", rule, target, surfaces: ["readme"] };
+      const mutation = kind === "add"
+        ? { kind, explicit: true, integratedContent, entry: { id: "footing", ...directive } }
+        : { kind, explicit: true, integratedContent, id: "footing", ...directive };
+      return observeUserCritique({
+        repoRoot, config: makeConfig(), surface: "readme", userMessage: "Always " + rule,
+        llm: { async complete() {
+          calls++;
+          return { text: "", stopReason: "toolUse", toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations: [mutation] } }] };
+        } },
+      });
+    }
+    const first = "# Orientation\n\nWe give the reader a working example before explaining the mechanism.\n";
+    const second = "# Orientation\n\nWe start with a working example when the reader can run it locally.\n";
+    expect((await observe("add", "lead with a working example.", first)).promoted).toHaveLength(1);
+    expect(await readFile(path.join(repoRoot, ".proser", relativeFile), "utf8")).toBe(first);
+    expect((await observe("refine", "lead with a working example when it runs locally.", second)).promoted).toHaveLength(1);
+    expect(await readFile(path.join(repoRoot, ".proser", relativeFile), "utf8")).toBe(second);
+    expect(calls).toBe(2);
+  });
+
+  it.each([true, false])("refines and moves woven preferences with source cleanup=%s", async (cleanSource) => {
+    const config = makeConfig();
+    async function observe(mutation: unknown) {
+      return observeUserCritique({
+        repoRoot, config, userMessage: "Always lead with a working example.",
+        llm: { async complete() {
+          return { text: "", stopReason: "toolUse", toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations: [mutation] } }] };
+        } },
+      });
+    }
+    const tastePath = path.join(repoRoot, ".proser/TASTE.md");
+    const orientation = "# Taste\n\nWrite as a peer. Give readers proof early.\n";
+    const taste = { id: "peer", title: "Peer voice", rule: "Write as a peer." };
+    await observe({ kind: "add", explicit: true, entry: taste, integratedContent: orientation });
+    await observe({ kind: "refine", explicit: true, id: taste.id, rule: "Speak as a peer to practitioners." });
+    expect(await readFile(tastePath, "utf8")).toContain("- **Peer voice:** Speak as a peer to practitioners.");
+
+    await observe({ kind: "add", explicit: true, entry: { id: "proof", title: "Proof", rule: "Give readers proof early." },
+      integratedContent: orientation + "\n- **Peer voice:** Speak as a peer to practitioners.\n\nShow a command when it can carry the proof.\n" });
+    const before = await readFile(tastePath, "utf8");
+    const sourceContent = "# Taste\n\nWrite as a peer.\n\n- **Peer voice:** Speak as a peer to practitioners.\n";
+    await observe({ kind: "refine", explicit: true, id: "proof", target: "review", rule: "Flag claims without proof.",
+      ...(cleanSource ? { sourceContent } : {}) });
+    expect(await readFile(tastePath, "utf8")).toBe(cleanSource ? sourceContent : before);
+    expect(await readFile(path.join(repoRoot, ".proser/REVIEW.md"), "utf8")).toContain("- **Proof:** Flag claims without proof.");
+    expect((await loadShadowRubric(repoRoot)).find(({ id }) => id === "proof")).toMatchObject({ target: "review", status: "promoted" });
+  });
+
+  it("checkpoints a successful guide write before a later promotion fails", async () => {
+    const config = makeConfig();
+    config.lint = { forbidEmDash: true };
+    await expect(observeUserCritique({
+      repoRoot, config, userMessage: "Always show proof and keep a peer voice.",
+      llm: { async complete() {
+        return { text: "", stopReason: "toolUse", toolCalls: [{ id: "alignment", name: "submit_alignment", arguments: { mutations: [
+          { kind: "add", explicit: true, entry: { id: "proof", title: "Proof", rule: "Show proof early." } },
+          { kind: "add", explicit: true, entry: { id: "voice", title: "Voice", rule: "Use a peer voice. \u2014" } },
+        ] } }] };
+      } },
+    })).rejects.toThrow("em dash");
+    expect(await readFile(path.join(repoRoot, ".proser/TASTE.md"), "utf8")).toContain("Show proof early.");
+    expect((await loadShadowRubric(repoRoot)).find(({ id }) => id === "proof")?.status).toBe("promoted");
+  });
+
   it("routes explicit writer, review, and product directives to WRITER.md, REVIEW.md, and PRODUCT.md, supports re-routing, and feeds existing guides to the Coach", async () => {
     await mkdir(path.join(repoRoot, ".proser"), { recursive: true });
     await writeFile(path.join(repoRoot, ".proser/REVIEW.md"), "# Review\n\n- **Existing check:** Flag stale flag names.\n", "utf8");

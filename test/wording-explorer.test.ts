@@ -141,6 +141,14 @@ describe("exploreWording", () => {
         shuffle: (items) => [...items].reverse(),
       });
 
+      const writers = requests.filter((request) => request.role === "writer");
+      expect(writers).toHaveLength(2);
+      expect(writers[0].messages[0].content).toContain(proposal);
+      expect(writers[1].messages[0].content).not.toContain(proposal);
+      expect(writers[1].messages[0].content).not.toContain("Existing draft clues");
+      expect(writers[1].systemPrompt).not.toContain("Existing draft proposals");
+      expect(writers[1].messages[0].content).toContain("Write a sharp one-line hero tagline.");
+
       expect(result.doc).toBeUndefined();
       expect(result.surface).toBe("landing");
       expect(result.coldChallengerOutscoredEditorial).toBe(true);
