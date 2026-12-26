@@ -1203,7 +1203,7 @@ export function registerProserPiExtension(
     const hygiene = await analyzeWorkspaceHygiene(repoRoot, config).catch(() => undefined);
     const warnings = hygiene?.findings.filter(finding => finding.severity === "warning") ?? [];
     const priority = warnings.filter(({ code }) =>
-      code === "orientation-checklist-accretion" || code === "cross-guide-slogan-duplication" || code === "writer-guide-budget",
+      code === "orientation-checklist-accretion" || code === "cross-guide-slogan-duplication",
     );
     if (priority.length || warnings.length >= 2) {
       const top = [...priority, ...warnings.filter(finding => !priority.includes(finding))].slice(0, 2);

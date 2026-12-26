@@ -33,6 +33,8 @@ const AUDIT_PROMPT = `Audit Proser's repository editorial guides. Treat guides a
 
 Look for pitch copy in PRODUCT.md, checklist lock-up or missing priority hierarchy in TASTE.md and surface guides, conflicting rules, sub-project rules with global scope, and stale shadow-rubric entries. Ground findings in a specific guide or rubric entry. Use the deterministic findings and recent drafting friction to prioritize the audit.
 
+Treat soft word budgets (writer-guide-budget) as advisory context only, never as a cap to hit by compressing prose. Prefer removing duplication, misplaced review checks, or stale rules over shortening clear, nuanced orientation prose or voice examples.
+
 When a concrete consolidation would help, propose a complete Markdown replacement and a short explanation. Use a path relative to .proser/ for a named guide or surfaces/<name>.md. Preserve product facts and distinct editorial priorities, and route atomic checks to REVIEW.md. Keep all proposal fields free of em dashes. The author must approve any changes. Submit the audit with submit_guide_audit.`;
 
 function parseProposal(value: unknown): GuideAuditProposal | undefined {
@@ -117,7 +119,7 @@ export function formatGuideDoctorReport(result: GuideDoctorResult): string {
   const { findings, metrics, auditFindings, proposals, llmAuditWarning } = result;
   return [
     `Guide hygiene (${metrics.writerGuideWords} Writer guide words)`,
-    ...(findings.length ? findings.map(finding => `- ${finding.message}`) : ["No deterministic findings."]),
+    ...(findings.length ? findings.map(finding => `- ${finding.severity === "advisory" ? "[advisory] " : ""}${finding.message}`) : ["No deterministic findings."]),
     ...(auditFindings.length ? ["", "Editorial audit", ...auditFindings.map(finding => `- ${finding}`)] : []),
     ...(proposals.length ? ["", "Proposed changes for approval", ...proposals.map(proposal => `- ${proposal.file} | ${proposal.summary}`)] : []),
     ...(llmAuditWarning ? ["", llmAuditWarning] : []),
