@@ -10,6 +10,7 @@ export async function validateAndWriteProserGuide(params: {
   config: ProserConfig;
   relativeFile: string;
   content: string;
+  dryRun?: boolean;
 }): Promise<{ ok: true; absolutePath: string; changed: boolean; warnings: string[] } | { ok: false; error: string }> {
   const guideRoot = path.join(params.repoRoot, ".proser");
   const absolutePath = path.join(guideRoot, params.relativeFile);
@@ -60,7 +61,7 @@ export async function validateAndWriteProserGuide(params: {
     throw error;
   });
   const changed = !info?.isFile() || await readTextIfExists(absolutePath) !== content;
-  if (changed) await writeFileAtomic(absolutePath, content);
+  if (changed && !params.dryRun) await writeFileAtomic(absolutePath, content);
   return { ok: true, absolutePath, changed, warnings };
 }
 
@@ -113,12 +114,39 @@ function removeGuideBlock(existing: string, block: string): string | null {
   return current.replace(target, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+export interface GuideIntegration {
+  content: string;
+  basedOn: string | null;
+}
+
+function isOrientationTarget(target: RepoGuidePromotionTarget): boolean {
+  return target === "taste" || target === "surface";
+}
+
+function isPlausibleOrientation(content: string, existing: string | null): boolean {
+  const [heading, ...lines] = content.split("\n");
+  const prose = lines.find((line) => /^[ \t]*[\p{L}\p{N}]/u.test(line))?.trim();
+  if (!/^#{1,6}[ \t]+\S/.test(heading) || !prose || content.includes("\u2014")) return false;
+  if (/^(?:here(?: is| are|'s)\b|sure\b|certainly\b|of course\b|(?:the )?(?:revised|updated) guide\b)/i.test(prose)) return false;
+
+  const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const before = words(existing ?? "");
+  if (before.length < 20) return true;
+  const after = words(content);
+  const originalTerms = new Set(before.filter((word) => word.length >= 4));
+  const revisedTerms = new Set(after);
+  const sharedTerms = [...originalTerms].filter((word) => revisedTerms.has(word)).length;
+  return after.length >= before.length / 2 && sharedTerms >= originalTerms.size / 3;
+}
+
 export async function writeRepoGuideRule(
   repoRoot: string,
   config: ProserConfig,
   target: RepoGuidePromotionTarget,
   entry: { title: string; rule: string; surface?: string },
   previous?: { title: string; rule: string; target?: RepoGuidePromotionTarget; surface?: string },
+  integration?: GuideIntegration,
+  source?: GuideIntegration,
 ) {
   const meta = resolveRepoGuideMeta(target, entry.surface);
   if (!meta) {
@@ -131,15 +159,29 @@ export async function writeRepoGuideRule(
   const previousTarget = previous?.target ?? "taste";
   const previousMeta = previous ? resolveRepoGuideMeta(previousTarget, previous.surface) : null;
 
+  const woven = integration?.content.trim();
+  const useWoven = isOrientationTarget(target) && integration?.basedOn === existing &&
+    woven && woven !== existing?.trim() && isPlausibleOrientation(woven, existing) && !woven.includes(block);
+
+  async function writeGuide(fallbackContent?: string) {
+    if (useWoven && woven) {
+      const result = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content: woven });
+      if (result.ok) return result;
+    }
+    if (fallbackContent === undefined) {
+      return { ok: false as const, error: `The promoted rule has changed in ${relativeFile}.` };
+    }
+    return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content: fallbackContent });
+  }
+
   if (previous && previousMeta?.relativeFile === relativeFile) {
     const current = `\n${existing?.replace(/\r\n/g, "\n").trimEnd() ?? ""}\n`;
     const prior = `\n${formatTasteRule(previous.title, previous.rule)}\n`;
     if (!current.includes(prior)) {
-      if (current.includes(`\n${block}\n`)) return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
-      return { ok: false as const, error: `The promoted rule has changed in ${relativeFile}.` };
+      return writeGuide(isOrientationTarget(target) || current.includes(`\n${block}\n`) ? content : undefined);
     }
     content = current.replace(prior, () => `\n${block}\n`).trim();
-    return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+    return writeGuide(content);
   }
 
   if (previous && previousMeta && previousMeta.relativeFile !== relativeFile) {
@@ -148,16 +190,27 @@ export async function writeRepoGuideRule(
     const cleanedPrevious = previousExisting !== null
       ? removeGuideBlock(previousExisting, formatTasteRule(previous.title, previous.rule))
       : null;
-    if (cleanedPrevious === null) {
+    if (cleanedPrevious === null && !isOrientationTarget(previousTarget)) {
       return { ok: false as const, error: `The promoted rule has changed in ${previousFile}.` };
     }
-    const writeNew = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+    const sourceContent = source?.content.trim();
+    const sourceRewrite = cleanedPrevious === null && source?.basedOn === previousExisting &&
+      sourceContent && isPlausibleOrientation(sourceContent, previousExisting)
+      ? { repoRoot, config, relativeFile: previousFile, content: sourceContent }
+      : undefined;
+    const validSource = sourceRewrite && (await validateAndWriteProserGuide({ ...sourceRewrite, dryRun: true })).ok;
+    const writeNew = await writeGuide(content);
     if (!writeNew.ok) return writeNew;
-    await writeFileAtomic(path.join(repoRoot, ".proser", previousFile), `${cleanedPrevious}\n`);
+    if (cleanedPrevious !== null) {
+      await writeFileAtomic(path.join(repoRoot, ".proser", previousFile), `${cleanedPrevious}\n`);
+    } else if (validSource) {
+      const result = await validateAndWriteProserGuide(sourceRewrite);
+      if (!result.ok) return result;
+    }
     return writeNew;
   }
 
-  return validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
+  return writeGuide(content);
 }
 
 export async function writeRepoTasteRule(

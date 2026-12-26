@@ -3,7 +3,7 @@ export interface BootstrapPromptOptions {
   existingGuides?: Partial<Record<"product" | "plans" | "editorial" | "taste", string>>;
 }
 
-const PRODUCT_GUIDE_SPEC = `Record schematic domain facts and terminology rules. Avoid pre-written pitch prose and mandatory section inventories.
+const PRODUCT_GUIDE_SPEC = `Record schematic ground truth in dry, factual Markdown. Use short entries for product facts, reader knowledge, terminology, and scope boundaries. Exclude reusable pitch paragraphs and mandatory section inventories.
 
 ### \`.proser/PRODUCT.md\` (Product identity and reader bar)
 Synthesize what every documentation thread needs to know without the author re-teaching it:
@@ -19,14 +19,14 @@ Inspect whether the repository already maintains internal briefs, specs, content
 - If no in-repo brief convention exists, define a lightweight, optional brief convention: short bullets separating settled invariants (\`## Locked invariants\`) from the current framing and section arc (\`## Active angle\`).
 - Keep plans optional and freeform; never prescribe a rigid mandatory template or negative-constraint feedback logs.`;
 
-const EDITORIAL_AND_TASTE_SPEC = `Record schematic cross-document boundaries and craft rules. Avoid pre-written pitch prose and mandatory section inventories.
+const EDITORIAL_AND_TASTE_SPEC = `Distill cross-document boundaries for Editorial and a shared voice orientation for every surface.
 
 ### \`.proser/EDITORIAL.md\` and \`.proser/TASTE.md\` (Cross-doc craft patterns)
 Compare **multiple** existing docs across different surfaces (such as README, conceptual guides, quickstarts, and site navigation) rather than generalizing from a single page:
 - **\`.proser/EDITORIAL.md\`** (editorial judgment for this repo): Document how pages divide responsibility across the docs site, how topics hand off via links, what belongs at high altitude vs. deep reference, and which local terminology or framing traps to watch for.
-- **\`.proser/TASTE.md\`** (distilled voice and prose craft): Extract *why* the strongest existing docs work in their own context: audience calibration, proof-before-prose rhythm, sentence cadence, heading discipline, and terminology precision.
+- **\`.proser/TASTE.md\`** (distilled voice and prose craft): Write two to three tight, connected paragraphs that establish the voice posture, the relationship with the reader, and what takes priority when goals collide. Include one or two brief live voice samples drawn from the strongest docs. Keep the guidance in prose and leave atomic defects and bans to REVIEW.md.
 - **Anti-mimicry discipline:** Never prescribe copying one page's outline, heading sequence, or section template across other docs. Actively filter out leftover LLM tics found in existing drafts (throat-clearing openers, synthetic antithesis, staccato slogans, bolted-on disclaimers, or redundant overview lists) instead of codifying them as house style.
-- Keep each file concise, specific, and scannable (roughly 20 to 50 lines each).`;
+- Keep EDITORIAL.md concise and scannable (roughly 20 to 50 lines).`;
 
 const GROUNDING_RULES = `Grounding and synthesis rules:
 - Inspect the repository's directory-grouped markdown inventory, site navigation or config files, internal briefs or plans, README, AGENTS.md (when present), and top-level layout before writing.

@@ -37,7 +37,7 @@ import {
   renderShadowRubricForReviewer,
   selectRelevantShadowChecks,
 } from "../workspace/shadow-rubric.js";
-import { writeRepoGuideRule } from "../workspace/editorial-guides.js";
+import { getRepoGuideRelativeFile, SAFE_SURFACE_NAME, writeRepoGuideRule, type GuideIntegration } from "../workspace/editorial-guides.js";
 import { readTextIfExists } from "../workspace/fs.js";
 import { extractJsonBlock } from "./prompts.js";
 import { completeWithTerminalTool, SUBMIT_ALIGNMENT_TOOL } from "./structured-output.js";
@@ -388,6 +388,41 @@ export async function classifyTasteSignal(
   return tasteClassification(event, config, "heuristic_fallback", heuristicTasteProbabilities(event));
 }
 
+const ORIENTATION_GUIDANCE = "Weave the preference into cohesive orientation prose about posture, voice, the reader relationship, and priorities when goals collide. Preserve existing headings, priority order, examples, and length budget. Fold overlapping guidance into the relevant paragraph. Avoid appending a titled rule bullet. For a new guide, use a heading and two to three short paragraphs. Omit Unicode em dashes.";
+
+export async function integrateOrientationPreference(params: {
+  repoRoot: string;
+  config: ProserConfig;
+  llm: LlmClient;
+  target: "taste" | "surface";
+  entry: { title: string; rule: string; surface?: string };
+}): Promise<GuideIntegration | undefined> {
+  const { repoRoot, config, llm, target, entry } = params;
+  if (target === "surface" && !SAFE_SURFACE_NAME.test(entry.surface?.trim() ?? "")) return undefined;
+  const relativeFile = getRepoGuideRelativeFile(target, entry.surface);
+  const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
+  try {
+    const role = resolveRoleConfig(config, "tasteObserver");
+    const response = await llm.complete({
+      role: "tasteObserver",
+      provider: role.provider,
+      model: role.model,
+      reasoning: role.reasoning,
+      systemPrompt: ORIENTATION_GUIDANCE + " Return only the complete Markdown guide.",
+      messages: [{
+        role: "user",
+        content: `Guide: ${relativeFile}\n\n## Current guide\n${existing?.trim() || "(new guide)"}\n\n## Approved preference\n${entry.title}\n${entry.rule}`,
+      }],
+    });
+    if (response.stopReason === "stop" && response.toolCalls.length === 0 && response.text?.trim()) {
+      return { content: response.text, basedOn: existing };
+    }
+  } catch {
+    // The approved preference can still be persisted by the rule writer.
+  }
+  return undefined;
+}
+
 export function buildTasteObserverPrompt(): string {
   return `You are a fresh-eyes editorial Coach running alongside a collaborative writing session. Because the main editorial agent is deeply immersed in the repository and code, your job is to act as an altitude counterweight and editorial second-opinion partner while tracking the author's durable writing taste. The editorial agent reads the author's message directly and owns all tool calls and execution decisions.
 
@@ -399,6 +434,10 @@ Your two jobs via \`submit_alignment\` are:
    - When inspecting \`## Established taste\`, if you spot existing rules in \`.proser/TASTE.md\` that are actually narrow lints, phrasing suppressions, LLM tics, drafting-only prose mechanics, product positioning, or surface-qualified rules (for example, "On quickstarts..." or "In internal docs..."), observe in your whisper which specific rules would fit better in \`.proser/REVIEW.md\`, \`.proser/WRITER.md\`, \`.proser/PRODUCT.md\`, or \`.proser/surfaces/<surface>.md\` so the editorial agent can propose moving them on author approval.
    - Omit \`whisper\` only when the turn carries no altitude, assumption, framing, or taste signal.
 2. \`mutations\`: 0 to 2 updates to the working candidate taste hypotheses (pass an empty array when no reusable craft or framing sensibility was stated, confirmed, nuanced, or falsified).
+
+TASTE.md and surfaces/<surface>.md are cohesive orientation guides for shared and surface-specific posture, voice, and priority tradeoffs. REVIEW.md holds atomic defects and bans. PRODUCT.md holds schematic ground truth: facts, reader bar, terminology, and scope boundaries.
+
+For an explicit add or refine to taste or the active surface, you may supply \`integratedContent\` on the mutation. Use the matching repository orientation guide below as the base and return the full replacement Markdown. If there is no separate repository section, the matching established guide is already the repository guide. ${ORIENTATION_GUIDANCE} If two directives target the same guide, combine them into one mutation when they describe the same preference. When moving a woven preference out of an orientation guide shown below, you may supply \`sourceContent\` with the complete source guide after removing only that preference.
 
 Two-speed capture and destination routing (\`target\`):
 - **Explicit author directives (\`explicit: true\`):** When the author directly states an intentional, reusable rule, set \`explicit: true\` and pick the right \`target\` so the harness commits it to the right guide:
@@ -588,6 +627,9 @@ function normalizeMutations(
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
     const kind = record.kind;
+    const integratedContent = record.explicit === true && typeof record.integratedContent === "string"
+      ? record.integratedContent.trim()
+      : "";
 
     if (kind === "add" && record.entry && typeof record.entry === "object") {
       const entry = record.entry as Record<string, unknown>;
@@ -600,6 +642,7 @@ function normalizeMutations(
       normalized.push({
         kind: "add",
         ...(typeof record.explicit === "boolean" ? { explicit: record.explicit } : {}),
+        ...(integratedContent ? { integratedContent } : {}),
         entry: {
           id,
           title,
@@ -630,6 +673,10 @@ function normalizeMutations(
       normalized.push({
         kind: "refine",
         ...(typeof record.explicit === "boolean" ? { explicit: record.explicit } : {}),
+        ...(integratedContent ? { integratedContent } : {}),
+        ...(record.explicit === true && typeof record.sourceContent === "string" && record.sourceContent.trim()
+          ? { sourceContent: record.sourceContent.trim() }
+          : {}),
         id: record.id.trim(),
         rule: record.rule.trim(),
         ...(title ? { title } : {}),
@@ -821,8 +868,8 @@ async function runStatelessObserver(params: {
   }
 
   const roleCfg = resolveRoleConfig(params.config, "tasteObserver");
-  const activeSurface = params.event.surface ?? "guide";
-  const [product, taste, writer, review, surfaceGuide, existingSurfaceFiles] = await Promise.all([
+  const activeSurface = (params.event.surface ?? "guide").trim().toLowerCase();
+  const [product, taste, writer, review, surfaceGuide, existingSurfaceFiles, repoTaste, repoSurface] = await Promise.all([
     resolveProductGuide(params.repoRoot, params.config),
     resolveTasteGuide(params.repoRoot, params.config),
     resolveWriterGuide(params.repoRoot, params.config),
@@ -831,6 +878,10 @@ async function runStatelessObserver(params: {
     readdir(path.join(params.repoRoot, ".proser", "surfaces"))
       .then((files) => files.filter((file) => /\.md$/i.test(file)).map((file) => file.replace(/\.md$/i, "").toLowerCase()))
       .catch(() => [] as string[]),
+    readTextIfExists(path.join(params.repoRoot, ".proser", "TASTE.md")),
+    SAFE_SURFACE_NAME.test(activeSurface)
+      ? readTextIfExists(path.join(params.repoRoot, ".proser", getRepoGuideRelativeFile("surface", activeSurface)))
+      : Promise.resolve(null),
   ]);
   const configuredSurfaces = Array.from(
     new Set([
@@ -865,6 +916,12 @@ async function runStatelessObserver(params: {
     ...(writer ? [`## Established writer guidance\n${writer}`] : []),
     ...(review ? [`## Established review checks\n${review}`] : []),
   ];
+  if ((repoTaste?.trim() ?? "") !== (taste ?? "")) {
+    sections.push(`## Repository taste guide for integration\n${repoTaste ?? "(new guide)"}`);
+  }
+  if ((repoSurface?.trim() ?? "") !== (surfaceGuide ?? "")) {
+    sections.push(`## Repository surface guide for integration (${activeSurface})\n${repoSurface ?? "(new guide)"}`);
+  }
   if (params.humanReviewContext) {
     sections.push(`## Human draft review\n${params.humanReviewContext}`);
   }
@@ -905,6 +962,10 @@ async function runStatelessObserver(params: {
   } else if (explicit.length > 0) {
     updated = await withShadowRubricUpdate(params.repoRoot, async (current, save) => {
       let next = applyShadowMutations(current, mutations, params.updatedAt);
+      const snapshots = new Map<string, string | null>([["TASTE.md", repoTaste]]);
+      if (SAFE_SURFACE_NAME.test(activeSurface)) {
+        snapshots.set(getRepoGuideRelativeFile("surface", activeSurface), repoSurface);
+      }
       for (const mutation of explicit) {
         const id = mutation.kind === "add" ? mutation.entry.id : mutation.id;
         const entry = next.find((item) => item.id === id);
@@ -947,12 +1008,24 @@ async function runStatelessObserver(params: {
         ) {
           continue;
         }
+        const destinationFile = getRepoGuideRelativeFile(target, surface);
+        const basedOn = snapshots.get(destinationFile);
+        const integration = mutation.integratedContent && basedOn !== undefined
+          ? { content: mutation.integratedContent, basedOn }
+          : undefined;
+        const sourceFile = previous ? getRepoGuideRelativeFile(previous.target ?? "taste", previousSurface) : undefined;
+        const sourceSnapshot = sourceFile && sourceFile !== destinationFile ? snapshots.get(sourceFile) : undefined;
+        const source = mutation.kind === "refine" && mutation.sourceContent && sourceSnapshot !== undefined
+          ? { content: mutation.sourceContent, basedOn: sourceSnapshot }
+          : undefined;
         const result = await writeRepoGuideRule(
           params.repoRoot,
           params.config,
           target,
           { ...revised, ...(surface ? { surface } : {}) },
           previous ? { ...previous, ...(previousSurface ? { surface: previousSurface } : {}) } : undefined,
+          integration,
+          source,
         );
         if (!result.ok) throw new Error(result.error);
 
@@ -960,8 +1033,11 @@ async function runStatelessObserver(params: {
         const promotion = markShadowEntryPromoted(next, id, params.updatedAt);
         next = promotion.entries;
         if (promotion.promoted) promoted.push(promotion.promoted);
+        await save(next);
+        snapshots.delete(destinationFile);
+        if (sourceFile) snapshots.delete(sourceFile);
       }
-      await save(next);
+      if (promoted.length === 0) await save(next);
       return next;
     });
   } else if (mutations.length > 0) {

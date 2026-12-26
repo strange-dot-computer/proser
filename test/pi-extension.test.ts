@@ -1662,7 +1662,11 @@ describe("Proser interactive Pi extension", () => {
       confidence: 0.9, updatedAt: "2026-12-13T00:00:00.000Z",
     })));
     const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: {
+      async complete() {
+        return { text: "", stopReason: "stop", toolCalls: [] };
+      },
+    } });
     const ctx = h.makeCtx(repo);
     const manageTaste = h.tools.get("manage_taste");
     const promote = (id: string) =>
@@ -1676,6 +1680,47 @@ describe("Proser interactive Pi extension", () => {
     expect(taste.match(/\*\*No em dashes:\*\*/g)).toHaveLength(1);
     expect(taste.match(/\*\*Hold altitude:\*\*/g)).toHaveLength(1);
     expect((await loadShadowRubric(repo)).map((entry) => entry.status)).toEqual(["promoted", "promoted"]);
+  });
+
+  it.each(["woven", "stub", "headed stub", "shortened", "unrelated"] as const)("handles the %s response to orientation promotion", async (response) => {
+    const repo = await makeTempRepo();
+    const guidePath = path.join(repo, ".proser/TASTE.md");
+    const existing = "# Taste\n\nWrite as an engineer sharing what worked. Readers know their own stack and need enough context to see where a new tool fits before they decide whether to try it.\n";
+    const rule = "Give readers a runnable example when they need proof.";
+    const woven = `${existing.trimEnd()} ${rule}\n`;
+    const replies = {
+      woven,
+      stub: "Here is the revised guide.",
+      "headed stub": "# Taste\n\nSure, here is the updated guide.",
+      shortened: "# Taste\n\nWrite as an engineer sharing what worked.",
+      unrelated: "# Taste\n\nDeployments start with authentication credentials, network settings, database connections, container health checks, persistent volumes, namespace quotas, load balancer annotations, rollback procedures, release gates, monitoring alerts, and availability checks.",
+    };
+    await writeFile(guidePath, existing);
+    await saveShadowRubric(repo, [{
+      id: "proof", title: "Runnable proof", rule: "Give readers a runnable example when they need proof.",
+      status: "active", source: "chat_critique", evidenceCount: 2, confidence: 0.9, updatedAt: "2026-12-13T00:00:00.000Z",
+    }]);
+    const h = createHarness();
+    const requests: LlmRequest[] = [];
+    let lockHeld = false;
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: {
+      async complete(request) {
+        requests.push(request);
+        const locks = await readdir(path.join(repo, ".proser/state/locks")).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        });
+        lockHeld = locks.includes("shadow-rubric.json.lock");
+        return { text: replies[response], stopReason: "stop", toolCalls: [] };
+      },
+    } });
+    const result = await h.tools.get("manage_taste").execute("proof", { action: "promote", id: "proof" }, undefined, undefined, h.makeCtx(repo));
+    expect(result.details.status).toBe("promoted");
+    const expected = response === "woven" ? woven : `${existing}- **Runnable proof:** ${rule}\n`;
+    expect(await readFile(guidePath, "utf8")).toBe(expected);
+    expect(requests.map((request) => request.role)).toEqual(["tasteObserver"]);
+    expect(lockHeld).toBe(false);
+    expect(requests[0].messages[0].content).toContain(existing.trim());
   });
 
   it("supports /proser-taste list, promote (TASTE.md and exemplars with hygiene guard), and dismiss", async () => {
@@ -1727,7 +1772,11 @@ describe("Proser interactive Pi extension", () => {
     ]);
 
     const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: {
+      async complete() {
+        return { text: "", stopReason: "stop", toolCalls: [] };
+      },
+    } });
     const ctx = h.makeCtx(repo);
     const tasteCmd = h.commands.get("proser-taste");
     expect(tasteCmd).toBeDefined();
