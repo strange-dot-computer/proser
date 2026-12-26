@@ -3262,3 +3262,48 @@ describe("Proser interactive Pi extension", () => {
     expect(modelWarnings[0]).toContain("roles.writer -> opencode/missing-inherited-writer");
   });
 });
+
+it("surfaces drift after a clean turn and deduplicates notices within each session", async () => {
+  const repo = await makeTempRepo();
+  const h = createHarness();
+  registerProserPiExtension(h.fakePi);
+  const start = h.handlers.get("before_agent_start")![0];
+  const ctx = h.makeCtx(repo);
+  const firstSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "first" } };
+  await start({}, firstSession);
+  expect(h.notices).toEqual([]);
+
+  await writeFile(path.join(repo, ".proser", "TASTE.md"), Array.from({ length: 4 }, (_, i) => `- **Rule ${i}:** Lead with the task.`).join("\n"));
+  const changed = await start({}, firstSession);
+  expect(changed.message).toMatchObject({ customType: "editorial_alignment", content: expect.stringContaining("audit_guides") });
+  const repeated = await start({}, firstSession);
+  expect(repeated.message?.content ?? "").not.toContain("audit_guides");
+  expect(h.notices.filter(notice => notice.includes("/proser-doctor"))).toHaveLength(1);
+
+  const secondSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "second" } };
+  expect((await start({}, secondSession)).message?.content).toContain("audit_guides");
+  expect(h.notices.filter(notice => notice.includes("/proser-doctor"))).toHaveLength(2);
+});
+
+it("runs doctor checks without a model on request and dispatches a full audit from the slash command", async () => {
+  const repo = await makeTempRepo();
+  const h = createHarness();
+  const send = vi.spyOn(h.fakePi, "sendUserMessage");
+  const complete = vi.fn(async () => ({
+    text: "", stopReason: "toolUse", toolCalls: [{ id: "audit", name: "submit_guide_audit", arguments: { findings: [], proposals: [] } }],
+  }));
+  registerProserPiExtension(h.fakePi, { llmOverride: { complete } });
+  const ctx = h.makeCtx(repo);
+  const audit = h.tools.get("audit_guides");
+  expect(audit).toBeDefined();
+  expect((await audit.execute("audit", { llm: false }, undefined, undefined, ctx)).details.proposals).toEqual([]);
+  const doctor = h.commands.get("proser-doctor");
+  await doctor.handler("--no-llm", ctx);
+  expect(h.notices.at(-1)).toContain("Guide hygiene");
+  expect(send).not.toHaveBeenCalled();
+  expect(complete).not.toHaveBeenCalled();
+  await doctor.handler("", ctx);
+  expect(send).toHaveBeenCalledWith(expect.stringContaining("audit_guides"));
+  expect((await audit.execute("audit", {}, undefined, undefined, ctx)).details.auditFindings).toEqual([]);
+  expect(complete).toHaveBeenCalledTimes(1);
+});

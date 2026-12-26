@@ -474,3 +474,27 @@ export const SUBMIT_COMPILED_REVIEW_TOOL: LlmToolDefinition = {
     required: ["rules"],
   },
 };
+
+export const SUBMIT_GUIDE_AUDIT_TOOL: LlmToolDefinition = {
+  name: "submit_guide_audit",
+  description: "Submit editorial findings and optional guide replacements for the author's approval.",
+  parameters: {
+    type: "object",
+    properties: {
+      findings: { type: "array", items: { type: "string" } },
+      proposals: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            file: { type: "string", description: "Guide path relative to .proser/." },
+            summary: { type: "string", description: "Explain what the replacement changes." },
+            content: { type: "string", description: "Complete replacement Markdown." },
+          },
+          required: ["file", "summary", "content"],
+        },
+      },
+    },
+    required: ["findings"],
+  },
+};
