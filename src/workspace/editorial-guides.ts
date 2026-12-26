@@ -1,9 +1,11 @@
-import { lstat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { lintPlan } from "../plan/linter.js";
 import type { ProserConfig, RepoGuidePromotionTarget } from "../types.js";
 import { resolveStaticScanOptions } from "./config.js";
 import { readTextIfExists, writeFileAtomic } from "./fs.js";
+
+import { checkGuideWriteHygiene, readWorkspaceEditorialGuides } from "./guide-hygiene.js";
 
 export async function validateAndWriteProserGuide(params: {
   repoRoot: string;
@@ -14,11 +16,12 @@ export async function validateAndWriteProserGuide(params: {
 }): Promise<{ ok: true; absolutePath: string; changed: boolean; warnings: string[] } | { ok: false; error: string }> {
   const guideRoot = path.join(params.repoRoot, ".proser");
   const absolutePath = path.join(guideRoot, params.relativeFile);
-  if (
-    Object.values(params.config.docs).some(
-      (doc) => path.resolve(params.repoRoot, doc.target) === absolutePath,
-    )
-  ) {
+  const targets = Object.values(params.config.docs).map(doc => path.resolve(params.repoRoot, doc.target));
+  const canonicalGuide = targets.length ? await realpath(absolutePath).catch(() => undefined) : undefined;
+  const canonicalTargets = canonicalGuide
+    ? await Promise.all(targets.map(target => realpath(target).catch(() => undefined)))
+    : [];
+  if (targets.includes(absolutePath) || (canonicalGuide && canonicalTargets.includes(canonicalGuide))) {
     return { ok: false, error: "The requested guide path is registered as a target document." };
   }
 
@@ -44,7 +47,9 @@ export async function validateAndWriteProserGuide(params: {
     }
   }
 
-  const warnings: string[] = [];
+  const warnings = checkGuideWriteHygiene(
+    params.relativeFile, params.content, await readWorkspaceEditorialGuides(params.repoRoot),
+  );
   if (params.relativeFile.startsWith("surfaces/")) {
     if (params.content.trimEnd().split("\n").length > 40) {
       warnings.push("This surface guide exceeds 40 lines. Keep guidance short enough to reuse across documents.");

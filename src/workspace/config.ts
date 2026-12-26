@@ -226,14 +226,14 @@ export function stripMarkdownFrontmatter(content: string): string {
   return (match ? content.slice(match[0].length) : content).trim();
 }
 
-function resolveGuidePath(repoRoot: string, guidePath: string): string {
+export function resolveGuidePath(repoRoot: string, guidePath: string): string {
   const expanded = guidePath.startsWith("~/")
     ? path.join(os.homedir(), guidePath.slice(2))
     : guidePath;
   return path.isAbsolute(expanded) ? expanded : path.resolve(repoRoot, expanded);
 }
 
-function normalizeGuidePaths(value?: GuidePathConfig): string[] {
+export function normalizeGuidePaths(value?: GuidePathConfig): string[] {
   if (!value) return [];
   return Array.isArray(value) ? value : [value];
 }
