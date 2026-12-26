@@ -23,7 +23,7 @@ export interface GuideHygieneFinding {
     | "broken-config-paths"
     | "repeated-lint-false-positives"
     | "repeated-judge-overrides";
-  severity: "warning";
+  severity: "warning" | "advisory";
   files: string[];
   message: string;
 }
@@ -84,7 +84,7 @@ function findLocalFindings(file: string, content: string, wordCount: number): Gu
   const directive = /^(?:never|do not|don['’]t|avoid|ban|must not)\b/i;
   const orientation = isOrientationGuide(file);
   if (orientation && wordCount > ORIENTATION_BUDGET) {
-    warn("writer-guide-budget", `exceeds the ${ORIENTATION_BUDGET}-word orientation budget (${wordCount} words).`);
+    findings.push({ code: "writer-guide-budget", severity: "advisory", files: [file], message: `${file} is ${wordCount} words (soft reference ~${ORIENTATION_BUDGET} words; advisory only, keep clear voice and examples rather than over-compressing).` });
   }
   const checklist = lines.filter(line => boldLead.test(line)).length;
   if (orientation && checklist >= 4 && checklist * 2 >= lines.length) {
@@ -150,9 +150,9 @@ function measureGuides(guides: GuideTexts): Pick<GuideHygieneMetrics, "guideWord
 function writerBudgetFinding(writerGuideWords: number): GuideHygieneFinding {
   return {
     code: "writer-guide-budget",
-    severity: "warning",
+    severity: "advisory",
     files: [],
-    message: `Writer guides exceed the ${WRITER_BUDGET.toLocaleString("en-US")}-word budget (${writerGuideWords} words including the largest surface guide).`,
+    message: `Writer guides total ${writerGuideWords} words including the largest surface guide (soft reference ~${WRITER_BUDGET.toLocaleString("en-US")} words; advisory only, trim duplication or misplaced checks rather than compressing clear prose).`,
   };
 }
 
@@ -165,7 +165,7 @@ export function checkGuideWriteHygiene(relativeFile: string, content: string, pe
       writerGuideWords > measureGuides(peerGuides).writerGuideWords) {
     findings.push(writerBudgetFinding(writerGuideWords));
   }
-  return [...findings, ...duplicationFindings(guides, relativeFile)].map(finding => finding.message);
+  return [...findings, ...duplicationFindings(guides, relativeFile)].filter(finding => finding.severity === "warning").map(finding => finding.message);
 }
 
 export interface GuideFriction {

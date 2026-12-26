@@ -3307,3 +3307,13 @@ it("runs doctor checks without a model on request and dispatches a full audit fr
   expect((await audit.execute("audit", {}, undefined, undefined, ctx)).details.auditFindings).toEqual([]);
   expect(complete).toHaveBeenCalledTimes(1);
 });
+
+ it("does not proactively warn on a soft budget alone", async () => {
+  const repo = await makeTempRepo();
+  await writeFile(path.join(repo, ".proser", "TASTE.md"), "word ".repeat(1601));
+  const h = createHarness();
+  registerProserPiExtension(h.fakePi);
+  const result = await h.handlers.get("before_agent_start")![0]({}, h.makeCtx(repo));
+  expect(h.notices).toEqual([]);
+  expect(result.message?.content ?? "").not.toContain("audit_guides");
+});

@@ -37,6 +37,10 @@ it("reports healthy missing directories and detects repo-local guide and coach-l
     "repeated-lint-false-positives", "repeated-judge-overrides",
   ]));
   expect(result.metrics.writerGuideWords).toBeGreaterThan(1500);
+  expect(result.findings.filter(f => f.code === "writer-guide-budget").every(f => f.severity === "advisory")).toBe(true);
+  expect(result.findings.filter(f => f.code !== "writer-guide-budget").every(f => f.severity === "warning")).toBe(true);
+  const { formatGuideDoctorReport } = await import("../src/roles/guide-doctor.js");
+  expect(formatGuideDoctorReport({ ...result, auditFindings: [], proposals: [] })).toContain("- [advisory] ");
 });
 
 it("warns during guide saves without blocking them or warning on clean replacements", async () => {
@@ -147,12 +151,12 @@ it("accepts absent default plans and checks explicit guide paths, targets and cu
   expect(message).not.toContain("README.md");
 });
 
-it("warns on budget growth and emphasized prohibitions without flagging reductions or Flag directives", async () => {
+it("does not warn on budget growth but warns on emphasized prohibitions", async () => {
   const { checkGuideWriteHygiene } = await import("../src/workspace/guide-hygiene.js");
   const original = { "WRITER.md": "word ".repeat(1600) };
   expect(checkGuideWriteHygiene("WRITER.md", "word ".repeat(1550), original)).toEqual([]);
-  expect(checkGuideWriteHygiene("WRITER.md", "word ".repeat(1601), original)).toEqual([expect.stringContaining("word budget")]);
-  expect(checkGuideWriteHygiene("TASTE.md", "word ".repeat(451), { "TASTE.md": "word ".repeat(500) })).toEqual([expect.stringContaining("orientation budget")]);
+  expect(checkGuideWriteHygiene("WRITER.md", "word ".repeat(1601), original)).toEqual([]);
+  expect(checkGuideWriteHygiene("TASTE.md", "word ".repeat(451), { "TASTE.md": "word ".repeat(500) })).toEqual([]);
   expect(checkGuideWriteHygiene("WRITER.md", Array(4).fill("- **Avoid jargon.**").join("\n"))).toEqual([expect.stringContaining("prohibitions")]);
   expect(checkGuideWriteHygiene("WRITER.md", Array(4).fill("- Flag the default CLI option.").join("\n"))).toEqual([]);
 });
