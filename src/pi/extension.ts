@@ -1,6 +1,7 @@
 import { createPatch } from "diff";
 import type { PatchOperation } from "../types.js";
 import { runLintPipeline, runLintPipelineWithScan } from "../roles/lint-pipeline.js";
+import { formatGuideDoctorReport, runGuideDoctor } from "../roles/guide-doctor.js";
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -114,6 +115,7 @@ import {
   validateAndWriteProserGuide,
   writeRepoGuideRule,
 } from "../workspace/editorial-guides.js";
+import { analyzeWorkspaceHygiene, EDITORIAL_GUIDE_PATH } from "../workspace/guide-hygiene.js";
 import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, withFileLock, writeFileAtomic } from "../workspace/fs.js";
 import {
   captureManualIdeDiff,
@@ -303,6 +305,7 @@ const CORE_PROSER_TOOLS = [
   "write_plan",
   "configure_doc",
   "update_guide",
+  "audit_guides",
   "exploration_agent",
   "coding_agent",
   "draft_doc",
@@ -327,7 +330,6 @@ const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "plans.md",
 ]);
 
-const EDITORIAL_GUIDE_PATH = /^(?:(?:PRODUCT|TASTE|WRITER|REVIEW|EDITORIAL|PLANS)\.md|surfaces\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md)(?![\s\S])/;
 const SAFE_EXEMPLAR_SURFACE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export interface WorkspaceDocSummary {
@@ -590,6 +592,11 @@ export function registerProserPiExtension(
   const workspaceNotices = new Map<string, Set<string>>();
   const surfacedWarnings = new Set<string>();
   let lastWarningScopeKey: string | undefined;
+  const clearWorkspaceWarnings = () => {
+    for (const key of surfacedWarnings) {
+      if (!key.startsWith("guide-hygiene:")) surfacedWarnings.delete(key);
+    }
+  };
   const getWarningScopeKey = (repoRoot: string, ctx: PiExtensionContextLike): string =>
     `${path.resolve(repoRoot)}:${ctx.sessionManager?.getSessionId?.() ?? ""}`;
   const notifyWarningOnce = (
@@ -1034,7 +1041,7 @@ export function registerProserPiExtension(
     pendingRecalibration = null;
     const warningScopeKey = getWarningScopeKey(getRepoRoot(ctx), ctx);
     if (warningScopeKey !== lastWarningScopeKey) {
-      surfacedWarnings.clear();
+      clearWorkspaceWarnings();
       lastWarningScopeKey = warningScopeKey;
     }
     const { rawConfig, config, paseoEnabled } = await resolveWorkspace(ctx);
@@ -1193,6 +1200,23 @@ export function registerProserPiExtension(
     const displayWhispers =
       displayWhispersOverride ?? (config.alignmentCoach?.displayWhispers !== false);
     const whispers: string[] = [];
+    const hygiene = await analyzeWorkspaceHygiene(repoRoot, config).catch(() => undefined);
+    const warnings = hygiene?.findings.filter(finding => finding.severity === "warning") ?? [];
+    const priority = warnings.filter(({ code }) =>
+      code === "orientation-checklist-accretion" || code === "cross-guide-slogan-duplication" || code === "writer-guide-budget",
+    );
+    if (priority.length || warnings.length >= 2) {
+      const top = [...priority, ...warnings.filter(finding => !priority.includes(finding))].slice(0, 2);
+      const fingerprint = sha256(JSON.stringify(top));
+      const hygieneKey = `guide-hygiene:${getWarningScopeKey(repoRoot, ctx)}:${fingerprint}`;
+      if (!surfacedWarnings.has(hygieneKey)) {
+        notifyWarningOnce(ctx, hygieneKey, `Guide hygiene found ${top.map(finding => finding.code.replace(/-/g, " ")).join(" and ")}. Run /proser-doctor to inspect.`);
+        whispers.push([
+          "Guide hygiene found issues. Offer audit_guides or /proser-doctor at a natural pause.",
+          ...top.map(finding => finding.message),
+        ].join("\n"));
+      }
+    }
 
     const appendCoachLog = async (record: Record<string, unknown>): Promise<void> => {
       try {
@@ -1715,7 +1739,7 @@ export function registerProserPiExtension(
       focusedDoc = undefined;
       lastActiveDoc = undefined;
       lastWarningScopeKey = getWarningScopeKey(resolved, ctx);
-      surfacedWarnings.clear();
+      clearWorkspaceWarnings();
       persistWorkspace(ctx);
       const { rawConfig, config, paseoEnabled } = await resolveWorkspace(ctx);
       checkConfiguredModels(rawConfig, ctx);
@@ -1894,6 +1918,36 @@ export function registerProserPiExtension(
         ],
         details: { valid: true, planPath: planRel, absolutePath, warnings: lint.warnings },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "audit_guides",
+    label: "Audit Editorial Guides",
+    description: "Inspect repository guide hygiene and optionally propose changes for the author's approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        llm: { type: "boolean", description: "Set false to run deterministic checks only." },
+        provider: { type: "string" },
+        model: { type: "string" },
+        reasoning: { type: "string", enum: [...VALID_REASONING_EFFORTS] },
+      },
+    },
+    async execute(_id, params, _sig, _upd, ctx) {
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const includeLlmAudit = params.llm !== false;
+      const result = await runGuideDoctor({
+        repoRoot,
+        config: applyPerCallRoleOverride(config, ["tasteObserver"], params, ctx),
+        includeLlmAudit,
+        llm: includeLlmAudit ? getLlm(ctx) : undefined,
+      });
+      const text = [
+        formatGuideDoctorReport(result),
+        ...result.proposals.map(({ file, content }) => `Proposed replacement for ${file}\n\n${content}`),
+      ].join("\n\n");
+      return { content: [{ type: "text", text }], details: { ...result } };
     },
   });
 
@@ -4053,7 +4107,7 @@ export function registerProserPiExtension(
       focusedDoc = undefined;
       lastActiveDoc = undefined;
       lastWarningScopeKey = getWarningScopeKey(resolved, ctx);
-      surfacedWarnings.clear();
+      clearWorkspaceWarnings();
       persistWorkspace(ctx);
       const { rawConfig, paseoEnabled } = await resolveWorkspace(ctx);
       checkConfiguredModels(rawConfig, ctx);
@@ -4279,6 +4333,23 @@ export function registerProserPiExtension(
       }
 
       ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
+    },
+  });
+
+  pi.registerCommand("proser-doctor", {
+    description: "Check editorial guides. Use --deterministic or --no-llm to skip the editorial audit.",
+    async handler(args, ctx) {
+      const flags = args.trim().split(/\s+/).filter(Boolean);
+      if (flags.some(flag => flag !== "--deterministic" && flag !== "--no-llm")) {
+        ctx.ui?.notify?.("Usage: /proser-doctor [--deterministic|--no-llm]", "warning");
+        return;
+      }
+      const { repoRoot, config } = await resolveWorkspace(ctx);
+      const result = await runGuideDoctor({ repoRoot, config, includeLlmAudit: false });
+      ctx.ui?.notify?.(formatGuideDoctorReport(result), result.findings.length ? "warning" : "info");
+      if (!flags.length) {
+        pi.sendUserMessage?.("Run audit_guides and review any proposed guide cleanups with me before applying changes.");
+      }
     },
   });
 
