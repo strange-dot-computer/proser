@@ -388,7 +388,7 @@ export async function classifyTasteSignal(
   return tasteClassification(event, config, "heuristic_fallback", heuristicTasteProbabilities(event));
 }
 
-const ORIENTATION_GUIDANCE = "Weave the preference into cohesive orientation prose about posture, voice, the reader relationship, and priorities when goals collide. Preserve existing headings, priority order, examples, and length budget. Fold overlapping guidance into the relevant paragraph. Avoid appending a titled rule bullet. For a new guide, use a heading and two to three short paragraphs. Omit Unicode em dashes.";
+const ORIENTATION_GUIDANCE = "Weave the preference into cohesive orientation prose about posture, voice, the reader relationship, and priorities when goals collide. Preserve existing headings, priority order, and examples, keeping the guide clear and unhurried rather than over-compressing nuance. Fold overlapping guidance into the relevant paragraph. Avoid appending a titled rule bullet. For a new guide, use a heading and two to three short paragraphs. Omit Unicode em dashes.";
 
 export async function integrateOrientationPreference(params: {
   repoRoot: string;

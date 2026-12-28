@@ -16,6 +16,7 @@ import {
   scanDocument,
   verifyDocument,
 } from "./engine/revise.js";
+import { formatGuideDoctorReport, runGuideDoctor } from "./roles/guide-doctor.js";
 import { bootstrapWorkspace } from "./roles/bootstrap.js";
 import { parseReaderModeFlags } from "./tui/reader-mode.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
@@ -46,7 +47,7 @@ function parseArgs(argv: string[]): {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (key !== "json" && key !== "help" && key !== "via-pi" && key !== "flow" && key !== "viewport" && next && !next.startsWith("--")) {
+        if (key !== "llm" && key !== "json" && key !== "help" && key !== "via-pi" && key !== "flow" && key !== "viewport" && next && !next.startsWith("--")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -87,6 +88,7 @@ Usage:
   proser bootstrap [--dry-run] [--overwrite] [--provider <id>] [--model <id>]
   proser init [doc] [--surface <surface>] [--plan <path>] [--research-mode host|local|auto] [--provider <id>] [--model <id>]
   proser compare [path] [--flow|--viewport]
+  proser doctor [--llm] [--provider <id>] [--model <id>] [--json]
   proser status [doc]
   proser scan <doc>
   proser lint <doc> [--provider <id>] [--model <id>]
@@ -99,6 +101,9 @@ Usage:
   proser pi [doc] [--paseo] [-- <extra pi CLI flags>]
   proser auth status | login <provider> [--type oauth|api_key] | logout <provider>
   proser mcp [--cwd <repo-root>]
+
+Doctor checks repository guides locally by default. Add --llm for an editorial
+audit and proposed changes for approval.
 
 For proser pi, --paseo selects Paseo for both coding and exploration.
 
@@ -272,6 +277,31 @@ async function main(): Promise<void> {
         resolve();
       });
     });
+    return;
+  }
+
+  if (command === "doctor") {
+    const llmFlag = flags.llm;
+    if (typeof llmFlag === "string" && llmFlag !== "true" && llmFlag !== "false") {
+      throw new Error("Usage: proser doctor [--llm[=true|false]] [--provider <id>] [--model <id>] [--json]");
+    }
+    const includeLlmAudit = llmFlag === true || llmFlag === "true";
+    const provider = getStringFlag(flags, "provider");
+    const model = getStringFlag(flags, "model");
+    if (flags.provider !== undefined && !provider?.trim()) throw new Error("--provider requires a provider ID.");
+    if (flags.model !== undefined && !model?.trim()) throw new Error("--model requires a model ID.");
+    const config = await loadConfig(repoRoot);
+    if (provider || model) {
+      config.roles.tasteObserver = {
+        ...config.roles.tasteObserver,
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+      };
+    }
+    const result = await runGuideDoctor({
+      repoRoot, config, includeLlmAudit, llm: includeLlmAudit ? new PiAiClient() : undefined,
+    });
+    console.log(flags.json ? JSON.stringify(result, null, 2) : formatGuideDoctorReport(result));
     return;
   }
 
