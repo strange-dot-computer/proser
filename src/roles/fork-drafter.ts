@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { AssistantMessage, ClassifierQuestion, Context } from "@earendil-works/pi-ai";
 import type { PiClassifierResultLike } from "../pi/intent-guard.js";
-import { extractSectionContext, extractSpanContext, extractBlockContext, spliceBlock, isLeadSection, spliceSection, spliceSpan } from "../markdown/sections.js";
+import { markdownBodyLines, extractSectionContext, extractSpanContext, extractBlockContext, spliceBlock, isLeadSection, spliceSection, spliceSpan } from "../markdown/sections.js";
 import type { DocConfig, LlmMessage, LlmResponse, ProserConfig, WriterLifecycleMode } from "../types.js";
 import { createDefaultConfig, resolveLayeredGuides } from "../workspace/config.js";
 import { createSimpleDiff, readTextIfExists } from "../workspace/fs.js";
@@ -48,6 +48,16 @@ type ForkTransport = {
 
 export type ForkDraftMode = "default" | "faithful" | "challenge";
 
+function readPrefixGuides(systemText: string): Map<string, string> {
+  const lines = systemText.split("\n");
+  const boundaries = [...markdownBodyLines(systemText)].filter(({ text, fenced }) => !fenced &&
+    /^(?:## (?:Product context|Style and voice|Editorial planning|Editorial guidance)\s*$|Optional editorial brief \()/u.test(text));
+  return new Map(boundaries.map(({ text, line }, index) => [
+    text.trimEnd(),
+    lines.slice(line, (boundaries[index + 1]?.line ?? lines.length + 1) - 1).join("\n").trim(),
+  ]));
+}
+
 export async function runForkDrafter(params: ForkTransport & {
   repoRoot: string;
   config?: ProserConfig;
@@ -75,16 +85,23 @@ export async function runForkDrafter(params: ForkTransport & {
   const current = params.targetBlock || params.targetSpan || params.targetSection ? await readTextIfExists(path.resolve(params.repoRoot, params.docConfig.target)) ?? "" : "";
   const spanContext = params.targetBlock ? extractBlockContext(current, params.targetBlock) : params.targetSpan ? extractSpanContext(current, params.targetSpan) : undefined;
   const sectionContext = params.targetSection ? extractSectionContext(current, params.targetSection) : undefined;
+  const head = "prefix" in params ? params.prefix.messages[0] : undefined;
+  const systemText = head?.role === "system"
+    ? typeof head.content === "string" ? head.content : head.content.map((block) => block.text).join("\n")
+    : "";
+  const prefixGuides = readPrefixGuides(systemText);
+  const taste = guides.taste?.trim() !== prefixGuides.get("## Style and voice") ? guides.taste : undefined;
+  const product = guides.product?.trim() !== prefixGuides.get("## Product context") ? guides.product : undefined;
   const content = [
     `Editorial handoff for Writer pass: treat the conversation above as settled background and execute the editorial direction below for ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Output only the finished Markdown document with no meta-commentary or tool calls.`,
     modeGuidance,
     ...(spanContext ? ["Frozen preceding context:", spanContext.before, "Target passage:", spanContext.target, "Frozen following context:", spanContext.after, "Output only the replacement passage."] : []),
     ...(sectionContext ? ["Frozen preceding context:", sectionContext.before, "Current document:", current, "Frozen following context:", sectionContext.after, "Output only the replacement section."] : []),
-    `## Editorial direction\n${params.direction.trim()}`,
     ...(guides.surface ? [`## Document type (${params.docConfig.surface})\n${guides.surface}`] : []),
     ...(guides.writer ? [`## Writing guidance\n${guides.writer}`] : []),
-    ...(guides.taste ? [`## Style and voice\n${guides.taste}`] : []),
-    ...(guides.product ? [`## Product context\n${guides.product}`] : []),
+    ...(taste ? [`## Style and voice\n${taste}`] : []),
+    ...(product ? [`## Product context\n${product}`] : []),
+    `## Editorial direction\n${params.direction.trim()}`,
   ].filter(Boolean).join("\n\n");
   let text: string;
   if ("prefix" in params) {

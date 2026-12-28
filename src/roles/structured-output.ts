@@ -299,6 +299,14 @@ export const SUBMIT_ALIGNMENT_TOOL: LlmToolDefinition = {
               enum: ["add", "refine", "reinforce", "note", "drop"],
             },
             explicit: { type: "boolean", description: "True for a direct, reusable author directive on add or refine." },
+            sourceContent: {
+              type: "string",
+              description: "Optional complete source guide with the moved preference removed, for an explicit refine that moves a woven preference out of taste or a surface guide.",
+            },
+            integratedContent: {
+              type: "string",
+              description: "Optional full woven Markdown guide for an explicit add or refine targeting taste or surface.",
+            },
             target: {
               type: "string",
               enum: ["taste", "writer", "review", "product", "surface"],

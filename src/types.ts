@@ -537,9 +537,10 @@ export type ShadowRubricMutation =
   | {
       kind: "add";
       explicit?: boolean;
+      integratedContent?: string;
       entry: Omit<ShadowRubricEntry, "status" | "evidenceCount" | "confidence" | "updatedAt" | "notes">;
     }
-  | { kind: "refine"; id: string; rule: string; title?: string; target?: RepoGuidePromotionTarget; surfaces?: string[]; explicit?: boolean }
+  | { kind: "refine"; id: string; rule: string; title?: string; target?: RepoGuidePromotionTarget; surfaces?: string[]; explicit?: boolean; integratedContent?: string; sourceContent?: string }
   | { kind: "reinforce"; id: string }
   | { kind: "note"; id: string; note: string }
   | { kind: "drop"; id: string; reason?: string };

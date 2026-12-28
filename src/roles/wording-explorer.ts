@@ -327,6 +327,7 @@ function buildReviewerSystemPrompt(
   const sections = [
     `You are a sharp technical editor blindly evaluating candidate wording options for a "${surface}" passage.`,
     "Score strictly on four 1-to-5 integer pillars: `altitude` (reader calibration and directness), `voice_anti_slop` (natural peer voice without hype, slogans, or synthetic antithesis), `grounding` (concrete mechanism and factual fidelity), and `concision` (tight signal-to-noise ratio).",
+    "Lower altitude and concision scores when a clause crams in secondary capabilities at the expense of focus or breathing room. Score grounding on claims the wording makes and facts the brief requires. Deliberate omissions that suit the reader or honor the editorial direction carry no grounding penalty.",
     "Do not reward length or defensive caveats. Omit Unicode em dashes everywhere.",
   ];
   if (guides.product) sections.push(`## Product context\n${guides.product}`);
@@ -430,31 +431,29 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
   const writerRole = resolveRoleConfig(params.config, "writer");
   const criticRole = resolveRoleConfig(params.config, "critic");
 
-  const generatorUserBlocks = [...sharedContextBlocks];
-  if (editorialProposals.length > 0) {
-    generatorUserBlocks.push(
-      "Existing draft clues (do not paraphrase; generate genuinely different angles):\n" +
-        editorialProposals.map((p, idx) => `${idx + 1}. ${p.text}`).join("\n"),
-    );
-  }
+  const incumbentClues = editorialProposals.length
+    ? "Existing draft clues (do not paraphrase; generate genuinely different angles):\n" +
+      editorialProposals.map((proposal, index) => `${index + 1}. ${proposal.text}`).join("\n")
+    : undefined;
 
-  const generated = await Promise.all(Array.from({ length: count }, (_, index) => completeWithTerminalTool<RawGeneratedOptionsResponse>({
-    llm: params.llm,
-    tool: SUBMIT_WORDING_OPTIONS_TOOL,
-    request: {
-      role: "writer",
-      provider: writerRole.provider,
-      model: writerRole.model,
-      reasoning: writerRole.reasoning,
-      systemPrompt: buildGeneratorSystemPrompt(
-        resolvedSurface,
-        guides,
-        1,
-        editorialProposals.length > 0,
-      ),
-      messages: [{ role: "user", content: [...generatorUserBlocks, index === 0 ? "Challenge incumbent wording against taste and reader altitude." : (params.angles?.[index - 1] ?? "Develop an independent framing.")].join("\n\n") }],
-    },
-  })));
+  const generated = await Promise.all(Array.from({ length: count }, (_, index) => {
+    const clues = index === 0 ? incumbentClues : undefined;
+    const angle = index === 0
+      ? "Challenge incumbent wording against taste and reader altitude."
+      : (params.angles?.[index - 1] ?? "Develop an independent framing.");
+    return completeWithTerminalTool<RawGeneratedOptionsResponse>({
+      llm: params.llm,
+      tool: SUBMIT_WORDING_OPTIONS_TOOL,
+      request: {
+        role: "writer",
+        provider: writerRole.provider,
+        model: writerRole.model,
+        reasoning: writerRole.reasoning,
+        systemPrompt: buildGeneratorSystemPrompt(resolvedSurface, guides, 1, Boolean(clues)),
+        messages: [{ role: "user", content: [...sharedContextBlocks, ...(clues ? [clues] : []), angle].join("\n\n") }],
+      },
+    });
+  }));
 
   const coldChallengers: CandidateOption[] = [];
   for (const rawOption of generated.flatMap((result) => (result.options ?? []).slice(0, 1))) {

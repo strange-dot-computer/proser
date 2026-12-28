@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { draftsCollapsed, runForkDrafter } from "../src/roles/fork-drafter.js";
 import { classifyDraftSlop } from "../src/roles/critic.js";
+import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import { createDefaultConfig, resolveLayeredGuides } from "../src/workspace/config.js";
 import type { LlmMessage } from "../src/types.js";
 
 describe("drafting classifier fallbacks", () => {
@@ -83,7 +85,47 @@ describe("runForkDrafter handoff and fresh guide tail", () => {
     expect(tail).toContain("WRITER_FRESH_TOKEN");
     expect(tail).toContain("SURFACE_FRESH_TOKEN");
     expect(tail).toContain("PRODUCT_FRESH_TOKEN");
+    expect(tail).toMatch(/## Editorial direction\nTighten the opening to two sentences\.$/);
     expect(tail).not.toContain("REVIEW_ONLY_TOKEN");
     expect(tail).not.toContain("\u2014");
+  });
+
+  it.each(["taste", "product"] as const)("omits unchanged %s and refreshes the guide with a deleted paragraph", async (unchanged) => {
+    const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-fork-prefix-"));
+    tempDirs.push(repoRoot);
+    const guideRoot = path.join(repoRoot, ".proser");
+    await mkdir(path.join(guideRoot, "surfaces"), { recursive: true });
+    const guides = { taste: "# Taste\n\nUse a peer voice.", product: "# Product\n\nCompiles rules to SQL." };
+    await writeFile(path.join(guideRoot, "TASTE.md"), guides.taste);
+    await writeFile(path.join(guideRoot, "PRODUCT.md"), guides.product);
+    await writeFile(path.join(guideRoot, "WRITER.md"), "Lead with payoff.");
+    await writeFile(path.join(guideRoot, "surfaces/readme.md"), "Show proof early.");
+    const config = createDefaultConfig();
+    const layered = await resolveLayeredGuides(repoRoot, config, "readme");
+    const changed = unchanged === "taste" ? "product" : "taste";
+    const older = { ...layered, [changed]: layered[changed] + "\n\nThis paragraph was removed." };
+    const prefix: Context = {
+      messages: [{
+        role: "system",
+        content: `## Product context\n${older.product}\n\n## Style and voice\n${older.taste}\n\n## Editorial planning\nPlan within scope.`,
+        timestamp: 0,
+      }],
+    };
+    let tail: unknown;
+    await runForkDrafter({
+      repoRoot,
+      docConfig: { target: "README.md", surface: "readme" },
+      config,
+      direction: "Open with a runnable example.",
+      prefix,
+      async complete(context) {
+        tail = context.messages.at(-1)?.content;
+        return { content: [{ type: "text", text: "# Demo\n\nAn example." }], stopReason: "stop" } as AssistantMessage;
+      },
+    });
+    expect(tail).not.toContain(guides[unchanged]);
+    expect(tail).toContain(guides[changed]);
+    expect(tail).toContain("Lead with payoff.");
+    expect(tail).toContain("Show proof early.");
   });
 });

@@ -60,6 +60,7 @@ import {
   consultCoach,
   filterShadowRubricForReviewer,
   generalizeRuleForPromotion,
+  integrateOrientationPreference,
   observeManualIdeDiff,
   observeUserCritique,
 } from "../roles/taste-observer.js";
@@ -3731,14 +3732,13 @@ export function registerProserPiExtension(
         return targetEntry;
       };
 
-      if (action === "preview_promote" || action === "promote") {
+      const promote = async (): Promise<PiToolResult> => {
         const entries = await loadShadowRubric(repoRoot);
         const targetEntry = checkPromotion(entries.find((entry) => entry.id === id));
         if ("content" in targetEntry) return targetEntry;
 
-        const promoteTarget = typeof params.target === "string" && params.target.trim()
-          ? params.target.trim().toLowerCase()
-          : (targetEntry.target ?? "taste");
+        const explicitTarget = typeof params.target === "string" ? params.target.trim().toLowerCase() : "";
+        const promoteTarget = explicitTarget || targetEntry.target || "taste";
         const overrideTitle = typeof params.override_title === "string" && params.override_title.trim()
           ? params.override_title.trim()
           : undefined;
@@ -3779,10 +3779,32 @@ export function registerProserPiExtension(
           };
         }
 
+        const promoteAsExemplar = promoteTarget === "exemplar";
+        const promoteAsSurface = promoteTarget === "surface";
+        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
+        const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
+        const resolveSurface = (entry: ShadowRubricEntry) =>
+          (explicitSurface || entry.surfaces?.[0] || focusedSurface || "guide").trim();
+        const surface = resolveSurface(targetEntry);
+
+        if ((promoteAsExemplar || promoteAsSurface) && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
+          return {
+            content: [{ type: "text", text: `Invalid ${promoteAsSurface ? "surface guide" : "exemplar surface"} name: "${surface}".` }],
+            details: { error: "invalid_surface", surface },
+          };
+        }
+
+        const entry = { title: finalTitle, rule: finalRule, ...(promoteAsSurface ? { surface } : {}) };
+        const integration = promoteTarget === "taste" || promoteTarget === "surface"
+          ? await integrateOrientationPreference({ repoRoot, config, llm: getLlm(ctx), target: promoteTarget, entry })
+          : undefined;
+
         return withShadowRubricUpdate(repoRoot, async (entries, save) => {
           const current = checkPromotion(entries.find((entry) => entry.id === id));
           if ("content" in current) return current;
-          if (current.title !== targetEntry.title || current.rule !== targetEntry.rule) {
+          if (current.title !== targetEntry.title || current.rule !== targetEntry.rule ||
+            (!explicitTarget && (current.target ?? "taste") !== promoteTarget) ||
+            ((promoteAsSurface || promoteAsExemplar) && resolveSurface(current) !== surface)) {
             return {
               content: [{ type: "text", text: `Preference "${id}" changed during promotion. Retry with the current wording.` }],
               details: { error: "preference_changed", id },
@@ -3821,19 +3843,6 @@ export function registerProserPiExtension(
             }, 5_000);
           }
 
-          const promoteAsExemplar = promoteTarget === "exemplar";
-          const promoteAsSurface = promoteTarget === "surface";
-          const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
-          const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
-          const surface = (explicitSurface || current.surfaces?.[0] || focusedSurface || "guide").trim();
-
-          if ((promoteAsExemplar || promoteAsSurface) && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
-            return {
-              content: [{ type: "text", text: `Invalid ${promoteAsSurface ? "surface guide" : "exemplar surface"} name: "${surface}".` }],
-              details: { error: "invalid_surface", surface },
-            };
-          }
-
           let writeResult;
           const repoGuideTarget: RepoGuidePromotionTarget | null =
             promoteTarget === "surface" ||
@@ -3850,12 +3859,8 @@ export function registerProserPiExtension(
             const content = appendGuideBlock(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
             writeResult = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
           } else {
-            writeResult = await writeRepoGuideRule(
-              repoRoot,
-              config,
-              repoGuideTarget ?? "taste",
-              { title: finalTitle, rule: finalRule, ...(promoteAsSurface ? { surface } : {}) },
-            );
+            const target = repoGuideTarget ?? "taste";
+            writeResult = await writeRepoGuideRule(repoRoot, config, target, entry, undefined, integration);
           }
           if (!writeResult.ok) {
             return {
@@ -3886,6 +3891,15 @@ export function registerProserPiExtension(
               },
             ],
             details: { status: "promoted", id: targetEntry.id, target: promoteTarget, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
+          };
+        });
+      };
+      if (action === "preview_promote" || action === "promote") {
+        return promote().catch((error: unknown): PiToolResult => {
+          const reason = error instanceof Error ? error.message : String(error);
+          return {
+            content: [{ type: "text", text: `Could not promote preference "${id}". ${reason}` }],
+            details: { error: "promotion_failed", id, reason },
           };
         });
       }
