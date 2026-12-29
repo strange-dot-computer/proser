@@ -40,8 +40,7 @@ export function createDraftClassifier(
   const explicit = configured?.provider && configured.model
     ? { provider: configured.provider, id: configured.model }
     : undefined;
-  const desired = explicit ?? { provider: "opencode", id: "jev-1.14" };
-  const preferred = registry.findOfType?.("classifier", desired.provider, desired.id);
+  const preferred = explicit && registry.findOfType?.("classifier", explicit.provider, explicit.id);
   let available: Promise<readonly PiClassifierModelLike[]> | undefined;
   return async (state, questions) => {
     try {
@@ -49,8 +48,9 @@ export function createDraftClassifier(
       if (!selected) {
         available ??= registry.getAvailableOfType?.("classifier");
         const models = await available;
-        selected = models?.find((candidate) => candidate.provider === desired.provider && candidate.id === desired.id)
-          ?? (explicit ? undefined : models?.[0]);
+        selected = explicit
+          ? models?.find(candidate => candidate.provider === explicit.provider && candidate.id === explicit.id)
+          : models?.[0];
       }
       if (!selected) return undefined;
       const result = await classify(selected, { state, questions }, { signal });

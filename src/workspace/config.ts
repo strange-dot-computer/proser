@@ -15,7 +15,7 @@ import type {
   ResolvedRoleModelConfig,
   RoleName,
 } from "../types.js";
-import { ensureProserStateDir, readTextIfExists, withDocLock, writeFileAtomic } from "./fs.js";
+import { ensureProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "./fs.js";
 
 export const DEFAULT_ROLE_REASONING: Record<RoleName, ReasoningEffort> = {
   lintScanner: "low",
@@ -213,6 +213,7 @@ function mergeConfigs(base: ProserConfig, override: Partial<ProserConfig>): Pros
     ...(researchMode ? { researchMode } : {}),
     ...(mergedSubagents ? { subagents: mergedSubagents } : {}),
     ...(mergedIntentGuard ? { intentGuard: mergedIntentGuard } : {}),
+    exemplars: { ...base.exemplars, ...override.exemplars },
     ...(mergedReview ? { review: mergedReview } : {}),
     ...(mergedWriter ? { writer: mergedWriter } : {}),
     ...(mergedGuides ? { guides: mergedGuides } : {}),
@@ -587,6 +588,20 @@ export function resolveRoleConfig(
   };
 }
 
+export function documentBaselineSlug(
+  preferred: string,
+  target: string,
+  docs: Record<string, { target: string }>,
+): string {
+  const owned = Object.entries(docs).find(([, doc]) => doc.target === target)?.[0];
+  if (owned) return owned;
+  if (!Object.hasOwn(docs, preferred)) return preferred;
+  const base = preferred + "-" + sha256(target).slice(0, 16);
+  let candidate = base;
+  for (let index = 2; Object.hasOwn(docs, candidate); index++) candidate = base + "-" + index;
+  return candidate;
+}
+
 export function resolveDocEntry(
   config: ProserConfig,
   docKeyOrPath: string,
@@ -602,10 +617,7 @@ export function resolveDocEntry(
     }
   }
 
-  const slug = slugifyDoc(normalized);
-  if (config.docs[slug]) {
-    return { slug, entry: config.docs[slug] };
-  }
+  const slug = documentBaselineSlug(slugifyDoc(normalized), normalized, config.docs);
 
   return {
     slug,
@@ -665,13 +677,25 @@ export async function initWorkspace(
 export function resolveCrossFamilyRoleConfig(
   config: ProserConfig,
   role: "writer" | "critic" | "lintScanner" | "lintModerator",
-  _avoidProvider: string | readonly string[] | undefined,
+  avoidProvider: string | readonly string[] | undefined,
   availablePiModels: readonly { provider: string; id: string }[],
   surface?: DocSurface,
+  preferCrossFamily = false,
 ): ResolvedRoleModelConfig {
   const pinned = config.roles[role];
+  const pinnedReviewer = (role === "lintScanner" || role === "lintModerator") ? config.roles.critic : undefined;
+  const avoided = [avoidProvider].flat();
+  const alternate = preferCrossFamily && !pinned?.provider && !pinned?.model &&
+    !pinnedReviewer?.provider && !pinnedReviewer?.model
+    ? availablePiModels.find(model => !avoided.includes(model.provider))
+    : undefined;
+  if (alternate) return {
+    provider: alternate.provider,
+    model: alternate.id,
+    reasoning: pinned?.reasoning ?? DEFAULT_ROLE_REASONING[role],
+  };
   const fallback = !pinned?.provider && !pinned?.model && (!config.defaults.provider || !config.defaults.model)
-    ? availablePiModels[0]
+    ? (availablePiModels.find(model => ![avoidProvider].flat().includes(model.provider)) ?? availablePiModels[0])
     : undefined;
   const resolved = resolveRoleConfig(config, role, fallback && {
     provider: fallback.provider,

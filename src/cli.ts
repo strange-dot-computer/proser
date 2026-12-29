@@ -17,6 +17,7 @@ import {
   verifyDocument,
 } from "./engine/revise.js";
 import { formatGuideDoctorReport, runGuideDoctor } from "./roles/guide-doctor.js";
+import { reviewAndFixDocument } from "./roles/review-and-fix.js";
 import { bootstrapWorkspace } from "./roles/bootstrap.js";
 import { parseReaderModeFlags } from "./tui/reader-mode.js";
 import { PiAiClient } from "./llm/pi-ai-client.js";
@@ -29,7 +30,7 @@ import type {
   WriterLifecycleMode,
 } from "./types.js";
 import { ensureProserStateDir } from "./workspace/fs.js";
-import { initWorkspace, loadConfig } from "./workspace/config.js";
+import { applyModelOverride, initWorkspace, loadConfig, resolveDocEntry } from "./workspace/config.js";
 
 function parseArgs(argv: string[]): {
   positionals: string[];
@@ -47,7 +48,7 @@ function parseArgs(argv: string[]): {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (key !== "llm" && key !== "json" && key !== "help" && key !== "via-pi" && key !== "flow" && key !== "viewport" && next && !next.startsWith("--")) {
+        if (key !== "fix" && key !== "llm" && key !== "json" && key !== "help" && key !== "via-pi" && key !== "flow" && key !== "viewport" && next && !next.startsWith("--")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -91,7 +92,7 @@ Usage:
   proser doctor [--llm] [--provider <id>] [--model <id>] [--json]
   proser status [doc]
   proser scan <doc>
-  proser lint <doc> [--provider <id>] [--model <id>]
+  proser lint <doc> [--fix] [--provider <id>] [--model <id>]
   proser plan <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--research-mode host|local|auto] [--init-mode adopt|fresh] [--provider <id>] [--model <id>]
   proser compile <doc> [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--steer "<note>"] [--facts "<background>"] [--provider <id>] [--model <id>]
   proser revise <doc> --feedback "<verbatim user text>" [--facts "<optional>"] [--continue|--fresh|--clean-slate] [--section "<H2 heading>"] [--research-mode host|local|auto] [--verify] [--cold-read] [--auto-repair] [--provider <id>] [--model <id>]
@@ -142,7 +143,7 @@ async function handleAuth(
       console.log(JSON.stringify(configured, null, 2));
     } else if (configured.length === 0) {
       console.log(
-        "No configured providers found. Run `proser auth login openai-codex` or set a provider API key env var.",
+        "No configured providers found. Run `proser auth login <provider>` or set a provider API key env var.",
       );
     } else {
       for (const item of configured) {
@@ -246,7 +247,7 @@ async function main(): Promise<void> {
     const extraPiArgs = sepIdx !== -1 ? rawArgs.slice(sepIdx + 1) : [];
     const targetDoc = piPositionals[1];
     const thisDir = path.dirname(fileURLToPath(import.meta.url));
-    const extPath = path.join(thisDir, "pi", "extension.js");
+    const extPath = path.join(thisDir, "pi", "native-extension.js");
     const sessionDir = path.join(await ensureProserStateDir(repoRoot), "pi-sessions");
     const piArgs = [
       "--tools",
@@ -479,7 +480,13 @@ async function main(): Promise<void> {
   if (command === "lint") {
     const doc = positionals[1];
     if (!doc) throw new Error("Usage: proser lint <doc>");
-    console.log(JSON.stringify(await lintDocument({ repoRoot, doc, provider, model, llm }), null, 2));
+    if (flags.fix) {
+      const config = applyModelOverride(await loadConfig(repoRoot), { provider, model });
+      const { slug, entry } = resolveDocEntry(config, doc);
+      console.log(JSON.stringify(await reviewAndFixDocument({ repoRoot, slug, docConfig: entry, config, llm }), null, 2));
+    } else {
+      console.log(JSON.stringify(await lintDocument({ repoRoot, doc, provider, model, llm }), null, 2));
+    }
     return;
   }
 

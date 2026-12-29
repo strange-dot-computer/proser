@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { reviewAndFixDocument } from "../src/roles/review-and-fix.js";
 import { runLintPipeline } from "../src/roles/lint-pipeline.js";
 import { createDefaultConfig, resolveRoleConfig } from "../src/workspace/config.js";
 import type { CompiledReviewRule, LlmRequest, LlmResponse } from "../src/types.js";
@@ -11,7 +12,7 @@ afterEach(async () => {
   await Promise.all(repos.splice(0).map(repo => rm(repo, { recursive: true, force: true })));
 });
 const response = (value: unknown): LlmResponse => ({ text: JSON.stringify(value), toolCalls: [], stopReason: "stop" });
-const focused = (id: string): CompiledReviewRule => ({ id, rule: "Check " + id, kind: "focused_scan" });
+const focused = (id: string): CompiledReviewRule => ({ id, rule: "Check wording", kind: "focused_scan" });
 const finding = (quote: string) => ({ quote, detail: "Check wording", suggestion: "Original fix" });
 async function fixture(complete: (request: LlmRequest) => Promise<LlmResponse>, draft = "# Demo\n\nOne phrase. Two phrases. Three phrases.") {
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "proser-lint-"));
@@ -26,8 +27,162 @@ async function fixture(complete: (request: LlmRequest) => Promise<LlmResponse>, 
 }
 
 describe("lint pipeline", () => {
+
+  function fixerModel(rule: string, findings: Array<{ quote: string; rule?: string; codeComment?: boolean }>,
+    replacements: Array<{ index: number; replacement: string }>) {
+    return async (request: LlmRequest) => {
+      const content = String(request.messages[0].content);
+      switch (request.tools?.[0]?.name) {
+        case "submit_compiled_review": return response({ rules: [{ id: "voice", rule, kind: "focused_scan" }] });
+        case "submit_lint_scan": return response({ findings: findings.filter(item => content.split("\n\nRules:")[0].includes(item.quote))
+          .map(item => ({ ...finding(item.quote), rule: "voice", ...item })) });
+        case "submit_lint_moderation": {
+          const candidates: { id: string }[] = JSON.parse(content.split("Candidates:\n")[1]);
+          return response({ verdicts: candidates.map(({ id }) => ({ id, verdict: "keep_blocking" })) });
+        }
+        default: return response({ edits: replacements });
+      }
+    };
+  }
+
+  it("protects dictated text inside a finding without treating standalone punctuation as dictated", async () => {
+    const dash = "\u2014";
+    const dictated = "Keep the exact phrase in context.";
+    const initial = "# Demo\n\n" + dictated + "\n\nThis applies" + dash + "even here.\n";
+    const params = await fixture(fixerModel("Check wording.", [{ quote: dictated }], []), initial);
+    await writeFile(params.guide, "Check wording.");
+    params.config.lint = { forbidEmDash: true };
+    const result = await reviewAndFixDocument({ ...params, slug: "readme",
+      userPrompt: 'Preserve "the exact phrase"' + dash + "other wording can change." });
+    expect(result.advisory).toMatchObject([{ quote: dictated }]);
+    expect(result.fixed).toMatchObject([{ rule: "em-dash", quote: dash }]);
+    expect(await readFile(path.join(params.repoRoot, "README.md"), "utf8")).toBe(initial.replace(dash, ","));
+  });
+
+  it.each([
+    {
+      name: "a replacement swallowing a section heading",
+      initial: "# Demo\n\nProse to fix.\n## Keep this section\nBody to keep.\n",
+      quotes: [{ quote: "Prose to fix.\n## Keep this section\nBody to keep." }],
+      replacements: [{ index: 0, replacement: "Rewritten.\n## Substitute section\nDifferent body." }],
+    },
+    {
+      name: "a regression masked by a lower overall finding count",
+      initial: "# Demo\n\nFirst defect.\n\nSecond defect.\n\nThird defect.\n",
+      quotes: ["First defect.", "Second defect.", "Third defect.", "New defect."].map(quote => ({ quote })),
+      replacements: [
+        { index: 0, replacement: "New defect." },
+        { index: 1, replacement: "Second fix." },
+        { index: 2, replacement: "Third fix." },
+      ],
+    },
+    {
+      name: "a target still blocking after other edits improve",
+      initial: "# Demo\n\nFirst defect.\n\nSecond defect.\n",
+      quotes: ["First defect.", "Second defect."].map(quote => ({ quote })),
+      replacements: [{ index: 0, replacement: "Still has First defect." }, { index: 1, replacement: "Second fix." }],
+    },
+  ])("rejects $name", async ({ initial, quotes, replacements }) => {
+    const params = await fixture(fixerModel("Check wording.", quotes, replacements), initial);
+    await writeFile(params.guide, "Check wording.");
+    expect((await reviewAndFixDocument({ ...params, slug: "readme" })).fixed).toEqual([]);
+    expect(await readFile(path.join(params.repoRoot, "README.md"), "utf8")).toBe(initial);
+  });
+
+  it.each([
+    ["Review code comments for wording.", "python", "# Foggy phrase.", true],
+    ["Skip code comments while reviewing wording.", "python", "# Foggy phrase.", false],
+    ["Review normal prose for wording.", "python", "# Foggy phrase.", false],
+    ["Review code comments for wording.", "", "# Foggy phrase.", false],
+    ["Review code comments for wording.", "javascript", "# Foggy phrase.", false],
+    ["Review code comments for wording.", "python", 'value = """\n# Foggy phrase.\n"""', false],
+  ] as const)("uses rule and fence syntax to protect code (%s / %s / %s)", async (rule, language, code, allowed) => {
+    const initial = "# Demo\n\n" + "```" + language + "\n" + code + "\n```\n";
+    const params = await fixture(fixerModel(rule, [{ quote: "Foggy phrase.", codeComment: true }],
+      [{ index: 0, replacement: "Clear comment." }]), initial);
+    await writeFile(params.guide, rule);
+    const result = await reviewAndFixDocument({ ...params, slug: "readme" });
+    expect(result.fixed).toHaveLength(allowed ? 1 : 0);
+    expect(await readFile(path.join(params.repoRoot, "README.md"), "utf8"))
+      .toBe(allowed ? initial.replace("Foggy phrase.", "Clear comment.") : initial);
+  });
+
+  it("falls back when the compiler preserves triggers but drops their heading scope", async () => {
+    const params = await fixture(async request => {
+      if (request.tools?.[0].name === "submit_compiled_review") {
+        return response({ rules: [{ ...focused("voice"), rule: 'Flag "This is ready" when it introduces a section.' }] });
+      }
+      expect(request.messages[0].content).toContain("## Only in tutorials");
+      expect(request.messages[0].content).toContain('This is ready');
+      return response({ findings: [] });
+    });
+    await writeFile(params.guide, '## Only in tutorials\n\n- Flag "This is ready" when it introduces a section.');
+    const result = await runLintPipeline(params);
+    expect(result.warnings).toEqual([expect.stringContaining("Compiler omitted")]);
+    expect(params.llm.complete).toHaveBeenCalledTimes(2);
+  });
+  it("retains literal triggers when compilation drops them", async () => {
+    const params = await fixture(async request => {
+      if (request.tools?.[0].name === "submit_compiled_review") {
+        return response({ rules: [{ ...focused("voice"), rule: "Check distal demonstratives in prose transitions." }] });
+      }
+      expect(request.messages[0]).toMatchObject({ content: expect.stringContaining("That gives you a payoff") });
+      return response({ findings: [] });
+    });
+    await writeFile(params.guide, '- Check distal demonstratives like "That gives you a payoff".');
+    expect((await runLintPipeline(params)).warnings).toContainEqual(expect.stringContaining("Review rule compilation"));
+  });
+
+  it("keeps only findings attributable to the supplied review rules in automatic review", async () => {
+    const params = await fixture(async request => {
+      if (request.tools?.[0].name === "submit_compiled_review") return response({ rules: [focused("voice")] });
+      if (request.role === "lintScanner") {
+        return response({ findings: [
+          { ...finding("One phrase."), rule: "voice" },
+          { ...finding("Two phrases."), rule: "invented-rule" },
+        ] });
+      }
+      return response({ verdicts: [{ id: "1", verdict: "keep_blocking" }, { id: "2", verdict: "keep_blocking" }] });
+    });
+    expect((await runLintPipeline({ ...params, explicitRulesOnly: true })).findings).toMatchObject([
+      { quote: "One phrase.", rule: "voice", severity: "blocking" },
+    ]);
+  });
+
+  it("preserves an IDE edit during the Fixer pass and queues the human revision", async () => {
+    const initial = "# Demo\n\nFoggy claim.\n\nOptional detail.\n";
+    const external = initial.replace("Optional detail.", "A human revised the detail.");
+    const params = await fixture(async request => {
+      if (request.tools?.[0].name === "submit_compiled_review") return response({ rules: [focused("voice")] });
+      const content = String(request.messages[0].content);
+      if (request.role === "lintScanner") {
+        return response({ findings: [
+          ...(content.includes("Foggy claim.") ? [{ ...finding("Foggy claim."), rule: "voice" }] : []),
+          ...(content.includes("Optional detail.") ? [{ ...finding("Optional detail."), rule: "voice" }] : []),
+        ] });
+      }
+      if (request.role === "lintModerator") {
+        const candidates = JSON.parse(content.split("Candidates:\n")[1]) as { id: string; quote: string }[];
+        return response({ verdicts: candidates.map(({ id, quote }) => ({
+          id, verdict: quote === "Foggy claim." ? "keep_blocking" : "keep_advisory",
+        })) });
+      }
+      const targets = JSON.parse(content).targets;
+      expect(targets).toMatchObject([{ index: 0, quote: "Foggy claim." }]);
+      await writeFile(path.join(params.repoRoot, "README.md"), external);
+      return response({ edits: [{ index: 0, replacement: "Run the command to generate a report." }] });
+    }, initial);
+    const result = await reviewAndFixDocument({ ...params, slug: "readme" });
+    expect(result.fixed).toEqual([]);
+    expect(result.warnings).toContainEqual(expect.stringContaining("Fixer write skipped"));
+    expect(await readFile(path.join(params.repoRoot, "README.md"), "utf8")).toBe(external);
+    expect(await readFile(path.join(params.repoRoot, ".proser/state/snapshots/readme.last.md"), "utf8")).toBe(external);
+    const pending = JSON.parse(await readFile(path.join(params.repoRoot, ".proser/state/pending-exemplars.json"), "utf8"));
+    expect(pending).toMatchObject([{ source: "human_edit", before: "Optional detail.", after: "A human revised the detail." }]);
+  });
+
   it("caches compiled deterministic checks and invalidates on guide changes", async () => {
-    const params = await fixture(async () => response({ rules: [{ id: "period", rule: "No periods", kind: "deterministic", check: "heading-trailing-period" }] }), "# Demo.");
+    const params = await fixture(async () => response({ rules: [{ id: "period", rule: "No heading periods. Check wording", kind: "deterministic", check: "heading-trailing-period" }] }), "# Demo.");
     expect((await runLintPipeline(params)).deterministic).toMatchObject([{ kind: "heading-trailing-period" }]);
     await runLintPipeline(params);
     expect(params.llm.complete).toHaveBeenCalledTimes(1);
@@ -129,7 +284,7 @@ describe("lint pipeline", () => {
     const params = await fixture(async request => {
       expect(request.tools?.[0].name).toBe("submit_compiled_review");
       expect(JSON.stringify(request.messages)).toContain("Shadow heading rule");
-      return response({ rules: [{ id: "heading", rule: "Shadow heading rule", kind: "deterministic", check: "heading-trailing-period" }] });
+      return response({ rules: [{ id: "heading", rule: String(request.messages[0].content), kind: "deterministic", check: "heading-trailing-period" }] });
     }, "# Demo.");
     await rm(params.guide);
     await runLintPipeline(params);

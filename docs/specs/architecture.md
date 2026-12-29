@@ -6,6 +6,8 @@ This specification defines the architecture, domain boundaries, state model, Wri
 
 Boundaries, authority rules, lifecycle rules, and invariants in this document are binding. Internal package layout, helper modules, and local TypeScript types remain implementation choices.
 
+The [direct authoring specification](./v3-direct-authoring.md) defines interactive Pi behavior and `proser lint --fix`. The managed Curator and Writer lifecycle described here continues to govern headless CLI and MCP revision.
+
 ## 1. Problem and outcome
 
 Writing reader-facing product documentation inside general-purpose coding agents degrades for three structural reasons:
@@ -235,10 +237,10 @@ Pi is the default when no backend or command is configured. Setting `PROSER_ENAB
 ## 7. Core invariants
 
 1. **Clean writing context:** Neither the Curator nor the Writer loads coding-agent system prompts or STE reference compliance rules.
-2. **Curator never mutates target prose:** Only the Writer (and human edits) write `<doc>.md`.
+2. **Headless publication ownership.** The Writer publishes target prose in headless revision. Interactive Editorial writes target Markdown through Pi’s native editing tools.
 3. **Managed Writer rotation:** A Writer session may accept follow-up turns (`continue`) for local polish, but rotates to a fresh session on manual edits, structural/altitude pivots, stacked tonal corrections, or explicit `--fresh` overrides.
 4. **No negative-constraint plan graveyards:** When a plan file is used, reactive history logs (`## Feedback history`, `## Rules to avoid`) are rejected deterministically.
-5. **Non-blocking review by default:** Deterministic lint and optional review passes report findings instead of silently rewriting prose behind the author's back.
+5. **Review visibility.** Headless review reports findings. Interactive native writes return scoped automatic fixes, unresolved blocking findings, and advisory hints in the tool result.
 6. **Host-first research economics:** When driven by a coding agent (`researchMode: "host"`), Proser yields mechanical codebase lookups up to the host instead of duplicating repo exploration on separate API quota.
 7. **Backend agnosticism:** Zero hardcoded provider or model defaults; works across reasoning and non-reasoning models supported by `pi-ai`.
 
@@ -252,8 +254,10 @@ Pi is the default when no backend or command is configured. Setting `PROSER_ENAB
 | Always-on internal Code Researcher + Factual Verifier + silent auto-repair | **Rejected (made opt-in / host-yieldable)** | Duplicates repo context the driving coding agent already has on cheaper subscription quota and mutates prose without author visibility |
 
 
-### Localized document changes
+### Interactive direct authoring
 
-`explore_wording` persists ranked options under `.proser/state/explorations/<slug-or-unanchored>/<id>.json` and returns references of the form `explore:<id>:<rank>`. Editorial applies selected wording and mechanical edits through `patch_doc`, which combines block and exact-span operations under a document lock. Native edit and write are restricted to editorial configuration, guides and briefs. `assemble_draft` recombines candidates from a required run directory.
+Editorial applies prose changes through native `edit` and `write`. Proser reviews the written Markdown before returning the tool result and can apply bounded fixes for deterministic and moderated blocking findings. Edit patch metadata scopes review where available. The reviewer uses the full wording of `REVIEW.md` rules and preserves exact text dictated by the author.
 
-The intent guard fast-passes mechanical block operations and valid explored wording with small seam adjustments. Other inline prose is classified using recent conversation and human review context. Mechanical or user-directed wording passes, while single-option assent and open-ended drafting receive a diversification nudge that allows an intentional repeat. Publication triggers lint and a diff-scoped critic seam review.
+`explore_wording` saves ranked options under `.proser/state/explorations/`. `draft_alternatives` saves candidates under `.proser/state/runs/` for explicit selection or blind comparison with `proser compare`. The document stays as written until Editorial applies a native edit or calls `select_draft`.
+
+Manual edits and accepted comparison picks yield pending before/after pairs. The author approves durable capture into `.proser/exemplars/<surface>.md` or its global counterpart. Editorial receives a contextual selection of these examples each turn. Orientation guides remain author-owned prose.

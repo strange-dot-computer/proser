@@ -1,3 +1,4 @@
+import { readFileSync, renameSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -42,7 +43,12 @@ export async function readTextIfExists(filePath: string): Promise<string | null>
   }
 }
 
-export async function writeFileAtomic(filePath: string, content: string, mode?: number): Promise<void> {
+export async function writeFileAtomic(
+  filePath: string,
+  content: string,
+  mode?: number,
+  expectedHash?: string,
+): Promise<void> {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = path.join(
@@ -50,7 +56,20 @@ export async function writeFileAtomic(filePath: string, content: string, mode?: 
     `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
   );
   await writeFile(tmpPath, content, { encoding: "utf8", mode });
-  await rename(tmpPath, filePath);
+  try {
+    if (expectedHash === undefined) {
+      await rename(tmpPath, filePath);
+    } else {
+      // Check after staging, immediately before replacing the destination.
+      if (sha256(readFileSync(filePath, "utf8")) !== expectedHash) {
+        throw new Error("Document changed on disk during review. Fixer write skipped.");
+      }
+      renameSync(tmpPath, filePath);
+    }
+  } catch (error) {
+    await rm(tmpPath, { force: true });
+    throw error;
+  }
 }
 
 export class DocLockError extends Error {
