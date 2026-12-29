@@ -339,12 +339,14 @@ async function lintTargetMarkdown(
     }
 
     for (const bp of bannedPatterns) {
-      if (bp.regex.test(line)) {
+      const match = bp.regex.exec(line);
+      if (match) {
         issues.push({
           kind: "banned-pattern",
           line: lineNum,
           message: `Matches banned pattern "${bp.raw}".`,
           detail: bp.raw,
+          quote: match[0],
         });
       }
     }

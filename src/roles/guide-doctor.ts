@@ -35,7 +35,7 @@ Look for pitch copy in PRODUCT.md, checklist lock-up or missing priority hierarc
 
 Treat soft word budgets (writer-guide-budget) as advisory context only, never as a cap to hit by compressing prose. Prefer removing duplication, misplaced review checks, or stale rules over shortening clear, nuanced orientation prose or voice examples.
 
-When a concrete consolidation would help, propose a complete Markdown replacement and a short explanation. Use a path relative to .proser/ for a named guide or surfaces/<name>.md. Preserve product facts and distinct editorial priorities, and route atomic checks to REVIEW.md. Keep all proposal fields free of em dashes. The author must approve any changes. Submit the audit with submit_guide_audit.`;
+Keep REVIEW.md read-only in this audit. Preserve its concrete examples, triggers, and exceptions.\n\nWhen a concrete consolidation would help, propose a complete Markdown replacement and a short explanation. Use a path relative to .proser/ for a named guide or surfaces/<name>.md. Preserve product facts and distinct editorial priorities, and route atomic checks to REVIEW.md. Keep all proposal fields free of em dashes. The author must approve any changes. Submit the audit with submit_guide_audit.`;
 
 function parseProposal(value: unknown): GuideAuditProposal | undefined {
   if (!value || typeof value !== "object") return;
@@ -94,7 +94,7 @@ export async function runGuideDoctor(params: {
     const seen = new Set<string>();
     for (const value of Array.isArray(audit.proposals) ? audit.proposals : []) {
       const proposal = parseProposal(value);
-      if (!proposal || seen.has(proposal.file)) continue;
+      if (!proposal || proposal.file === "REVIEW.md" || seen.has(proposal.file)) continue;
       const dest = path.join(repoRoot, ".proser", proposal.file);
       try {
         const info = await lstat(dest).catch((error: NodeJS.ErrnoException) => {

@@ -18,6 +18,8 @@ interface PipelineParams {
   config: ProserConfig;
   llm: LlmClient;
   draft?: string;
+  reviewDraft?: string;
+  explicitRulesOnly?: boolean;
   strategy?: NonNullable<NonNullable<ProserConfig["review"]>["lintStrategy"]>;
 }
 
@@ -51,28 +53,56 @@ async function call<T>(params: PipelineParams, role: "lintScanner" | "lintModera
   });
 }
 
+function reviewChunks(source: string): string[] {
+  const headings: { level: number; text: string }[] = [];
+  const chunks: string[] = [];
+  for (const chunk of source.split(/\r?\n(?=(?: {0,3}#{1,6} |[-*+] |\d+[.)] ))/).map(text => text.trim()).filter(Boolean)) {
+    const heading = /^(#{1,6}) +[^\n]+/.exec(chunk);
+    if (!heading) {
+      chunks.push([...headings.map(item => item.text), chunk].join("\n"));
+      continue;
+    }
+    const level = heading[1].length;
+    while (headings.length && headings.at(-1)!.level >= level) headings.pop();
+    headings.push({ level, text: heading[0] });
+    const body = chunk.slice(heading[0].length).trim();
+    if (body) chunks.push([...headings.map(item => item.text), body].join("\n"));
+  }
+  return chunks;
+}
+
+function preservesReviewText(source: string, rules: CompiledReviewRule[]): boolean {
+  const output = rules.map(rule => rule.rule).join("\n");
+  const literals = source.match(/`+[^`\n]+`+|"[^"\n]+"|“[^”\n]+”|‘[^’\n]+’|(?<!\w)'[^'\n]+'(?!\w)/gu) ?? [];
+  const ruleText = (chunk: string) => chunk.replace(/^\s*(?:[-*+] |\d+[.)] )/gm, "").replace(/\s+/g, " ").trim();
+  return output.trim().length >= source.trim().length * 0.55 &&
+    literals.every(text => rules.some(rule => rule.rule.includes(text))) &&
+    reviewChunks(source).every(chunk => rules.some(rule => ruleText(rule.rule).includes(ruleText(chunk))));
+}
+
 async function compile(params: PipelineParams, warnings: string[]): Promise<{ rules: CompiledReviewRule[]; hash?: string; cached?: boolean }> {
   const guide = await resolveReviewGuide(params.repoRoot, params.config).catch(error => {
     warnings.push(`Review guide: ${String(error)}`);
     return null;
   });
-  const shadow = await loadShadowRubric(params.repoRoot).catch(error => {
+  const shadow = params.explicitRulesOnly ? [] : await loadShadowRubric(params.repoRoot).catch(error => {
     warnings.push(`Review shadow rubric: ${String(error)}`);
     return [];
   });
   const active = shadow.filter(entry => entry.target === "review" && entry.status === "active");
   const source = [guide, renderShadowRubricForReviewer(active)].filter(Boolean).join("\n\n");
   if (!source.trim()) return { rules: [] };
-  const hash = createHash("sha256").update(JSON.stringify(["1", source])).digest("hex");
+  const hash = createHash("sha256").update(JSON.stringify(["4", source])).digest("hex");
   const file = path.join(params.repoRoot, ".proser/state/compiled-review-rules.json");
   try {
     const cached = JSON.parse(await readTextIfExists(file) ?? "null") as CompiledReviewPlan | null;
-    if (cached?.hash === hash && validRules(cached.rules) && cached.rules.length > 0) return { rules: cached.rules, hash, cached: true };
+    if (cached?.hash === hash && validRules(cached.rules) && cached.rules.length > 0 && preservesReviewText(source, cached.rules)) return { rules: cached.rules, hash, cached: true };
   } catch { /* Rebuild disposable cache. */ }
   try {
     const result = await call<{ rules: CompiledReviewRule[] }>(params, "lintScanner", SUBMIT_COMPILED_REVIEW_TOOL,
-      "Classify every review rule. Use deterministic only for supported literal or regex banned patterns, heading punctuation, unformatted heading keywords, repeated adjacent openers, or em dashes. Supply check and relevant patterns, keywords or minRun. Use focused_scan for local phrasing with a coherent lens name; macro_reviewer for holistic editorial judgment.", source);
+      "Copy every rule verbatim into rule, including its active Markdown heading scope, all literal examples, trigger phrases, and exceptions. Classify every review rule. Use deterministic only for supported literal or regex banned patterns, heading punctuation, unformatted heading keywords, repeated adjacent openers, or em dashes. Supply check and relevant patterns, keywords or minRun. Classify rules with heading-scoped applicability or context-dependent exceptions as focused_scan. Use focused_scan for local phrasing with a coherent lens name; macro_reviewer for holistic editorial judgment.", source);
     if (!validRules(result.rules) || !result.rules.length) throw new Error("Invalid compiled review rules");
+    if (!preservesReviewText(source, result.rules)) throw new Error("Compiler omitted or compressed rule text. Using verbatim Markdown rules.");
     try {
       await ensureProserStateDir(params.repoRoot);
       await writeFileAtomic(file, JSON.stringify({ hash, rules: result.rules }, null, 2));
@@ -80,19 +110,11 @@ async function compile(params: PipelineParams, warnings: string[]): Promise<{ ru
     return { rules: result.rules, hash, cached: false };
   } catch (error) {
     warnings.push(`Review rule compilation: ${String(error)}`);
-    const fallback: CompiledReviewRule[] = [];
-    let lens: string | undefined;
-    for (const text of source.split(/\n(?=\s*(?:[-*+] |\d+[.)] |#{1,6} ))/)) {
-      const rule = text.trim();
-      if (!rule) continue;
-      const heading = /^#{1,6}\s+([^\n]+)(?:\n(.*))?$/s.exec(rule);
-      if (heading) {
-        lens = heading[1];
-        if (!heading[2]?.trim()) continue;
-      }
-      fallback.push({ id: `fallback-${fallback.length + 1}`, rule, kind: "focused_scan", lens });
-    }
-    return { rules: fallback };
+    const rules = reviewChunks(source).map((rule, index): CompiledReviewRule => ({
+      id: `fallback-${index + 1}`, rule, kind: "focused_scan",
+      lens: [...rule.matchAll(/^#{1,6} +([^\n]+)/gm)].at(-1)?.[1],
+    }));
+    return { rules };
   }
 }
 
@@ -145,7 +167,8 @@ export async function runLintPipelineWithScan(params: PipelineParams): Promise<{
     focusedCount: rules.filter(rule => rule.kind === "focused_scan").length,
     macroCount: rules.filter(rule => rule.kind === "macro_reviewer").length,
   };
-  const focused = rules.filter(rule => rule.kind === "focused_scan");
+  const reviewDraft = params.reviewDraft ?? draft;
+  const focused = rules.filter(rule => rule.kind === "focused_scan" || (params.explicitRulesOnly && rule.kind === "macro_reviewer"));
   if (!focused.length) return { lint: result, scan };
   const requested = params.strategy ?? params.config.review?.lintStrategy ?? "auto";
   let strategy: "single_pass" | "clustered" | "fanout" = requested === "auto" ? "clustered" : requested;
@@ -162,10 +185,15 @@ export async function runLintPipelineWithScan(params: PipelineParams): Promise<{
     try {
       const response = await call<{ findings: ReviewerLintWarning[] }>(params, "lintScanner", SUBMIT_LINT_SCAN_TOOL,
         "Find all local violations of the supplied rules with high recall. Quote the exact draft text, give the rule ID, detail and concrete suggestion. Skip fenced code unless a rule targets code comments. Return an empty array when clean.",
-        `Draft:\n${draft}\n\nRules:\n${JSON.stringify(lens)}`);
+        `Draft:\n${reviewDraft}\n\nRules:\n${JSON.stringify(lens)}`);
       if (!Array.isArray(response.findings)) throw new Error("Invalid lint scan response");
-      return response.findings.filter(finding => finding && typeof finding.quote === "string" &&
-        typeof finding.detail === "string" && typeof finding.suggestion === "string" && isQuoteGroundedInDoc(finding.quote, draft));
+      const grounded = response.findings.filter(finding => finding && typeof finding.quote === "string" &&
+        typeof finding.detail === "string" && typeof finding.suggestion === "string" && isQuoteGroundedInDoc(finding.quote, reviewDraft));
+      if (!params.explicitRulesOnly) return grounded;
+      return grounded.flatMap(finding => {
+        const rule = finding.rule ?? (lens.length === 1 ? lens[0].id : undefined);
+        return lens.some(item => item.id === rule) ? [{ ...finding, rule }] : [];
+      });
     } catch (error) {
       warnings.push(`Lint scanner: ${String(error)}`);
       return [];
@@ -176,7 +204,8 @@ export async function runLintPipelineWithScan(params: PipelineParams): Promise<{
     : await Promise.all(lenses.map(scanLens));
   const unique = new Map<string, ReviewerLintWarning>();
   for (const finding of scans.flat()) {
-    const key = normalizeForQuoteMatch(finding.quote);
+    const quoteKey = normalizeForQuoteMatch(finding.quote);
+    const key = params.explicitRulesOnly ? JSON.stringify([finding.rule, quoteKey]) : quoteKey;
     if (!unique.has(key)) unique.set(key, finding);
   }
   const candidates = [...unique.values()].map((finding, index) => ({ ...finding, id: String(index + 1) }));
@@ -190,7 +219,7 @@ export async function runLintPipelineWithScan(params: PipelineParams): Promise<{
       const taste = await resolveTasteGuide(params.repoRoot, params.config);
       const response = await call<{ verdicts: typeof verdicts }>(params, "lintModerator", SUBMIT_LINT_MODERATION_TOOL,
         "Moderate each grounded lint candidate. Drop false positives. Keep material violations as blocking and minor issues as advisory. Upgrade suggestions to fit the author's voice. Return a verdict for every ID.",
-        `Draft:\n${draft}\n\nTaste guide:\n${taste ?? ""}\n\nCandidates:\n${JSON.stringify(candidates)}`);
+        `Draft:\n${reviewDraft}\n\nTaste guide:\n${taste ?? ""}\n\nCandidates:\n${JSON.stringify(candidates)}`);
       if (!Array.isArray(response.verdicts)) throw new Error("Invalid moderation response");
       verdicts = response.verdicts;
     } catch (error) { warnings.push(`Lint moderation: ${String(error)}`); }
@@ -202,8 +231,14 @@ export async function runLintPipelineWithScan(params: PipelineParams): Promise<{
       continue;
     }
     if (moderate && !["keep_blocking", "keep_advisory"].includes(verdict?.verdict ?? "")) warnings.push(`Missing moderation verdict for candidate ${id}`);
+    const commentRule = focused.find(rule => rule.id === finding.rule);
+    const { codeComment: _untrusted, ...groundedFinding } = finding as LintFinding;
+    const commentText = commentRule?.rule ?? "";
+    const targetsComments = /\b(?:code|source) comments?\b/i.test(commentText) &&
+      !/\b(?:skip|ignore|exclude|not|outside|never)\b[^.!?]*\b(?:code|source) comments?\b/i.test(commentText);
     const kept: LintFinding = {
-      ...finding, severity: verdict?.verdict === "keep_blocking" ? "blocking" : "advisory",
+      ...groundedFinding, ...(targetsComments ? { codeComment: true } : {}),
+      severity: verdict?.verdict === "keep_blocking" ? "blocking" : "advisory",
       suggestion: ["keep_blocking", "keep_advisory"].includes(verdict?.verdict ?? "") &&
         typeof verdict?.suggestion === "string" && verdict.suggestion.trim() ? verdict.suggestion : finding.suggestion,
     };

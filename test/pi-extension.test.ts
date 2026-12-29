@@ -89,86 +89,206 @@ afterEach(async () => {
 });
 
 describe("Proser interactive Pi extension", () => {
-  it("patches multiple operations atomically, records provenance and reports seam review", async () => {
-    const repo = await makeTempRepo();
-    const file = path.join(repo, "README.md");
-    await writeFile(file, "# Demo\n\nInitial text.\n\nKeep this sentence.\n\nRemove this.\n");
-    const folder = path.join(repo, ".proser/state/explorations/readme");
-    await mkdir(folder, { recursive: true });
-    await writeFile(path.join(folder, "sample.json"), JSON.stringify({ id: "sample", doc: "README.md", ranked: [{ rank: 1, text: "Use a similar split." }] }));
-    const h = createHarness();
-    let fail = false;
-    await writeFile(path.join(repo, ".proser/REVIEW.md"), "Prefer concrete phrases.");
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: {
-      async complete(req) {
-        const tool = req.tools?.[0].name;
-        if (fail && !tool) throw new Error("Unavailable");
-        if (tool) {
-          const result = tool === "submit_compiled_review"
-            ? { rules: [{ id: "voice", rule: "Prefer concrete phrases", kind: "focused_scan" }] }
-            : tool === "submit_lint_scan"
-              ? { findings: [{ quote: "Use a similar approach.", detail: "Be concrete.", suggestion: "Clarify." }] }
-              : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Use a command." }] };
-          return { text: JSON.stringify(result), toolCalls: [], stopReason: "stop" };
-        }
-        expect(JSON.stringify(req.messages)).toContain("Patched document");
-        return { text: JSON.stringify({ findings: ["Check the transition."] }), toolCalls: [], stopReason: "stop" };
-      },
-    } });
-    const patch = (ops: object[]) => h.tools.get("patch_doc").execute("id", { ops }, undefined, undefined, h.makeCtx(repo));
-    const result = await patch([
-      { op: "replace", target: "1.1", explore_ref: "explore:sample:1", with_text: "Use a similar approach." },
-      { op: "replace_span", span: "Keep this", with_text: "Retain this" },
-      { op: "delete", target: "1.3" },
-    ]);
-    const expected = "# Demo\n\nUse a similar approach.\n\nRetain this sentence.\n";
-    expect(await readFile(file, "utf8")).toBe(expected);
-    expect(result.details.seamReview.findings).toEqual(["Check the transition."]);
-    expect(result.details.postLint.findings[0].severity).toBe("advisory");
-    expect(await loadScanSnapshot(repo, "readme")).toEqual(result.details.postScan);
-    const log = await readFile(path.join(repo, ".proser/state/coach-log.jsonl"), "utf8");
-    expect(log).toContain("explore:sample:1");
-    expect(log).toContain("doc_patch");
-    expect((await loadState(repo)).docs.readme.lastCompiledHash).toBeTruthy();
-    expect((await patch([{ op: "replace_span", span: "missing", with_text: "bad" }])).details.error).toBe("patch_failed");
-    expect(await readFile(file, "utf8")).toBe(expected);
-    fail = true;
-    const degraded = await patch([{ op: "replace_span", span: "Retain", with_text: "Keep" }]);
-    expect(degraded.details.seamReview.warning).toContain("Unavailable");
-    expect(degraded.details.postLint.findings[0].severity).toBe("advisory");
-    await rm(path.join(repo, ".proser/state/coach-log.jsonl"));
-    await mkdir(path.join(repo, ".proser/state/coach-log.jsonl"));
-    const scanPath = path.join(repo, ".proser/state/facts/readme.scan.json");
-    await rm(scanPath);
-    await mkdir(scanPath);
-    const persisted = await patch([{ op: "replace_span", span: "Keep", with_text: "Retain" }]);
-    expect(persisted.details.error).toBeUndefined();
-    expect(persisted.details.published).toBe(true);
-    expect(persisted.details.persistenceWarnings).toEqual(expect.arrayContaining([expect.stringContaining("Coach log"), expect.stringContaining("Scan snapshot")]));
-    expect(persisted.details.postLint.findings[0].severity).toBe("advisory");
-    expect(await readFile(file, "utf8")).toContain("Retain this sentence.");
 
+  it("serializes a native Pi batch through review and fixes only the blocking write finding", async () => {
+    const repo = await makeTempRepo();
+    const h = createHarness();
+    const ctx = h.makeCtx(repo);
+    await writeFile(path.join(repo, ".proser/REVIEW.md"), "Check wording.");
+    let releaseReview!: () => void;
+    let reviewStarted!: () => void;
+    const held = new Promise<void>(resolve => { releaseReview = resolve; });
+    const started = new Promise<void>(resolve => { reviewStarted = resolve; });
+    const mutations: string[] = [];
+    let afterFirst = "";
+    const fixerTargets: unknown[] = [];
+    const factory = (name: string) => (cwd: string) => ({
+      name, description: "Native mutation", parameters: {},
+      async execute(id: string, input: Record<string, unknown>) {
+        mutations.push(id);
+        const file = path.resolve(cwd, String(input.path));
+        if (id === "second") afterFirst = await readFile(file, "utf8");
+        await writeFile(file, String(input.content));
+        return { content: [{ type: "text" as const, text: "Native completion." }] };
+      },
+    });
+    registerProserPiExtension(h.fakePi, {
+      defaultRepoRoot: repo, nativeMutations: [factory("write"), factory("edit")],
+      llmOverride: {
+        async complete(req): Promise<LlmResponse> {
+          const content = String(req.messages[0].content);
+          let value: object;
+          switch (req.tools?.[0]?.name) {
+            case "submit_compiled_review":
+              value = { rules: [{ id: "voice", rule: "Check wording.", kind: "focused_scan" }] };
+              break;
+            case "submit_lint_scan":
+              if (content.includes("Foggy claim.")) {
+                reviewStarted();
+                await held;
+              }
+              value = { findings: ["Foggy claim.", "Optional detail."].filter(quote => content.includes(quote))
+                .map(quote => ({ quote, rule: "voice", detail: "Review wording.", suggestion: "Be precise." })) };
+              break;
+            case "submit_lint_moderation":
+              value = { verdicts: JSON.parse(content.split("Candidates:\n")[1]).map(({ id, quote }: { id: string; quote: string }) =>
+                ({ id, verdict: quote === "Foggy claim." ? "keep_blocking" : "keep_advisory" })) };
+              break;
+            default:
+              fixerTargets.push(...JSON.parse(content).targets);
+              value = { edits: [{ index: 0, replacement: "Run the setup command." }] };
+          }
+          return { text: JSON.stringify(value), toolCalls: [], stopReason: "stop" };
+        },
+      },
+    });
+    const prepare = h.handlers.get("tool_call")![0];
+    const review = h.handlers.get("tool_result")![0];
+    const first = { toolName: "write", toolCallId: "first", input: { path: "README.md", content: "# Demo\n\nFoggy claim.\n\nOptional detail.\n" } };
+    const second = { toolName: "edit", toolCallId: "second", input: { path: "./README.md", content: "# Demo\n\nA later edit.\n" } };
+    const run = async (event: typeof first) => {
+      const result = await h.tools.get(event.toolName).execute(event.toolCallId, event.input, undefined, undefined, ctx);
+      return review({ ...event, ...result, isError: false }, ctx);
+    };
+    // Pi prepares both calls before it starts executing either call.
+    await prepare(first, ctx);
+    await prepare(second, ctx);
+    const firstResult = run(first);
+    const secondResult = run(second);
+    try {
+      await started;
+      expect(mutations).toEqual(["first"]);
+    } finally {
+      releaseReview();
+    }
+    const output = await firstResult;
+    await secondResult;
+    expect(mutations).toEqual(["first", "second"]);
+    expect(afterFirst).toBe("# Demo\n\nRun the setup command.\n\nOptional detail.\n");
+    expect(fixerTargets).toMatchObject([{ quote: "Foggy claim." }]);
+    expect(output.content[0].text).toBe("Native completion.");
+    expect(output.content[1].text).toContain("Auto-fixed:");
+    expect(output.content[1].text).toContain("Advisory hints:");
+    expect(output.content[1].text).toContain("Optional detail.");
+    await expect(readFile(path.join(repo, ".proser/state/pending-exemplars.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("rejects patch targets outside the allowed Markdown document boundary", async () => {
+  it("keeps colliding paths in separate baselines and captures only the manually edited path", async () => {
     const repo = await makeTempRepo();
-    const outside = await makeTempRepo();
-    await mkdir(path.join(repo, "src"));
-    await writeFile(path.join(repo, "src/types.ts"), "Original");
-    await writeFile(path.join(repo, ".proser/state/private.md"), "Original");
-    await writeFile(path.join(repo, ".proser/guide.md"), "Original");
-    await writeFile(path.join(outside, "outside.md"), "Original");
-    await symlink(path.join(outside, "outside.md"), path.join(repo, "escape.md"));
+    const config = await loadConfig(repo);
+    config.alignmentCoach = { enabled: false };
+    config.review = { lintPipeline: false };
+    await saveConfig(repo, config);
+    await mkdir(path.join(repo, "docs/api"), { recursive: true });
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
+    const ctx = h.makeCtx(repo);
+    const review = h.handlers.get("tool_result")![0];
+    const first = "docs/api-guide.md";
+    const second = "docs/api/guide.md";
+    for (const [target, markdown] of [[first, "First path prose.\n"], [second, "Second path prose.\n"]]) {
+      await writeFile(path.join(repo, target), markdown);
+      await review({ toolName: "write", input: { path: target }, content: [], isError: false }, ctx);
+    }
+    const state = await loadState(repo);
+    const entries = Object.entries(state.docs);
+    expect(entries.map(([, entry]) => entry.target).sort()).toEqual([first, second].sort());
+    for (const [slug, entry] of entries) {
+      expect(await readFile(path.join(repo, ".proser/state/snapshots", slug + ".last.md"), "utf8"))
+        .toBe(await readFile(path.join(repo, entry.target), "utf8"));
+    }
+    await writeFile(path.join(repo, first), "Human-edited first path.\n");
+    await h.handlers.get("before_agent_start")![0]({ prompt: "" }, ctx);
+    const pending = JSON.parse(await readFile(path.join(repo, ".proser/state/pending-exemplars.json"), "utf8"));
+    expect(pending).toMatchObject([{ doc: first, before: "First path prose.", after: "Human-edited first path." }]);
+  });
+
+  it("requires candidate-specific headless approval for exemplar writes", async () => {
+    const repo = await makeTempRepo();
+    const { queueExemplars } = await import("../src/workspace/exemplars.js");
+    await queueExemplars(repo, ["first", "second"].map(id => ({
+      id, title: id, surface: "readme", source: "human_edit", before: "Old words.", after: "New words.",
+    })));
+    const h = createHarness();
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
+    const ctx = h.makeCtx(repo);
+    const call = h.handlers.get("tool_call")![0];
+    expect(await call({ toolName: "write", input: { path: "@.proser/exemplars/readme.md" } }, ctx))
+      .toMatchObject({ block: true });
+    const turn = h.handlers.get("before_agent_start")![0];
+    const capture = (params: object) => h.tools.get("capture_exemplar").execute("id", params, undefined, undefined, ctx);
+    await turn({ prompt: "Save an exemplar." }, ctx);
+    expect((await capture({ id: "second" })).content[0].text).toContain("requires explicit author approval");
+    await turn({ prompt: "Save exemplar first." }, ctx);
+    expect((await capture({ id: "second" })).content[0].text).toContain("requires explicit author approval");
+    expect((await capture({ id: "first", scope: "global" })).content[0].text).toContain("requires explicit author approval");
+    expect((await capture({ id: "first" })).content[0].text).toContain("Saved exemplar");
+  });
+  it("reviews a native edit in-call and keeps dictated wording and unchanged hunks intact", async () => {
+    const repo = await makeTempRepo();
+    const config = await loadConfig(repo);
+    config.alignmentCoach = { enabled: false };
+    config.review = { lintPipeline: false };
+    config.lint = { forbidHeadingTrailingPeriod: true, bannedPatterns: ["legacy phrase"] };
+    await saveConfig(repo, config);
+    const h = createHarness();
+    const llm = { complete: vi.fn(async () => { throw new Error("Unexpected model call"); }) };
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: llm });
+    const ctx = h.makeCtx(repo);
+    await h.handlers.get("before_agent_start")![0]({ prompt: 'Use "legacy phrase" verbatim.' }, ctx);
+    const after = "# New title.\n\nUse the legacy phrase here.\n\n## Untouched heading.\n\nPreserve the old section.\n";
+    const expected = after.replace("# New title.", "# New title");
+    await writeFile(path.join(repo, "README.md"), after);
+    const original = { type: "text", text: "Successfully replaced text." };
+    const event = {
+      toolName: "edit", input: { path: "README.md" }, isError: false, content: [original],
+      details: { patch: "--- README.md\n+++ README.md\n@@ -1,3 +1,3 @@\n-# Demo\n+# New title.\n \n-Initial text.\n+Use the legacy phrase here.\n" },
+    };
+    const result = await h.handlers.get("tool_result")![0](event, ctx);
+    expect(result.content[0]).toEqual(original);
+    expect(result.content[1].text).toContain("Auto-fixed:");
+    expect(result.content[1].text).toContain("Advisory hints:");
+    expect(result.content[1].text).not.toContain("Untouched heading");
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toBe(expected);
+    expect(await readFile(path.join(repo, ".proser/state/snapshots/readme.last.md"), "utf8")).toBe(expected);
+    expect((await loadState(repo)).docs.readme.lastScan?.lintIssues).toMatchObject([
+      { kind: "banned-pattern", line: 3 }, { kind: "heading-trailing-period", line: 5 },
+    ]);
+    expect(llm.complete).not.toHaveBeenCalled();
+  });
+
+  it("captures a manual edit from its snapshot and retrieves it after explicit approval", async () => {
+    const repo = await makeTempRepo();
+    const snapshot = path.join(repo, ".proser/state/snapshots/readme.last.md");
+    await mkdir(path.dirname(snapshot), { recursive: true });
+    await writeFile(snapshot, "# Demo\n\nThe setup requires several manual steps.\n");
+    const revised = "# Demo\n\nRun setup to generate the workspace.\n";
+    await writeFile(path.join(repo, "README.md"), revised);
     const h = createHarness();
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
-    for (const doc of ["src/types.ts", ".proser/state/private.md", ".proser/guide.md", "escape.md"]) {
-      const result = await h.tools.get("patch_doc").execute("id", { doc, ops: [{ op: "replace_span", span: "Original", with_text: "Changed" }] }, undefined, undefined, h.makeCtx(repo));
-      expect(result.details.error, doc).toBe("patch_failed");
-      expect(await readFile(path.join(repo, doc), "utf8")).toBe("Original");
-    }
+    const ctx = h.makeCtx(repo);
+    const turn = h.handlers.get("before_agent_start")![0];
+    const first = await turn({ prompt: "" }, ctx);
+    expect(first.message.content).toContain("capture_exemplar");
+    const pendingPath = path.join(repo, ".proser/state/pending-exemplars.json");
+    const [pending] = JSON.parse(await readFile(pendingPath, "utf8"));
+    expect(pending).toMatchObject({
+      source: "human_edit", before: "The setup requires several manual steps.", after: "Run setup to generate the workspace.",
+    });
+    expect(await readFile(snapshot, "utf8")).toBe(revised);
+    const capture = h.tools.get("capture_exemplar");
+    const denied = await capture.execute("id", { id: pending.id }, undefined, undefined, ctx);
+    expect(denied.content[0].text).toContain("requires explicit author approval");
+    await h.commands.get("proser-exemplar").handler(pending.id, ctx);
+    expect(JSON.parse(await readFile(pendingPath, "utf8"))).toEqual([]);
+    expect(await readFile(path.join(repo, ".proser/exemplars/readme.md"), "utf8")).toContain("source=human_edit");
+    const next = await turn({ prompt: "setup workspace" }, ctx);
+    expect(next.systemPrompt).toBe(first.systemPrompt);
+    expect(next.message.content).toContain("### After\nRun setup to generate the workspace.");
+    expect(JSON.parse(await readFile(pendingPath, "utf8"))).toEqual([]);
   });
 
-  it("lints assembled and selected drafts after publication", async () => {
+  it("lints explicitly selected drafts after publication", async () => {
     const repo = await makeTempRepo();
     const run = ".proser/state/runs/readme/run";
     await mkdir(path.join(repo, run), { recursive: true });
@@ -180,10 +300,10 @@ describe("Proser interactive Pi extension", () => {
       async complete(req) {
         const tool = req.tools?.[0].name;
         const draft = await readFile(path.join(repo, "README.md"), "utf8");
-        const quote = draft.includes("Assembled phrase.") ? "Assembled phrase." : "Selected phrase.";
+        const quote = "Selected phrase.";
         if (tool !== "submit_compiled_review") expect(JSON.stringify(req.messages)).toContain(quote);
         const result = tool === "submit_compiled_review"
-          ? { rules: [{ id: "voice", rule: "Prefer concrete phrases", kind: "focused_scan" }] }
+          ? { rules: [{ id: "voice", rule: "Prefer concrete phrases.", kind: "focused_scan" }] }
           : tool === "submit_lint_scan"
             ? { findings: [{ quote, detail: "Be concrete.", suggestion: "Clarify." }] }
             : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Use a command." }] };
@@ -192,7 +312,6 @@ describe("Proser interactive Pi extension", () => {
     } });
     const call = (name: string, params: object) => h.tools.get(name).execute("id", params, undefined, undefined, h.makeCtx(repo));
     for (const [name, params, expected] of [
-      ["assemble_draft", { run_dir: run, base: "candidate-1", ops: [{ op: "replace", target: "1.1", with_text: "Assembled phrase." }] }, "# Demo\n\nAssembled phrase.\n"],
       ["select_draft", { run_dir: run, candidate: 1 }, "# Demo\n\nSelected phrase.\n"],
     ] as const) {
       const reviewPath = path.join(repo, run, "review.json");
@@ -207,26 +326,12 @@ describe("Proser interactive Pi extension", () => {
       const review = JSON.parse(await readFile(path.join(repo, run, "review.json"), "utf8"));
       expect(review.postScan).toEqual({ lintIssues: result.details.postLint.deterministic });
       expect(review.postLint).toEqual(result.details.postLint);
-      expect(review.postLint.findings[0].quote).toContain(name === "assemble_draft" ? "Assembled" : "Selected");
+      expect(review.postLint.findings[0].quote).toContain("Selected");
     }
     const otherReview = { target: "OTHER.md", postScan: { lintIssues: ["other"] }, postLint: { other: true }, selectedOverride: { candidate: 9 } };
     await writeFile(path.join(repo, run, "review.json"), JSON.stringify(otherReview));
     await call("select_draft", { run_dir: run, candidate: 1 });
     expect(JSON.parse(await readFile(path.join(repo, run, "review.json"), "utf8"))).toEqual(otherReview);
-  });
-
-  it("rejects an assembly run through a symlinked runs directory", async () => {
-    const repo = await makeTempRepo();
-    const outside = await mkdtemp(path.join(os.tmpdir(), "proser-outside-"));
-    tempDirs.push(outside);
-    await mkdir(path.join(outside, "readme", "run"), { recursive: true });
-    const runs = path.join(repo, ".proser/state/runs");
-    await rm(runs, { recursive: true, force: true });
-    await symlink(outside, runs);
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md" });
-    const result = await h.tools.get("assemble_draft").execute("id", { doc: "README.md", run_dir: ".proser/state/runs/readme/run" }, undefined, undefined, h.makeCtx(repo));
-    expect(JSON.stringify(result)).toContain("Invalid run directory");
   });
 
   it("configures a repo-only brief and routes plan tools to it", async () => {
@@ -367,7 +472,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.getActiveTools()).toContain("read_doc");
     expect(h.getActiveTools()).toContain("doc_diff");
     expect(h.getActiveTools()).toContain("set_workspace");
-    expect(h.getActiveTools()).toContain("draft_doc");
+    expect(h.getActiveTools()).toContain("draft_alternatives");
     expect(h.getActiveTools()).toContain("critique_doc");
     expect(h.getActiveTools()).toContain("coding_agent");
     expect(h.tools.has("proser_delegate_paseo")).toBe(false);
@@ -383,7 +488,7 @@ describe("Proser interactive Pi extension", () => {
     ).toBeUndefined();
     expect(
       await toolCallHandlers[0]({ toolName: "edit", input: { path: "README.md" } }, ctx),
-    ).toMatchObject({ block: true });
+    ).toBeUndefined();
     expect(
       await toolCallHandlers[0]({ toolName: "edit", input: { path: ".proser/state/shadow-rubric.json" } }, ctx),
     ).toMatchObject({ block: true });
@@ -392,20 +497,20 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(blockedProse?.block).toBe(true);
-    expect(blockedProse?.reason).toContain("draft_doc");
+    expect(blockedProse?.reason).toContain("native edit or write");
 
     const beforeHandlers = h.handlers.get("before_agent_start") ?? [];
     expect(beforeHandlers.length).toBeGreaterThan(0);
     const beforeOut = await beforeHandlers[0]({ systemPrompt: "CODING AGENT PROMPT" }, ctx);
     expect(beforeOut.systemPrompt).toContain("editorial agent");
     expect(beforeOut.systemPrompt).toContain("PI_TASTE_TOKEN");
-    expect(beforeOut.systemPrompt).toContain("Do NOT call `draft_doc`");
+    expect(beforeOut.systemPrompt).toContain("Direct authoring");
     expect(beforeOut.systemPrompt).not.toContain("CODING AGENT PROMPT");
 
     await h.commands.get("proser-paseo").handler("on", ctx);
     expect(h.getActiveTools()).toContain("coding_agent");
 
-    const writerTool = h.tools.get("draft_doc");
+    const writerTool = h.tools.get("draft_alternatives");
     const writeRes = await writerTool.execute(
       "tc-1",
       { lifecycle: "fresh_doc", steer_prompt: "Rewrite intro cleanly." },
@@ -414,12 +519,13 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
     expect(writeRes.content[0].text).toContain("README.md");
-    expect(await readFile(path.join(repo, "README.md"), "utf8")).toContain(
-      "Updated via Pi Writer dispatch.",
-    );
+    expect(await readFile(path.join(repo, writeRes.details.runDir, "candidate-1.md"), "utf8")).toContain("Updated via Pi Writer dispatch.");
+    expect(await readFile(path.join(repo, "README.md"), "utf8")).toContain("Initial text.");
+    expect(h.tools.has("patch_doc")).toBe(false);
+    expect(h.tools.has("assemble_draft")).toBe(false);
   });
 
-  it("reviews a staged draft and publishes one isolated repair", async () => {
+  it("reviews a staged alternative and saves an isolated repair", async () => {
     const repo = await makeTempRepo();
     const h = createHarness();
     const target = path.join(repo, "README.md");
@@ -429,7 +535,7 @@ describe("Proser interactive Pi extension", () => {
     const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
     const prefix = [
       { role: "system", content: "Pi scaffold", timestamp: 1, toolsAdded: [
-        { name: "draft_doc", description: "Dispatch", parameters: {} },
+        { name: "draft_alternatives", description: "Dispatch", parameters: {} },
       ] },
       { role: "user", content: [{ type: "text", text: "Approved direction." }], timestamp: 2 },
     ];
@@ -458,14 +564,14 @@ describe("Proser interactive Pi extension", () => {
         async complete(req) {
           requests.push(req);
           if (req.role === "lintScanner" || req.role === "lintModerator") {
-            expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+            expect(await readFile(target, "utf8")).toContain("Initial text.");
             const tool = req.tools?.[0].name;
             const result = tool === "submit_compiled_review"
-              ? { rules: [{ id: "voice", rule: "Prefer concrete CLI terminology", kind: "focused_scan" }] }
+              ? { rules: [{ id: "voice", rule: String(req.messages[0].content), kind: "focused_scan" }] }
               : tool === "submit_lint_scan"
                 ? { findings: [{ quote: "Demo is a CLI.", detail: "Name the command.", suggestion: "Try Demo." }, { quote: "# Demo", detail: "Review title.", suggestion: "Change title." }] }
                 : { verdicts: [{ id: "1", verdict: "keep_advisory", suggestion: "Run Demo." }, { id: "2", verdict: "drop", dropReason: "Fine" }] };
-            if (tool !== "submit_compiled_review") expect(JSON.stringify(req.messages)).toContain("Demo is a CLI.");
+
             return { text: JSON.stringify(result), toolCalls: [], stopReason: "stop" };
           }
           expect(await readFile(target, "utf8")).toContain("Initial text.");
@@ -485,7 +591,7 @@ describe("Proser interactive Pi extension", () => {
       },
     });
     await h.handlers.get("context_with_system")![0]({ messages: prefix }, ctx);
-    const drafted = await h.tools.get("draft_doc").execute("dispatch", {
+    const drafted = await h.tools.get("draft_alternatives").execute("dispatch", {
       lifecycle: "fresh_doc", steer_prompt: "INITIAL_STEER_TOKEN", background: "FACT_BACKGROUND_TOKEN",
     }, undefined, undefined, ctx);
     expect(forkCalls).toHaveLength(1);
@@ -510,15 +616,15 @@ describe("Proser interactive Pi extension", () => {
     expect(repair).toContain("FACT_BACKGROUND_TOKEN");
     expect(repair).not.toContain("REVIEWER_ONLY_TOKEN");
     expect(repair).not.toContain("INITIAL_STEER_TOKEN");
-    expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+    expect(await readFile(path.join(repo, drafted.details.runDir, "candidate-1.md"), "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
     expect(drafted.details.lintWarnings).toMatchObject([
       { quote: "Demo is a CLI.", suggestion: "Run Demo.", severity: "advisory" },
     ]);
     const review = JSON.parse(await readFile(path.join(repo, drafted.details.runDir, "review.json"), "utf8"));
     expect(review.postLint.findings).toEqual([drafted.details.lintWarnings[0]]);
     const linted = await h.tools.get("lint_doc").execute("lint", { doc: "README.md" }, undefined, undefined, ctx);
-    expect(linted.details.findings).toEqual(review.postLint.findings);
-    expect(await readFile(target, "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
+    expect(linted.details.findings.every((finding: { quote: string }) => finding.quote !== "Demo is a CLI.")).toBe(true);
+    expect(await readFile(path.join(repo, drafted.details.runDir, "candidate-1.md"), "utf8")).toBe("# Demo\n\nDemo is a CLI.\n");
   });
 
   it("allows Writer unlimited read_doc calls and caps exploration_agent at 3 calls, and skips redundant post-pairwise critic", async () => {
@@ -601,7 +707,7 @@ describe("Proser interactive Pi extension", () => {
       ],
     }, ctx);
 
-    await h.tools.get("draft_doc").execute("pw-run", {
+    await h.tools.get("draft_alternatives").execute("pw-run", {
       lifecycle: "fresh_doc",
       steer_prompt: "Write a grounded README.",
     }, undefined, undefined, ctx);
@@ -771,7 +877,7 @@ describe("Proser interactive Pi extension", () => {
     expect(h.tools.has("draft_variants")).toBe(false);
     expect(h.tools.has("select_draft")).toBe(true);
 
-    const result = await h.tools.get("draft_doc").execute(
+    const result = await h.tools.get("draft_alternatives").execute(
       "explore-run",
       { direction: "Introduce the CLI.", explore: true },
       undefined,
@@ -780,9 +886,8 @@ describe("Proser interactive Pi extension", () => {
     );
     const reply = result.content[0].text;
     // Candidate 1 applied, top 3 inline previews shown, weak generic option dropped, long Candidate 1 truncated cleanly
-    expect(reply).toContain("applied Candidate 1");
-    expect(reply).toContain("1 weaker option(s) dropped");
-    expect(reply).toContain("#### Candidate 1 [applied] - 4.5/5");
+    expect(reply).toContain("Generated 3 candidate(s)");
+    expect(reply).toContain("#### Candidate 1 [recommended] - 4.5/5");
     expect(reply).toContain("Workflow-first opening.");
     expect(reply).toContain("truncated - read");
     expect(result.details.compareCommand).toBe(`proser compare ${result.details.runDir}`);
@@ -791,7 +896,7 @@ describe("Proser interactive Pi extension", () => {
     expect(reply).toContain("[1.1] Architecture-first opening.");
     expect(reply).not.toContain("fast-paced world");
     expect(reply).not.toMatch(/\bfork\b/i);
-    expect(await readFile(target, "utf8")).toContain("Workflow-first opening.");
+    expect(await readFile(target, "utf8")).not.toContain("Workflow-first opening.");
 
     // Switch to Candidate 2 via select_draft
     const switched = await h.tools.get("select_draft").execute(
@@ -814,23 +919,7 @@ describe("Proser interactive Pi extension", () => {
     });
     expect(reviewJson.eliminated).toHaveLength(1);
 
-    const assembled = await h.tools.get("assemble_draft").execute(
-      "assemble", { doc: "README.md", run_dir: result.details.runDir,
-        base: "candidate-2", ops: [{ op: "replace", target: "1.1", with_text: "Combined opening." }] },
-      undefined, undefined, ctx,
-    );
-    expect(assembled.details.assembledOverride).toMatchObject({ base: "candidate-2" });
-    expect(await readFile(target, "utf8")).toContain("Combined opening.\n\nCompact body.");
-
-    const numbered = await h.tools.get("read_doc").execute("numbered", { doc: "README.md", numbered: true }, undefined, undefined, ctx);
-    expect(numbered.content[0].text).toContain("[1.1] Combined opening.");
-    const picked = await h.tools.get("assemble_draft").execute("pick", {
-      doc: "README.md", run_dir: result.details.runDir, pick: ["2:1.0", "current:1.1", "2:1.2"],
-    }, undefined, undefined, ctx);
-    expect(picked.details.assembledOverride.pick).toEqual(["2:1.0", "current:1.1", "2:1.2"]);
-    expect(await readFile(target, "utf8")).toBe("# Demo\n\nCombined opening.\n\nCompact body.\n");
-
-    const scoped = await h.tools.get("draft_doc").execute("block", { direction: "Revise the opening.", block: "1.1" }, undefined, undefined, ctx);
+    const scoped = await h.tools.get("draft_alternatives").execute("block", { direction: "Revise the opening.", block: "1.1" }, undefined, undefined, ctx);
     expect(scoped.details.runDir).toBeTruthy();
     expect(scoped.content[0].text).toContain("[2.1] Context draft.");
     expect(scoped.content[0].text).not.toContain("[1.2] Compact body.");
@@ -842,15 +931,15 @@ describe("Proser interactive Pi extension", () => {
 
   });
 
-  it("feeds every saved blind round to Editorial and the Coach once, with verdicts and verbatim feedback", async () => {
+  it("ingests blind rounds with verbatim feedback and queues winning passages", async () => {
     const repo = await makeTempRepo();
     const runDir = ".proser/state/runs/readme/2026-12-14-review";
     await mkdir(path.join(repo, runDir), { recursive: true });
     const ranked = [1, 2, 3].map((rank) => ({ rank, file: `candidate-${rank}.md`, model: "mock", source: "writer", average: 4, angle: null }));
     await writeFile(path.join(repo, runDir, "review.json"), JSON.stringify({ target: "README.md", ranked, appliedCandidate: 1 }));
-    await writeFile(path.join(repo, runDir, ranked[0].file), "# The winning opening");
-    await writeFile(path.join(repo, runDir, ranked[1].file), "# The losing opening");
-    await writeFile(path.join(repo, runDir, ranked[2].file), "# The challenger");
+    await writeFile(path.join(repo, runDir, ranked[0].file), "# The winning opening\n\nThe winner leads with the workflow.");
+    await writeFile(path.join(repo, runDir, ranked[1].file), "# The losing opening\n\nThe old lead describes architecture.");
+    await writeFile(path.join(repo, runDir, ranked[2].file), "# The challenger\n\nThe challenger opens with a runnable command.");
     const { saveHumanReviewRound } = await import("../src/workspace/human-review.js");
     const feedback = "The first lands.\n  Keep that pacing.";
     await saveHumanReviewRound({
@@ -873,23 +962,18 @@ describe("Proser interactive Pi extension", () => {
       expect(input).toContain("Option A (Candidate 3) lines 1–1\nQuote:\n# The challenger\nNote:\nKeep this cadence.");
     };
     const h = createHarness();
-    const complete = vi.fn(async (request: LlmRequest) => {
-      const input = request.messages[0].content;
-      expectReview(input);
-      expect(input).toContain("Round 1 · Option B (Candidate 1)\n# The winning opening");
-      expect(input).toContain("Round 1 · Option A (Candidate 2)\n# The losing opening");
-      expect(input).toContain("Round 2 · Option A (Candidate 3)\n# The challenger");
-      return { text: '{"mutations":[]}', toolCalls: [], stopReason: "stop" };
-    });
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: { complete } });
+    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo });
     const ctx = h.makeCtx(repo);
     const hook = h.handlers.get("before_agent_start")![0];
     const next = await hook({ prompt: "" }, ctx);
     expectReview(next.message.content);
-    expect((await hook({ prompt: "" }, ctx)).message).toBeUndefined();
-    expect(complete).toHaveBeenCalledTimes(1);
-    const log = JSON.parse((await readFile(path.join(repo, ".proser/state/coach-log.jsonl"), "utf8")).trim());
-    expect(log).toMatchObject({ trigger: "human_review", rounds: [{ feedback }, { feedback: followUpFeedback }] });
+    const pending = JSON.parse(await readFile(path.join(repo, ".proser/state/pending-exemplars.json"), "utf8"));
+    expect(pending).toMatchObject([
+      { source: "accepted_compare", after: "The winner leads with the workflow." },
+      { source: "accepted_compare", after: "The challenger opens with a runnable command." },
+    ]);
+    expect((await hook({ prompt: "" }, ctx)).message.content).not.toContain(feedback);
+
   });
 
   it("starts workspace-wide with no upfront doc, discovers all docs via list_docs, and coordinates multi-doc Writer sessions independently", async () => {
@@ -995,7 +1079,7 @@ describe("Proser interactive Pi extension", () => {
     expect(invRes.content[0].text).toContain("Port 8080");
 
     // Dispatch Writer for two different docs in the same conversation
-    await h.tools.get("draft_doc").execute(
+    const quickstart = await h.tools.get("draft_alternatives").execute(
       "tc-w1",
       {
         doc: "docs/getting-started.md",
@@ -1006,7 +1090,7 @@ describe("Proser interactive Pi extension", () => {
       undefined,
       ctx,
     );
-    await h.tools.get("draft_doc").execute(
+    const readme = await h.tools.get("draft_alternatives").execute(
       "tc-w2",
       {
         doc: "README.md",
@@ -1018,14 +1102,10 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
 
-    expect(await readFile(path.join(repo, "docs", "getting-started.md"), "utf8")).toContain(
-      "Fresh quickstart draft.",
-    );
-    expect(await readFile(path.join(repo, "README.md"), "utf8")).toContain("Fresh readme draft.");
-
-    const state = await loadState(repo);
-    expect(state.docs["docs-getting-started"]?.writerTurnCount).toBe(1);
-    expect(state.docs["readme"]?.writerTurnCount).toBe(1);
+    expect(await readFile(path.join(repo, quickstart.details.runDir, "candidate-1.md"), "utf8")).toContain("Fresh quickstart draft.");
+    expect(await readFile(path.join(repo, readme.details.runDir, "candidate-1.md"), "utf8")).toContain("Fresh readme draft.");
+    expect(await readFile(path.join(repo, "docs", "getting-started.md"), "utf8")).toContain("Old quickstart.");
+    expect((await loadState(repo)).docs).toEqual({});
     expect(
       writerRequests.some((r) => r.role === "writer" && r.systemPrompt.includes("SURFACE_QUICKSTART_TOKEN")),
     ).toBe(true);
@@ -1388,7 +1468,7 @@ describe("Proser interactive Pi extension", () => {
     expect(brief.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
     await expect(readFile(path.join(rootRepo, ".proser", "plans", "readme.plan.md")))
       .rejects.toMatchObject({ code: "ENOENT" });
-    const writer = await reloaded.tools.get("draft_doc").execute(
+    const writer = await reloaded.tools.get("draft_alternatives").execute(
       "tc-w-override",
       {
         lifecycle: "fresh_doc",
@@ -1402,9 +1482,9 @@ describe("Proser interactive Pi extension", () => {
     );
     expect(writer.content[0].text).toContain(`[workspace: ${worktreeDir} @ feat/docs]`);
     expect(writer.content[0].text).toContain(path.join(worktreeDir, "README.md"));
-    expect(writer.content[0].text).toContain("Candidate 1 [applied]");
+    expect(writer.content[0].text).toContain("Candidate 1 [recommended]");
 
-    expect(await readFile(path.join(worktreeDir, "README.md"), "utf8")).toContain(
+    expect(await readFile(path.join(worktreeDir, writer.details.runDir, "candidate-1.md"), "utf8")).toContain(
       "Updated in worktree.",
     );
     expect(await readFile(path.join(rootRepo, "README.md"), "utf8")).toContain("Initial text.");
@@ -1652,175 +1732,6 @@ describe("Proser interactive Pi extension", () => {
     expect(h.notices).toHaveLength(noticeCount + 1);
   });
 
-  it("preserves distinct taste promotions and makes concurrent repeats idempotent", async () => {
-    const repo = await makeTempRepo();
-    await saveShadowRubric(repo, [
-      { id: "no-em-dashes", title: "No em dashes", rule: "Use commas or periods." },
-      { id: "hold-altitude-defer-mechanics", title: "Hold altitude", rule: "Defer mechanics until needed." },
-    ].map((rule) => ({
-      ...rule, status: "active", source: "chat_critique", evidenceCount: 2,
-      confidence: 0.9, updatedAt: "2026-12-13T00:00:00.000Z",
-    })));
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: {
-      async complete() {
-        return { text: "", stopReason: "stop", toolCalls: [] };
-      },
-    } });
-    const ctx = h.makeCtx(repo);
-    const manageTaste = h.tools.get("manage_taste");
-    const promote = (id: string) =>
-      manageTaste.execute(id, { action: "promote", id }, undefined, undefined, ctx);
-    const results = await Promise.all([
-      promote("no-em-dashes"), promote("hold-altitude-defer-mechanics"), promote("no-em-dashes"),
-    ]);
-    expect(results.map((result) => result.details.status).sort())
-      .toEqual(["already_promoted", "promoted", "promoted"]);
-    const taste = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
-    expect(taste.match(/\*\*No em dashes:\*\*/g)).toHaveLength(1);
-    expect(taste.match(/\*\*Hold altitude:\*\*/g)).toHaveLength(1);
-    expect((await loadShadowRubric(repo)).map((entry) => entry.status)).toEqual(["promoted", "promoted"]);
-  });
-
-  it.each(["woven", "stub", "headed stub", "shortened", "unrelated"] as const)("handles the %s response to orientation promotion", async (response) => {
-    const repo = await makeTempRepo();
-    const guidePath = path.join(repo, ".proser/TASTE.md");
-    const existing = "# Taste\n\nWrite as an engineer sharing what worked. Readers know their own stack and need enough context to see where a new tool fits before they decide whether to try it.\n";
-    const rule = "Give readers a runnable example when they need proof.";
-    const woven = `${existing.trimEnd()} ${rule}\n`;
-    const replies = {
-      woven,
-      stub: "Here is the revised guide.",
-      "headed stub": "# Taste\n\nSure, here is the updated guide.",
-      shortened: "# Taste\n\nWrite as an engineer sharing what worked.",
-      unrelated: "# Taste\n\nDeployments start with authentication credentials, network settings, database connections, container health checks, persistent volumes, namespace quotas, load balancer annotations, rollback procedures, release gates, monitoring alerts, and availability checks.",
-    };
-    await writeFile(guidePath, existing);
-    await saveShadowRubric(repo, [{
-      id: "proof", title: "Runnable proof", rule: "Give readers a runnable example when they need proof.",
-      status: "active", source: "chat_critique", evidenceCount: 2, confidence: 0.9, updatedAt: "2026-12-13T00:00:00.000Z",
-    }]);
-    const h = createHarness();
-    const requests: LlmRequest[] = [];
-    let lockHeld = false;
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, llmOverride: {
-      async complete(request) {
-        requests.push(request);
-        const locks = await readdir(path.join(repo, ".proser/state/locks")).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return [];
-          throw error;
-        });
-        lockHeld = locks.includes("shadow-rubric.json.lock");
-        return { text: replies[response], stopReason: "stop", toolCalls: [] };
-      },
-    } });
-    const result = await h.tools.get("manage_taste").execute("proof", { action: "promote", id: "proof" }, undefined, undefined, h.makeCtx(repo));
-    expect(result.details.status).toBe("promoted");
-    const expected = response === "woven" ? woven : `${existing}- **Runnable proof:** ${rule}\n`;
-    expect(await readFile(guidePath, "utf8")).toBe(expected);
-    expect(requests.map((request) => request.role)).toEqual(["tasteObserver"]);
-    expect(lockHeld).toBe(false);
-    expect(requests[0].messages[0].content).toContain(existing.trim());
-  });
-
-  it("supports /proser-taste list, promote (TASTE.md and exemplars with hygiene guard), and dismiss", async () => {
-    const repo = await makeTempRepo();
-    await saveConfig(repo, { ...await loadConfig(repo), lint: { forbidEmDash: true } });
-    await saveShadowRubric(repo, [
-      {
-        id: "opening-register",
-        title: "Opening register",
-        status: "active",
-        rule: "Open directly on the reader's concrete job in connected prose.",
-        source: "chat_critique",
-        evidenceCount: 3,
-        confidence: 0.75,
-        surfaces: ["readme"],
-        updatedAt: "2026-12-13T00:02:00.000Z",
-      },
-      {
-        id: "caveat-restraint",
-        title: "Caveat restraint",
-        status: "active",
-        rule: "Keep quickstarts focused on the happy path and link out to hardening guides.",
-        source: "manual_ide_diff",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        surfaces: ["quickstart"],
-        updatedAt: "2026-12-13T00:01:00.000Z",
-      },
-      {
-        id: "em-dash-unsafe",
-        title: "Cadence",
-        status: "active",
-        rule: "Use short clauses \u2014 when helpful.",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        updatedAt: "2026-12-13T00:00:30.000Z",
-      },
-      {
-        id: "single-sample",
-        title: "Verbosity",
-        status: "hypothesis",
-        rule: "Trim filler words.",
-        source: "chat_critique",
-        evidenceCount: 1,
-        confidence: 0.5,
-        updatedAt: "2026-12-13T00:00:00.000Z",
-      },
-    ]);
-
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: {
-      async complete() {
-        return { text: "", stopReason: "stop", toolCalls: [] };
-      },
-    } });
-    const ctx = h.makeCtx(repo);
-    const tasteCmd = h.commands.get("proser-taste");
-    expect(tasteCmd).toBeDefined();
-
-    // list ranks by evidenceCount and flags evidenceCount >= 2 as ready to promote
-    await tasteCmd.handler("list", ctx);
-    const listNotice = h.notices.at(-1) ?? "";
-    expect(listNotice).toContain("opening-register");
-    expect(listNotice).toContain("[ready to promote]");
-    expect(listNotice.indexOf("opening-register")).toBeLessThan(listNotice.indexOf("single-sample"));
-    expect(listNotice).not.toContain("single-sample (hypothesis, evidence=1, conf=50%) [ready to promote]");
-
-    // promote blocks single-sample hypothesis without --force
-    await tasteCmd.handler("promote single-sample", ctx);
-    expect(h.notices.at(-1)).toContain("needs >= 2");
-
-    // promote blocks em-dash violation via guide hygiene guard without marking promoted
-    await tasteCmd.handler("promote em-dash-unsafe", ctx);
-    expect(h.notices.at(-1)).toContain("hygiene guard");
-    expect((await loadShadowRubric(repo)).find((e) => e.id === "em-dash-unsafe")?.status).toBe("active");
-
-    // promote into TASTE.md
-    await tasteCmd.handler("promote opening-register", ctx);
-    expect(h.notices.at(-1)).toContain("TASTE.md");
-    const tasteFile = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
-    expect(tasteFile).toContain("**Opening register:** Open directly on the reader's concrete job in connected prose.");
-    expect(tasteFile).not.toContain("Clipped staccato");
-    expect((await loadShadowRubric(repo)).find((e) => e.id === "opening-register")?.status).toBe("promoted");
-
-    // promote into exemplars/<surface>.md
-    await tasteCmd.handler("promote caveat-restraint exemplar", ctx);
-    expect(h.notices.at(-1)).toContain(path.join(".proser", "exemplars", "quickstart.md"));
-    const exemplarFile = await readFile(path.join(repo, ".proser", "exemplars", "quickstart.md"), "utf8");
-    expect(exemplarFile).toContain("## Caveat restraint");
-    expect(exemplarFile).toContain("Keep quickstarts focused on the happy path");
-    expect((await loadShadowRubric(repo)).find((e) => e.id === "caveat-restraint")?.status).toBe("promoted");
-
-    // dismiss removes false-positive entry
-    await tasteCmd.handler("dismiss single-sample", ctx);
-    expect(h.notices.at(-1)).toContain('Dismissed preference "single-sample"');
-    const finalEntries = await loadShadowRubric(repo);
-    expect(finalEntries.find((e) => e.id === "single-sample")).toBeUndefined();
-  });
-
   it("attaches whispered alignment notes on before_agent_start, respects /proser-coach toggle, and feeds filtered preferences to critique_doc", async () => {
     const repo = await makeTempRepo();
     const llmRequests: LlmRequest[] = [];
@@ -1883,12 +1794,7 @@ describe("Proser interactive Pi extension", () => {
     });
     expect(beforeOut.message.content).toContain("Lead with what the tool does directly");
 
-    const observed = await loadShadowRubric(repo);
-    expect(observed.find((e) => e.id === "direct-opening")).toMatchObject({
-      title: "Direct opening",
-      status: "hypothesis",
-      evidenceCount: 1,
-    });
+    expect(await loadShadowRubric(repo)).toEqual([]);
 
     // Disabling via /proser-coach off skips the Alignment Co-Agent completely
     await h.commands.get("proser-coach").handler("off", ctx);
@@ -2048,7 +1954,7 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
 
-    const writeRes = await h.tools.get("draft_doc").execute(
+    const writeRes = await h.tools.get("draft_alternatives").execute(
       "tc-fork-fresh",
       { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Rewrite the opening." },
       undefined,
@@ -2074,8 +1980,8 @@ describe("Proser interactive Pi extension", () => {
     expect(editorialReply).toContain("candidate-2.md");
     expect(editorialReply).not.toMatch(/\bhistory_iterative\b|\bcold_blind\b/i);
     expect(writeRes.details.candidates).toHaveLength(2);
-    expect(writeRes.details.candidates[0]).toMatchObject({ rank: 1, applied: true, average: 4.5 });
-    expect(writeRes.details.candidates[1]).toMatchObject({ rank: 2, applied: false, average: 3.5 });
+    expect(writeRes.details.candidates[0]).toMatchObject({ rank: 1, recommended: true, average: 4.5 });
+    expect(writeRes.details.candidates[1]).toMatchObject({ rank: 2, recommended: false, average: 3.5 });
 
     expect(writeRes.details.runDir).toMatch(/^\.proser\/state\/runs\/readme\//);
     const runAbs = path.join(repo, writeRes.details.runDir);
@@ -2085,8 +1991,8 @@ describe("Proser interactive Pi extension", () => {
     expect(reviewRecord).toMatchObject({
       target: "README.md",
       ranked: [
-        { rank: 1, applied: true, source: "history_iterative", average: 4.5 },
-        { rank: 2, applied: false, source: "adversarial_challenger", average: 3.5 },
+        { rank: 1, recommended: true, source: "history_iterative", average: 4.5 },
+        { rank: 2, recommended: false, source: "adversarial_challenger", average: 3.5 },
       ],
       pairwise: {
         winner: "A",
@@ -2095,82 +2001,6 @@ describe("Proser interactive Pi extension", () => {
         rationale: "Selected draft stays grounded in real CLI workflows.",
       },
     });
-  });
-
-  it("keeps before_agent_start systemPrompt stable across focus and explicit taste promotions", async () => {
-    const repo = await makeTempRepo();
-    await writeFile(path.join(repo, "guide.md"), "# Guide\n");
-    const fakeLlm: LlmClient = {
-      async complete(req): Promise<LlmResponse> {
-        if (req.role === "tasteObserver") {
-          return {
-            text: JSON.stringify({ mutations: [{
-              kind: "add", explicit: true,
-              entry: { id: "dash-style", title: "Dash style", rule: "Use periods instead of em dashes." },
-            }] }),
-            toolCalls: [], stopReason: "stop",
-          };
-        }
-        if (req.role === "critic") {
-          return { text: '{"status":"pass"}', toolCalls: [], stopReason: "stop" };
-        }
-        return { text: "# Demo\n\nUpdated body.\n", toolCalls: [], stopReason: "stop" };
-      },
-    };
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, {
-      defaultRepoRoot: repo,
-      defaultDoc: "README.md",
-      llmOverride: fakeLlm,
-    });
-    const ctx = h.makeCtx(repo);
-
-    const beforeFirst = await h.handlers.get("before_agent_start")![0]({}, ctx);
-    await h.tools.get("write_plan").execute(
-      "tc-plan",
-      { doc: "README.md", content: "Audience: developers.\nGoal: explain usage." },
-      undefined,
-      undefined,
-      ctx,
-    );
-    await h.tools.get("draft_doc").execute(
-      "tc-draft",
-      { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Rewrite concisely." },
-      undefined,
-      undefined,
-      ctx,
-    );
-    const beforeAfterDraft = await h.handlers.get("before_agent_start")![0]({}, ctx);
-    expect(beforeAfterDraft.systemPrompt).toBe(beforeFirst.systemPrompt);
-    expect(beforeFirst.message?.content).toContain("## Workspace & focus context");
-    expect(beforeAfterDraft.message).toBeUndefined();
-
-    await h.commands.get("proser-doc").handler("guide.md", ctx);
-    const highContext = { ...ctx, getContextUsage: () => ({ tokens: 85_000 }) };
-    const changed = await h.handlers.get("before_agent_start")![0]({ prompt: "Never use em dashes." }, highContext);
-    expect(changed.systemPrompt).toBe(beforeFirst.systemPrompt);
-    expect(changed.message?.content).toContain("focusedDoc: guide.md");
-    expect(changed.message?.content).toContain("Use periods instead of em dashes.");
-    expect(changed.message?.content).not.toContain("workspaceDocs");
-    expect((await h.handlers.get("before_agent_start")![0]({}, highContext)).message).toBeUndefined();
-
-    await h.handlers.get("session_tree")![0]({}, highContext);
-    const rewound = await h.handlers.get("before_agent_start")![0]({}, highContext);
-    expect(rewound.systemPrompt).toContain("Use periods instead of em dashes.");
-    expect(rewound.message?.content).toContain("## Workspace & focus context");
-
-    const updated = await h.tools.get("update_guide").execute(
-      "editorial-guide", { file: "EDITORIAL.md", content: "Lead with a result." }, undefined, undefined, highContext,
-    );
-    expect(updated.details.ok).toBe(true);
-    const afterGuide = await h.handlers.get("before_agent_start")![0]({}, highContext);
-    expect(afterGuide.systemPrompt).toBe(rewound.systemPrompt);
-    expect(afterGuide.message?.content).toContain("Editorial guide changed: EDITORIAL.md");
-
-    await h.handlers.get("session_compact")![0]({}, highContext);
-    const compacted = await h.handlers.get("before_agent_start")![0]({}, highContext);
-    expect(compacted.systemPrompt).toContain("Lead with a result.");
-    expect(compacted.message?.content).toContain("## Workspace & focus context");
   });
 
   it("defaults writer and critic to the active session model, omits strategy param, races Fork + Fresh on continue, and surfaces combined failure diagnostics", async () => {
@@ -2212,8 +2042,8 @@ describe("Proser interactive Pi extension", () => {
       },
     });
 
-    // draft_doc should not expose a manual strategy selector
-    expect(h.tools.get("draft_doc").parameters.properties.strategy).toBeUndefined();
+    // draft_alternatives should not expose a manual strategy selector
+    expect(h.tools.get("draft_alternatives").parameters.properties.strategy).toBeUndefined();
 
     const ctx = {
       ...h.makeCtx(repo),
@@ -2244,7 +2074,7 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
 
-    const res = await h.tools.get("draft_doc").execute(
+    const res = await h.tools.get("draft_alternatives").execute(
       "tc-continue-race",
       { doc: "README.md", lifecycle: "continue", steer_prompt: "Tighten the opening." },
       undefined,
@@ -2280,7 +2110,7 @@ describe("Proser interactive Pi extension", () => {
         streamSimple: () => ({
           result: async () => ({
             stopReason: "toolUse" as const,
-            content: [{ type: "toolCall" as const, id: "t1", name: "draft_doc", arguments: {} }],
+            content: [{ type: "toolCall" as const, id: "t1", name: "draft_alternatives", arguments: {} }],
           }),
         }),
       },
@@ -2295,191 +2125,17 @@ describe("Proser interactive Pi extension", () => {
       failingCtx,
     );
     await expect(
-      failingH.tools.get("draft_doc").execute(
+      failingH.tools.get("draft_alternatives").execute(
         "tc-both-fail",
         { doc: "README.md", lifecycle: "fresh_doc", steer_prompt: "Draft." },
         undefined,
         undefined,
         failingCtx,
       ),
-    ).rejects.toThrow(/draft_doc.*fresh 403 error/);
+    ).rejects.toThrow(/draft_alternatives.*fresh 403 error/);
   });
 
-  it("closes the taste loop: records preferenceAttribution in review.json, feeds it to Coach on next turn, and commits/dismisses via manage_taste", async () => {
-    const repo = await makeTempRepo();
-    await saveShadowRubric(repo, [
-      {
-        id: "grounded-headings",
-        title: "Grounded headings",
-        rule: "Use plain engineering headings instead of snappy slogans.",
-        status: "active",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 0.75,
-        updatedAt: "2026-12-13T00:00:00.000Z",
-      },
-      {
-        id: "drop-me",
-        title: "Temporary test rule",
-        rule: "Avoid tables entirely.",
-        status: "hypothesis",
-        source: "chat_critique",
-        evidenceCount: 1,
-        confidence: 0.5,
-        updatedAt: "2026-12-13T00:01:00.000Z",
-      },
-    ]);
-
-    const coachPrompts: string[] = [];
-    const model = { id: "editorial", provider: "openai-codex", api: "openai-responses" as const };
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, {
-      defaultRepoRoot: repo,
-      defaultDoc: "README.md",
-      llmOverride: {
-        async complete(req): Promise<LlmResponse> {
-          if (req.role === "critic") {
-            const prompt = req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
-            const aIsPlain = prompt.indexOf("Plain technical headings") < prompt.indexOf("Cold candidate");
-            const winnerSlot = aIsPlain ? "A" : "B";
-            return {
-              text: "",
-              toolCalls: [{
-                id: "pw-attr",
-                name: "submit_pairwise_review",
-                arguments: {
-                  winner: winnerSlot,
-                  scoresA: aIsPlain
-                    ? { altitude: 4, voice_anti_slop: 5, grounding: 4, concision: 4 }
-                    : { altitude: 3, voice_anti_slop: 3, grounding: 4, concision: 4 },
-                  scoresB: aIsPlain
-                    ? { altitude: 3, voice_anti_slop: 3, grounding: 4, concision: 4 }
-                    : { altitude: 4, voice_anti_slop: 5, grounding: 4, concision: 4 },
-                  rationale: "Selected draft uses plain technical headings.",
-                  remainingDefects: [],
-                  preferenceAttribution: [
-                    { id: "grounded-headings", favored: winnerSlot, note: "Plain headings beat slogans" },
-                  ],
-                },
-              }],
-              stopReason: "toolUse",
-            };
-          }
-          if (req.role === "tasteObserver") {
-            coachPrompts.push(req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n"));
-            return {
-              text: "",
-              toolCalls: [{
-                id: "coach-1",
-                name: "submit_alignment",
-                arguments: {
-                  whisper: "The author confirmed plain headings work well; consider proposing grounded-headings for TASTE.md via manage_taste.",
-                  mutations: [{ kind: "reinforce", id: "grounded-headings" }],
-                },
-              }],
-              stopReason: "toolUse",
-            };
-          }
-          return { text: "# Demo\n\nCold candidate draft.\n", toolCalls: [], stopReason: "stop" };
-        },
-      },
-    });
-
-    const ctx = {
-      ...h.makeCtx(repo),
-      model,
-      getSystemPrompt: () => "Editorial agent",
-      modelRegistry: {
-        find: () => undefined,
-        streamSimple: () => ({
-          result: async () => ({
-            stopReason: "stop" as const,
-            content: [{ type: "text" as const, text: "# Demo\n\nPlain technical headings draft." }],
-          }),
-        }),
-      },
-    };
-    await h.handlers.get("context_with_system")![0](
-      {
-        messages: [
-          { role: "system", content: "Editorial agent", timestamp: 1 },
-          { role: "user", content: [{ type: "text", text: "Draft README." }], timestamp: 2 },
-        ],
-      },
-      ctx,
-    );
-
-    const draftRes = await h.tools.get("draft_doc").execute(
-      "tc-attr",
-      { doc: "README.md", direction: "Write README with clear headings." },
-      undefined,
-      undefined,
-      ctx,
-    );
-    const reviewJson = JSON.parse(await readFile(path.join(repo, draftRes.details.runDir, "review.json"), "utf8"));
-    expect(reviewJson.pairwise.preferenceAttribution).toEqual([
-      { id: "grounded-headings", favored: "Candidate 1", note: "Plain headings beat slogans" },
-    ]);
-
-    await h.handlers.get("session_tree")![0]({}, ctx);
-    await h.handlers.get("before_agent_start")![0](
-      { prompt: "Those headings feel grounded." }, ctx,
-    );
-    expect(coachPrompts.at(-1)).not.toContain("[grounded-headings] favored Candidate 1");
-    coachPrompts.length = 0;
-    h.entries.push({ type: "message", message: { role: "toolResult", toolName: "draft_doc", details: draftRes.details } });
-    await h.handlers.get("session_tree")![0]({}, ctx);
-
-    // Next user turn feeds latestRunContext (including preferenceAttribution) to Coach
-    const beforeOut = await h.handlers.get("before_agent_start")![0](
-      { prompt: "Yes, those plain headings feel much more grounded and calm." },
-      ctx,
-    );
-    expect(coachPrompts).toHaveLength(1);
-    expect(coachPrompts[0]).toContain("[grounded-headings] favored Candidate 1");
-    expect(beforeOut.message?.content).toContain("grounded-headings");
-
-    // manage_taste lists, previews generalized wording, promotes grounded-headings into .proser/TASTE.md, and dismisses drop-me
-    const listed = await h.tools.get("manage_taste").execute("mt-1", { action: "list" }, undefined, undefined, ctx);
-    expect(listed.content[0].text).toContain("grounded-headings");
-    expect(listed.content[0].text).toContain("[ready to propose]");
-
-    const previewed = await h.tools.get("manage_taste").execute(
-      "mt-preview",
-      { action: "preview_promote", id: "grounded-headings" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(previewed.details.status).toBe("preview");
-
-    const promoted = await h.tools.get("manage_taste").execute(
-      "mt-2",
-      {
-        action: "promote",
-        id: "grounded-headings",
-        override_rule: "Use plain engineering headings instead of snappy slogans.",
-      },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(promoted.details.status).toBe("promoted");
-    const tasteMd = await readFile(path.join(repo, ".proser", "TASTE.md"), "utf8");
-    expect(tasteMd).toContain("**Grounded headings:** Use plain engineering headings instead of snappy slogans.");
-
-    const dismissed = await h.tools.get("manage_taste").execute(
-      "mt-3",
-      { action: "dismiss", id: "drop-me" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(dismissed.details.status).toBe("dismissed");
-    expect((await loadShadowRubric(repo)).some((e) => e.id === "drop-me")).toBe(false);
-  });
-
-  it("applies direct-driven wording faithfully while blindly scoring independent challengers and surfacing higher-scoring options", async () => {
+  it("saves a faithful option while blindly scoring independent challengers and surfacing higher-scoring options", async () => {
     const repo = await makeTempRepo();
     await writeFile(path.join(repo, "README.md"), "# Verdict\n\nOld intro.\n", "utf8");
     const forkPrompts: string[] = [];
@@ -2643,7 +2299,7 @@ describe("Proser interactive Pi extension", () => {
       ctx,
     );
 
-    const draftRes = await h.tools.get("draft_doc").execute(
+    const draftRes = await h.tools.get("draft_alternatives").execute(
       "tc-dd",
       {
         doc: "README.md",
@@ -2657,9 +2313,10 @@ describe("Proser interactive Pi extension", () => {
     // Faithful proposed wording is applied to disk by default (not overwritten by higher-scoring challenger or repair pass),
     // and is NOT eliminated even though it scored 2.5/5 (< 3.0).
     const onDisk = await readFile(path.join(repo, "README.md"), "utf8");
-    expect(onDisk).toContain("Modern software teams have long struggled with authorization sprawl.");
+    expect(onDisk).toContain("Old intro.");
+    expect(await readFile(path.join(repo, draftRes.details.runDir, "candidate-" + draftRes.details.recommendedCandidate + ".md"), "utf8")).toContain("Modern software teams have long struggled with authorization sprawl.");
     expect(draftRes.details.directDriven).toBe(true);
-    expect(draftRes.details.appliedCandidate).toBeGreaterThan(1);
+    expect(draftRes.details.recommendedCandidate).toBeGreaterThan(1);
 
     // Fork ran both a faithful pass and a baseline-to-beat challenger pass, and Cold Multi-Draft was told to write independently.
     expect(forkPrompts.some((p) => p.toLowerCase().includes("faithfully"))).toBe(true);
@@ -2673,9 +2330,8 @@ describe("Proser interactive Pi extension", () => {
 
     // Tool output clearly flags that Candidate 1 scored higher than the applied wording, and select_draft switches cleanly to Candidate 1.
     const outText = draftRes.content[0].text;
-    expect(outText).toContain("[applied]");
+    expect(outText).toContain("[recommended]");
     expect(outText).toContain("[requested wording]");
-    expect(outText).toContain("scored higher");
 
     const switched = await h.tools.get("select_draft").execute(
       "sd-dd",
@@ -2689,7 +2345,7 @@ describe("Proser interactive Pi extension", () => {
     expect(afterSwitch).toContain("Verdict compiles authorization policies into parameterized SQL queries.");
   });
 
-  it("surfaces unresolved remainingDefects in draft_doc output and details", async () => {
+  it("surfaces unresolved remainingDefects in draft_alternatives output and details", async () => {
     const repo = await makeTempRepo();
     await writeFile(
       path.join(repo, ".proser/config.json"),
@@ -2772,7 +2428,7 @@ describe("Proser interactive Pi extension", () => {
     const h = createHarness();
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: llm });
     const ctx = h.makeCtx(repo);
-    const res = await h.tools.get("draft_doc").execute(
+    const res = await h.tools.get("draft_alternatives").execute(
       "tc-rem",
       { doc: "README.md", direction: "Rewrite the intro." },
       undefined,
@@ -2789,162 +2445,14 @@ describe("Proser interactive Pi extension", () => {
       suggestion: "Add a short terminal snippet.",
     });
     const outText = res.content[0].text;
-    expect(outText).toContain("Remaining review notes on applied draft:");
+    expect(outText).toContain("Remaining review notes on recommended draft:");
     expect(outText).toContain("Third surviving defect.");
     expect(outText).toContain("Claim lacks a runnable example.");
     expect(outText).toContain("Add a short terminal snippet.");
-    expect(outText).not.toContain('Remaining review notes on applied draft:\n- [Intro] "First weak line."');
+    expect(outText).not.toContain('Remaining review notes on recommended draft:\n- [Intro] "First weak line."');
   });
 
-  it("routes writer, review, and product promotions via before_agent_start, manage_taste, and /proser-taste", async () => {
-    const repo = await makeTempRepo();
-    await saveShadowRubric(repo, [
-      {
-        id: "no-distal-those",
-        title: "Keep direct your/this phrasing",
-        rule: "Flag robotic distal swaps like 'those tables'.",
-        target: "review",
-        status: "active",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        updatedAt: "2026-12-15T00:00:00.000Z",
-      },
-      {
-        id: "connected-beats",
-        title: "Connect short declarative beats",
-        rule: "Join related clauses naturally instead of stacking clipped sentences.",
-        target: "writer",
-        status: "active",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        updatedAt: "2026-12-15T00:00:00.000Z",
-      },
-      {
-        id: "dialect-scope",
-        title: "Keep SQL dialect scope open",
-        rule: "Treat PostgreSQL as first-class today and SQLite as a real production backend.",
-        target: "product",
-        status: "active",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        updatedAt: "2026-12-15T00:00:00.000Z",
-      },
-      {
-        id: "readme-early-proof",
-        title: "Show runnable proof early",
-        rule: "Put a minimal runnable command in the first two screens.",
-        target: "surface",
-        surfaces: ["readme"],
-        status: "active",
-        source: "chat_critique",
-        evidenceCount: 2,
-        confidence: 2 / 3,
-        updatedAt: "2026-12-15T00:00:00.000Z",
-      },
-    ]);
-
-    const fakeLlm: LlmClient = {
-      async complete(req): Promise<LlmResponse> {
-        if (req.role === "tasteObserver") {
-          return {
-            text: "",
-            stopReason: "toolUse",
-            toolCalls: [{
-              id: "align-review",
-              name: "submit_alignment",
-              arguments: {
-                mutations: [
-                  {
-                    kind: "add",
-                    explicit: true,
-                    entry: {
-                      id: "no-license-lead",
-                      title: "Keep license out of leading adjectives",
-                      rule: "Flag leading adjectives like 'Apache 2.0-licensed' in opening sentences.",
-                      target: "review",
-                    },
-                  },
-                  {
-                    kind: "add",
-                    explicit: true,
-                    entry: {
-                      id: "quickstart-no-prereq-banner",
-                      title: "Skip prerequisite banners",
-                      rule: "Start directly with the first command instead of a prerequisites box.",
-                      target: "surface",
-                      surfaces: ["quickstart"],
-                    },
-                  },
-                ],
-              },
-            }],
-          };
-        }
-        return { text: "# Demo\n", toolCalls: [], stopReason: "stop" };
-      },
-    };
-
-    const h = createHarness();
-    registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: fakeLlm });
-    const ctx = h.makeCtx(repo);
-
-    // Explicit review and surface promotions report their actual destination files rather than .proser/TASTE.md
-    const start = await h.handlers.get("before_agent_start")![0](
-      { prompt: "Never lead opening sentences with 'Apache 2.0-licensed' as an adjective, and skip prerequisite banners on quickstarts." },
-      ctx,
-    );
-    expect(start.message?.content).toContain("Saved to .proser/REVIEW.md:");
-    expect(start.message?.content).toContain("Saved to .proser/surfaces/quickstart.md:");
-    expect(start.message?.content).not.toContain("Saved to .proser/TASTE.md:");
-    expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep license out of leading adjectives");
-    expect(await readFile(path.join(repo, ".proser/surfaces/quickstart.md"), "utf8")).toContain("Skip prerequisite banners");
-
-    // manage_taste promote omits target -> honors entry.target ("review")
-    const promotedReview = await h.tools.get("manage_taste").execute(
-      "mt-review",
-      { action: "promote", id: "no-distal-those" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(promotedReview.details.status).toBe("promoted");
-    expect(promotedReview.details.path).toBe(path.join(repo, ".proser", "REVIEW.md"));
-    expect(await readFile(path.join(repo, ".proser/REVIEW.md"), "utf8")).toContain("Keep direct your/this phrasing");
-
-    // manage_taste promote omits target -> honors entry.target ("writer")
-    const promotedWriter = await h.tools.get("manage_taste").execute(
-      "mt-writer",
-      { action: "promote", id: "connected-beats" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(promotedWriter.details.status).toBe("promoted");
-    expect(promotedWriter.details.path).toBe(path.join(repo, ".proser", "WRITER.md"));
-    expect(await readFile(path.join(repo, ".proser/WRITER.md"), "utf8")).toContain("Connect short declarative beats");
-
-    // manage_taste promote omits target -> honors entry.target ("surface") and entry.surfaces[0]
-    const promotedSurface = await h.tools.get("manage_taste").execute(
-      "mt-surface",
-      { action: "promote", id: "readme-early-proof" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(promotedSurface.details.status).toBe("promoted");
-    expect(promotedSurface.details.path).toBe(path.join(repo, ".proser", "surfaces", "readme.md"));
-    expect(await readFile(path.join(repo, ".proser/surfaces/readme.md"), "utf8")).toContain("Show runnable proof early");
-
-    // /proser-taste promote accepts explicit product target (and also defaults from entry.target)
-    await h.commands.get("proser-taste").handler("promote dialect-scope product", ctx);
-    expect(h.notices.at(-1)).toContain(path.join(".proser", "PRODUCT.md"));
-    expect(await readFile(path.join(repo, ".proser/PRODUCT.md"), "utf8")).toContain("Keep SQL dialect scope open");
-  });
-
-  it("surfaces non-blocking reviewer lintWarnings from draft_doc on passing drafts without auto-repair", async () => {
+  it("surfaces non-blocking reviewer lintWarnings from draft_alternatives on passing drafts without auto-repair", async () => {
     const repo = await makeTempRepo();
     await writeFile(
       path.join(repo, ".proser/config.json"),
@@ -3007,7 +2515,7 @@ describe("Proser interactive Pi extension", () => {
     const h = createHarness();
     registerProserPiExtension(h.fakePi, { defaultRepoRoot: repo, defaultDoc: "README.md", llmOverride: llm });
     const ctx = h.makeCtx(repo);
-    const res = await h.tools.get("draft_doc").execute(
+    const res = await h.tools.get("draft_alternatives").execute(
       "tc-lint-warn",
       { doc: "README.md", direction: "Rewrite the opening." },
       undefined,
@@ -3108,7 +2616,7 @@ describe("Proser interactive Pi extension", () => {
     };
 
     const direction = "DIR_GUARD_TOKEN: focus strictly on local CLI usage and omit billing.";
-    await h.tools.get("draft_doc").execute(
+    await h.tools.get("draft_alternatives").execute(
       "tc-dir-explore",
       { doc: "README.md", explore: true, direction },
       undefined,
@@ -3129,7 +2637,7 @@ describe("Proser interactive Pi extension", () => {
     }
   });
 
-  it("surfaces partial generationErrors in draft_doc output, details, and ui.notify", async () => {
+  it("surfaces partial generationErrors in draft_alternatives output, details, and ui.notify", async () => {
     const repo = await makeTempRepo();
     let writerCalls = 0;
     const h = createHarness();
@@ -3163,7 +2671,7 @@ describe("Proser interactive Pi extension", () => {
       },
     });
     const ctx = h.makeCtx(repo);
-    const res = await h.tools.get("draft_doc").execute(
+    const res = await h.tools.get("draft_alternatives").execute(
       "tc-partial-err",
       { doc: "README.md", direction: "Rewrite cleanly." },
       undefined,

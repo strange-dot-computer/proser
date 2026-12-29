@@ -65,6 +65,8 @@ export interface ProserScanConfig {
 }
 
 export interface ProserReviewConfig {
+  autoFix?: boolean;
+  maxAutoFixPasses?: number;
   lintPipeline?: boolean;
   lintStrategy?: "auto" | "single_pass" | "clustered" | "fanout";
   lintModeration?: boolean;
@@ -136,9 +138,9 @@ export interface DocConfig {
 export interface ProserIntentGuardConfig {
   /** Enable semantic intent classification on native bash and non-doc read calls (default: true). */
   enabled?: boolean;
-  /** Optional classifier or fast chat provider (e.g. "opencode", "vercel-ai-gateway", "typesafe", "google-ai-ultra"). */
+  /** Optional classifier or fast chat provider */
   provider?: string;
-  /** Optional classifier or fast chat model ID (e.g. "jev-1.14", "jev-1.13-free", "typesafe-ai/jev", "gemini-3.5-flash-lite"). */
+  /** Optional classifier or fast chat model ID */
   model?: string;
   /** Minimum probability/confidence to enforce a non-safe classification (default: 0.55). */
   minConfidence?: number;
@@ -156,6 +158,7 @@ export interface ProserConfig {
   intentGuard?: ProserIntentGuardConfig;
   alignmentCoach?: ProserAlignmentCoachConfig;
   review?: ProserReviewConfig;
+  exemplars?: { maxRetrieved?: number };
   writer?: ProserWriterConfig;
   guides?: ProserGuidesConfig;
   lint?: ProserLintConfig;
@@ -184,6 +187,7 @@ export interface DocStateEntry {
   writerTurnCount?: number;
   consecutiveTonalRevisions?: number;
   lastReviewFlags?: string[];
+  lastScan?: ScanSnapshot;
 }
 
 export interface ProserState {
@@ -195,6 +199,7 @@ export interface ScanLintIssue {
   line: number;
   message: string;
   detail?: string;
+  quote?: string;
 }
 
 export interface DocInventoryEntry {
@@ -607,6 +612,7 @@ export interface CompiledReviewPlan {
   rules: CompiledReviewRule[];
 }
 export interface LintFinding extends ReviewerLintWarning {
+  codeComment?: boolean;
   severity: "blocking" | "advisory";
 }
 export interface LintPipelineResult {
@@ -618,12 +624,3 @@ export interface LintPipelineResult {
   models?: { scanner?: string; moderator?: string };
   strategy?: "single_pass" | "clustered" | "fanout";
 }
-
-
-export type PatchOperation = {
-  explore_ref?: string;
-  with_text?: string;
-} & (
-  | { op: "replace_span"; span: string }
-  | { op: "replace" | "delete" | "insert_before" | "insert_after" | "move"; target: string; before?: string; after?: string }
-);

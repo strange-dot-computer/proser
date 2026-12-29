@@ -1,11 +1,13 @@
-import { createPatch } from "diff";
-import type { PatchOperation } from "../types.js";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { captureExemplar, extractExemplarPairs, queueExemplars, readPendingExemplars, retrieveExemplars, type Exemplar } from "../workspace/exemplars.js";
+import { formatReviewAndFix, reviewAndFixDocument, saveDocumentBaseline } from "../roles/review-and-fix.js";
 import { runLintPipeline, runLintPipelineWithScan } from "../roles/lint-pipeline.js";
 import { formatGuideDoctorReport, runGuideDoctor } from "../roles/guide-doctor.js";
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
+import { aborted, promisify } from "node:util";
 import {
   getCurrentSystemMessage,
   type AssistantMessage,
@@ -19,7 +21,7 @@ import { describeReviewRound, listPendingHumanReviews, markHumanReviewIngested, 
 import { createDraftClassifier, createPiAwareLlmClient } from "./model-bridge.js";
 import { PiAiClient } from "../llm/pi-ai-client.js";
 import { formatNumberedExcerpt } from "../markdown/blocks.js";
-import { assembleBlockTree, formatNumberedMarkdown, extractBlockContext, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
+import { formatNumberedMarkdown, extractBlockContext, extractPlanInvariants, extractSpanContext, isLeadSection, extractSectionContext, normalizeHeading, parseMarkdownSections } from "../markdown/sections.js";
 import { lintPlan } from "../plan/linter.js";
 import { runBlindColdReader } from "../roles/cold-reader.js";
 import {
@@ -60,9 +62,6 @@ import {
 import {
   consultCoach,
   filterShadowRubricForReviewer,
-  generalizeRuleForPromotion,
-  integrateOrientationPreference,
-  observeManualIdeDiff,
   observeUserCritique,
 } from "../roles/taste-observer.js";
 import {
@@ -71,7 +70,7 @@ import {
   runIndependentDraft,
   runZeroContextWriter,
 } from "../roles/writer.js";
-import { exploreWording, resolveExploreRef } from "../roles/wording-explorer.js";
+import { exploreWording } from "../roles/wording-explorer.js";
 import { analyzeProse, listMarkdownFiles, runStaticScan } from "../scanner/static-scanner.js";
 import type {
   DocConfig,
@@ -81,16 +80,15 @@ import type {
   ProserConfig,
   ProserState,
   ReasoningEffort,
-  RepoGuidePromotionTarget,
   ReviewerLintWarning,
   ReviewerPillarScores,
   RoleName,
-  ShadowRubricEntry,
   WriterGap,
   WriterLifecycleMode,
 } from "../types.js";
 import {
   inferSurface,
+  documentBaselineSlug,
   getRepoConfigPath,
   loadConfig,
   removeRepoDocConfig,
@@ -99,33 +97,23 @@ import {
   resolveLayeredGuides,
   resolveRoleConfig,
   resolvePlanLintOptions,
-  resolveProductGuide,
   resolveRepoPath,
   isForbiddenDocPath,
   resolveStaticScanOptions,
-  resolveTasteGuide,
   slugifyDoc,
   updateRepoDocConfig,
-  getWritableGlobalProserDir,
 } from "../workspace/config.js";
 import {
-  appendGuideBlock,
-  formatTasteRule,
-  getRepoGuideRelativeFile,
   validateAndWriteProserGuide,
-  writeRepoGuideRule,
 } from "../workspace/editorial-guides.js";
 import { analyzeWorkspaceHygiene, EDITORIAL_GUIDE_PATH } from "../workspace/guide-hygiene.js";
-import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, withFileLock, writeFileAtomic } from "../workspace/fs.js";
+import { ensureProserStateDir, fileExists, getProserStateDir, readTextIfExists, sha256, withDocLock, writeFileAtomic } from "../workspace/fs.js";
 import {
   captureManualIdeDiff,
-  dismissShadowEntry,
-  listShadowRubricEntries,
+  getWriterSnapshotPath,
   loadShadowRubric,
-  markShadowEntryPromoted,
-  withShadowRubricUpdate,
 } from "../workspace/shadow-rubric.js";
-import { loadState, saveScanSnapshot, saveState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
+import { loadState, saveVerdicts, loadVerdicts } from "../workspace/state.js";
 
 export interface PiToolResult {
   content: Array<{ type: "text"; text: string }>;
@@ -258,6 +246,7 @@ export interface PiExtensionContextLike {
     onError?: (error: Error) => void;
   }) => void;
   ui?: {
+    confirm?: (title: string, message: string) => Promise<boolean>;
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
     setStatus?: (id: string, text: string | undefined) => void;
   };
@@ -279,6 +268,7 @@ export interface ProserPiExtensionOptions {
   enablePaseo?: boolean;
   llmOverride?: LlmClient;
   execOverride?: CommandExecutor;
+  nativeMutations?: Array<(cwd: string) => PiToolDefinitionLike>;
 }
 
 const execFileAsync = promisify(execFile);
@@ -308,14 +298,12 @@ const CORE_PROSER_TOOLS = [
   "audit_guides",
   "exploration_agent",
   "coding_agent",
-  "draft_doc",
+  "draft_alternatives",
   "explore_wording",
   "select_draft",
-  "assemble_draft",
-  "patch_doc",
   "critique_doc",
   "lint_doc",
-  "manage_taste",
+  "capture_exemplar",
   "consult_coach",
   "bootstrap_workspace",
 ];
@@ -329,8 +317,6 @@ const PROSER_GUIDANCE_ROOT_FILES = new Set([
   "review.md",
   "plans.md",
 ]);
-
-const SAFE_EXEMPLAR_SURFACE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export interface WorkspaceDocSummary {
   path: string;
@@ -434,24 +420,29 @@ async function discoverWorkspaceDocs(
     return a < b ? -1 : a > b ? 1 : 0;
   });
   const results: WorkspaceDocSummary[] = [];
+  const slugCounts = new Map<string, number>();
+  for (const { slug } of byPath.values()) slugCounts.set(slug, (slugCounts.get(slug) ?? 0) + 1);
 
   for (const docPath of sortedPaths) {
     const item = byPath.get(docPath)!;
     const absDoc = resolveSafeRepoFile(repoRoot, item.entry.target);
     const planPath = item.entry.plan ?? `.proser/plans/${item.slug}.plan.md`;
     const absPlan = resolveSafeRepoFile(repoRoot, planPath);
-    const st = state.docs[item.slug];
+    const canonicalTarget = await resolveRepoPath(repoRoot, item.entry.target).catch(() => undefined);
+    const slug = canonicalTarget ? documentBaselineSlug(item.slug, canonicalTarget, state.docs) : item.slug;
+    const st = state.docs[slug]?.target === canonicalTarget ? state.docs[slug] : undefined;
     const [docContent, planExists] = await Promise.all([
       readTextIfExists(absDoc),
       fileExists(absPlan),
     ]);
-    const manualEditSinceLastWrite = Boolean(
-      st && docContent !== null && sha256(docContent) !== st.lastCompiledHash,
-    );
+    const baseline = st?.lastCompiledHash ?? (canonicalTarget && !state.docs[slug] && slugCounts.get(slug) === 1 && docContent !== null
+      ? await readTextIfExists(getWriterSnapshotPath(repoRoot, slug)).then(text => text === null ? undefined : sha256(text))
+      : undefined);
+    const manualEditSinceLastWrite = Boolean(baseline && docContent !== null && sha256(docContent) !== baseline);
 
     results.push({
       path: item.entry.target,
-      slug: item.slug,
+      slug,
       surface: item.entry.surface,
       exists: docContent !== null,
       registered: item.registered,
@@ -551,10 +542,11 @@ function latestUserText(messages: Message[]): string {
 
 function withCrossFamilyRole(
   config: ProserConfig,
-  role: "writer" | "critic",
+  role: "writer" | "critic" | "lintScanner" | "lintModerator",
   ctx: PiExtensionContextLike,
   avoid: string | string[] | undefined,
   surface: DocSurface,
+  preferCrossFamily = false,
 ): ProserConfig {
   const models = ctx.modelRegistry?.getAvailable?.() ?? [];
   return {
@@ -562,9 +554,32 @@ function withCrossFamilyRole(
     roles: {
       ...config.roles,
       [role]: resolveCrossFamilyRoleConfig(config, role, avoid,
-        ctx.model ? [ctx.model, ...models] : models, surface),
+        ctx.model ? [ctx.model, ...models] : models, surface, preferCrossFamily),
     },
   };
+}
+
+function nativeMutationPath(cwd: string, input: string): string {
+  const value = input.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+  if (value.startsWith("file://")) return fileURLToPath(value);
+  if (value === "~") return homedir();
+  return path.resolve(cwd, value.startsWith("~/") ? path.join(homedir(), value.slice(2)) : value);
+}
+
+function approvesExemplar(prompt: string, entry: Exemplar, scope: "repo" | "global", pending: boolean, pendingCount: number): boolean {
+  const request = /^(?:yes[, ]+)?(?:please\s+)?(?:save|capture|store|add)\s+([\s\S]+)$/i.exec(prompt.trim());
+  if (!request) return false;
+  const note = entry.note === undefined ? "" : "\nNote:\n" + entry.note;
+  if (note && !request[1].endsWith(note)) return false;
+  const instruction = note ? request[1].slice(0, -note.length) : request[1];
+  if (!pending) {
+    return instruction === ["exemplar to " + scope + " surface " + entry.surface,
+      "Before:", entry.before, "After:", entry.after].join("\n");
+  }
+  const selection = /^(?:(?:the )?(?:pending )?exemplar )?([\w.-]+?)(?:\s+(?:(?:in|to)\s+)?(repo|global))?[.!]?$/i.exec(instruction);
+  if (selection?.[1] === entry.id && (selection[2]?.toLowerCase() ?? "repo") === scope) return true;
+  const single = /^(?:(?:the|this|that|only)\s+)+(?:pending\s+)?exemplar(?:\s+(?:(?:in|to)\s+)?(repo|global))?[.!]?$/i.exec(instruction);
+  return pendingCount === 1 && !!single && (single[1]?.toLowerCase() ?? "repo") === scope;
 }
 
 export function registerProserPiExtension(
@@ -740,7 +755,7 @@ export function registerProserPiExtension(
         for (const entry of [...(ctx.sessionManager.getBranch?.() ?? [])].reverse()) {
           const message = (entry as { message?: { role?: string; toolName?: string; details?: { target?: unknown; runDir?: unknown } } }).message;
           const details = message?.details;
-          if (message?.role !== "toolResult" || message.toolName !== "draft_doc" || typeof details?.target !== "string" || typeof details.runDir !== "string") continue;
+          if (message?.role !== "toolResult" || message.toolName !== "draft_alternatives" || typeof details?.target !== "string" || typeof details.runDir !== "string") continue;
           if (path.resolve(repoRoot, details.target) !== path.resolve(repoRoot, targetDoc)) continue;
           const runsRoot = await realpath(path.join(getProserStateDir(repoRoot), "runs"));
           const candidate = await realpath(resolveSafeRepoFile(repoRoot, details.runDir)).catch(() => undefined);
@@ -964,7 +979,9 @@ export function registerProserPiExtension(
     }
     const { slug, entry } = resolveDocEntry(config, docArg);
     resolveSafeRepoFile(repoRoot, entry.target);
-    return { ok: true, repoRoot, config, slug, entry };
+    const canonicalTarget = await resolveRepoPath(repoRoot, entry.target);
+    const baselineSlug = documentBaselineSlug(slug, canonicalTarget, (await loadState(repoRoot)).docs);
+    return { ok: true, repoRoot, config, slug: baselineSlug, entry };
   };
 
   const formatStatusBar = (paseoEnabled: boolean, resolvedFocus?: string) => {
@@ -974,34 +991,6 @@ export function registerProserPiExtension(
 
   const intentGuard = createToolCallIntentGuard();
   const discoveredNativeTools = new Set<string>();
-  const observedDiffHashes = new Map<string, string>();
-  const pendingObservations = new Set<Promise<void>>();
-
-  const trackBackgroundObservation = (
-    task: Promise<unknown>,
-    label: string,
-    ctx?: PiExtensionContextLike,
-  ): void => {
-    const wrapped = task
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        if (ctx) {
-          notifyWarningOnce(
-            ctx,
-            `coach:${label}:${message}`,
-            `Proser ${label} failed: ${message}`,
-          );
-        } else {
-          console.error(`[proser] background ${label} failed: ${message}`);
-        }
-      })
-      .finally(() => {
-        pendingObservations.delete(wrapped);
-      });
-    pendingObservations.add(wrapped);
-  };
-
   const syncActiveTools = () => {
     for (const name of pi.getActiveTools()) {
       if (NATIVE_DISCOVERY_TOOLS.has(name)) {
@@ -1014,16 +1003,99 @@ export function registerProserPiExtension(
   const getLlm = (ctx: PiExtensionContextLike): LlmClient =>
     options?.llmOverride ?? createPiAwareLlmClient(ctx, fallbackClient);
 
+  const mutationTails = new Map<string, Promise<void>>();
+  const reservations = new Map<string, { ready: Promise<void>; release: () => void; reviewing: boolean }>();
+  const releaseMutation = (id?: string) => {
+    if (!id) return;
+    const reservation = reservations.get(id);
+    reservations.delete(id);
+    reservation?.release();
+  };
+  const nativeTargets = new Set<string>();
+  for (const createTool of options?.nativeMutations ?? []) {
+    const definition = createTool(process.cwd());
+    nativeTargets.add(definition.name);
+    pi.registerTool({
+      ...definition,
+      async execute(id, params, signal, update, ctx) {
+        const reservation = reservations.get(id);
+        if (reservation) {
+          if (signal) await Promise.race([reservation.ready, aborted(signal, reservation)]);
+          else await reservation.ready;
+        }
+        signal?.throwIfAborted();
+        return createTool(ctx.cwd).execute(id, params, signal, update, ctx);
+      },
+    });
+  }
+
   pi.on("tool_call", async (event: ToolCallEventLike, ctx) => {
     const { repoRoot, config } = await resolveWorkspace(ctx);
-    return intentGuard.evaluate(event, config, ctx, {
-      repoRoot,
-      focusedDoc,
-      latestUserTurn: currentUserTurn || latestUserTurn,
-      recentConversation: extractRecentTurns(ctx, 4),
-      humanReviewContext,
-      onDegraded: (message) => notifyWarningOnce(ctx, `intentGuard:${message}`, message),
+    const absolute = (event.toolName === "edit" || event.toolName === "write") && typeof event.input?.path === "string"
+      ? nativeMutationPath(ctx.cwd, event.input.path) : undefined;
+    const guardedEvent = absolute ? { ...event, input: { ...event.input, path: absolute } } : event;
+    const decision = await intentGuard.evaluate(guardedEvent, config, ctx, { repoRoot, focusedDoc });
+    const id = event.toolCallId;
+    if (decision) {
+      releaseMutation(id);
+      return decision;
+    }
+    if (!id || !nativeTargets.has(event.toolName) || !absolute) return;
+    const requested = path.relative(repoRoot, absolute);
+    const target = await resolveRepoPath(repoRoot, requested).catch(() => undefined);
+    if (!target) return;
+    const key = path.join(await realpath(repoRoot), target);
+    const ready = mutationTails.get(key) ?? Promise.resolve();
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    const tail = ready.then(() => promise);
+    mutationTails.set(key, tail);
+    reservations.set(id, { ready, release: resolve, reviewing: false });
+    void tail.then(() => {
+      if (mutationTails.get(key) === tail) mutationTails.delete(key);
     });
+  });
+
+  pi.on("tool_execution_end", (event: { toolCallId?: string }) => {
+    if (event.toolCallId && !reservations.get(event.toolCallId)?.reviewing) releaseMutation(event.toolCallId);
+  });
+
+  pi.on("tool_result", async (event, ctx) => {
+    const reservation = reservations.get(event.toolCallId);
+    if (reservation) reservation.reviewing = true;
+    try {
+      if (event.isError || (event.toolName !== "edit" && event.toolName !== "write") || typeof event.input?.path !== "string") return;
+      const { repoRoot, config: workspaceConfig } = await resolveWorkspace(ctx);
+      const absolute = nativeMutationPath(ctx.cwd, event.input.path);
+      const requested = path.relative(repoRoot, absolute).split(path.sep).join("/");
+      if (!/\.mdx?$/i.test(requested) || requested.startsWith(".proser/")) return;
+      const relative = await resolveRepoPath(repoRoot, requested).catch(() => undefined);
+      if (!relative || relative.startsWith(".proser/") || isForbiddenDocPath(relative) || !/\.mdx?$/i.test(relative)) return;
+      const plans = await Promise.all(Object.values(workspaceConfig.docs).flatMap(doc =>
+        doc.plan ? [resolveRepoPath(repoRoot, doc.plan).catch(() => undefined)] : []));
+      if (plans.includes(relative)) return;
+      const { slug, entry } = resolveDocEntry(workspaceConfig, relative);
+      lastActiveDoc = relative;
+      const append = (text: string) => text ? { content: [...event.content, { type: "text", text }] } : undefined;
+      try {
+        const config = (["critic", "lintScanner", "lintModerator"] as const).reduce((current, role) => {
+          try { return withCrossFamilyRole(current, role, ctx, ctx.model?.provider ?? workspaceConfig.defaults.provider, entry.surface, true); }
+          catch { return current; }
+        }, workspaceConfig);
+        const result = await reviewAndFixDocument({
+          repoRoot, slug, docConfig: { ...entry, target: relative }, config, llm: getLlm(ctx),
+          patch: event.toolName === "edit" && typeof event.details?.patch === "string" ? event.details.patch : undefined,
+          userPrompt: currentUserTurn || latestUserTurn,
+        });
+        const warning = result.warnings.find(message => /^(?:Review rule compilation|Lint scanner|Lint moderation|Fixer unavailable):/.test(message));
+        if (warning) notifyWarningOnce(ctx, "review:" + warning, warning);
+        return append(formatReviewAndFix(result));
+      } catch (error) {
+        return append("Post-write review unavailable: " + String(error));
+      }
+    } finally {
+      releaseMutation(event.toolCallId);
+    }
   });
 
   const restoreBranch = async (_event: unknown, ctx: PiExtensionContextLike) => {
@@ -1031,9 +1103,7 @@ export function registerProserPiExtension(
     workspaceNotices.clear();
     lastActiveDoc = undefined;
     latestUserTurn = "";
-    humanReviewContext = "";
     currentUserTurn = "";
-    observedDiffHashes.clear();
     const saved = readWorkspaceSession(ctx.sessionManager?.getBranch() ?? []);
     repoRootOverride = saved.repoRoot ?? defaultRepoRoot;
     focusedDoc = saved.focusedDoc === null ? undefined : saved.focusedDoc ?? defaultDoc;
@@ -1111,7 +1181,6 @@ export function registerProserPiExtension(
 
   let editorialPrefix: { context: Context; model: PiModelLike; sessionId?: string } | undefined;
   let latestUserTurn = "";
-  let humanReviewContext = "";
   let currentUserTurn = "";
   pi.on("context_with_system", (event: { messages: Array<{ role: string; content?: unknown; timestamp?: number }> }, ctx) => {
     const messages = event.messages;
@@ -1168,7 +1237,6 @@ export function registerProserPiExtension(
   pi.on("before_agent_start", async (event, ctx) => {
     editorialPrefix = undefined;
     latestUserTurn = "";
-    humanReviewContext = "";
     currentUserTurn =
       typeof event?.prompt === "string" && event.prompt.trim()
         ? event.prompt.trim()
@@ -1232,10 +1300,6 @@ export function registerProserPiExtension(
     };
 
     const reviewNotes: string[] = [];
-    const promotedRules = new Map<string, ShadowRubricEntry>();
-    const reportPromotions = (promoted?: readonly ShadowRubricEntry[]) => {
-      for (const entry of promoted ?? []) promotedRules.set(entry.id, entry);
-    };
     const pendingReviews = await listPendingHumanReviews(repoRoot).catch((error: unknown) => {
       ctx.ui?.notify?.(`Could not load draft comparisons: ${error instanceof Error ? error.message : String(error)}`, "warning");
       return [];
@@ -1245,7 +1309,7 @@ export function registerProserPiExtension(
         record.target + (record.section ? ` / ${record.section}` : ""),
         record.appliedToDoc
           ? "The legacy review applied its pick to disk."
-          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via select_draft, assemble_draft, draft_doc, or patch_doc for directed localized edits.",
+          : "Saved from blind comparison (no files modified on disk). Act on this verdict, shared feedback, and annotations via native edit/write or explicit select_draft.",
         ...await Promise.all(pendingReviewRounds(record).map(async ({ round, index }) => {
           const drafts = Object.fromEntries(await Promise.all(Object.entries(round.blindMapping).map(async ([letter, candidate]) => [letter, await readHumanReviewCandidate(repoRoot, record.runDir, candidate)])));
           return `Round ${index + 1}\n${describeReviewRound(round, drafts)}`;
@@ -1255,37 +1319,19 @@ export function registerProserPiExtension(
       try {
         const ingested = await markHumanReviewIngested(repoRoot, review.runDir, async (current) => {
           note = await reviewNote(current);
-          const { entry, slug } = resolveDocEntry(config, current.target);
-          const plan = await resolveRepoPath(repoRoot, entry.plan ?? `.proser/plans/${slug}.plan.md`);
-          const brief = /\.mdx?$/i.test(plan) ? await readTextIfExists(path.join(repoRoot, plan)) : null;
-          const rounds = pendingReviewRounds(current);
-          const excerpts = await Promise.all(rounds.flatMap(({ round, index }) =>
-            Object.entries(round.blindMapping).map(async ([letter, candidate]) => {
-              const text = await readHumanReviewCandidate(repoRoot, current.runDir, candidate);
-              const sectionName = current.section;
-              const parsed = text && sectionName ? parseMarkdownSections(text) : null;
-              const passage = parsed && sectionName
-                ? isLeadSection(sectionName)
-                  ? parsed.preamble
-                  : parsed.sections.find((section) => section.normalizedHeading === normalizeHeading(sectionName))?.content ?? text
-                : text;
-              return `Round ${index + 1} · Option ${letter} (Candidate ${candidate.rank})\n${passage?.slice(0, 4_000) ?? ""}`;
-            })));
-          const result = await observeUserCritique({
-            repoRoot, config, llm: getLlm(ctx), ctx, brief: brief ?? undefined,
-            docPath: current.target, surface: entry.surface,
-            userMessage: rounds.map(({ round }) => round.feedback).join("\n\n"),
-            humanReviewContext: [note, ...excerpts].join("\n\n"),
-          });
-          if (result.whisper) whispers.push(result.whisper);
-          reportPromotions(result.promoted);
-          await appendCoachLog({
-            trigger: "human_review", runDir: current.runDir, winner: current.winner,
-            doc: current.target, appliedToDoc: current.appliedToDoc, feedback: current.feedback,
-            rounds: rounds.map(({ round, index }) => ({ index, winner: round.winner, feedback: round.feedback, annotations: round.annotations ?? [] })),
-            classification: result.classification, whisper: result.whisper ?? null,
-            mutations: result.mutations, promoted: result.promoted ?? [],
-          });
+          const { entry } = resolveDocEntry(config, current.target);
+          for (const { round } of pendingReviewRounds(current)) {
+            if (round.winner !== "A" && round.winner !== "B" && round.winner !== "C") continue;
+            const winner = Object.entries(round.blindMapping).find(([letter]) => letter === round.winner)?.[1];
+            if (!winner) continue;
+            const after = await readHumanReviewCandidate(repoRoot, current.runDir, winner);
+            if (!after) continue;
+            for (const candidate of Object.values(round.blindMapping)) {
+              if (candidate.rank === winner.rank) continue;
+              const before = await readHumanReviewCandidate(repoRoot, current.runDir, candidate);
+              if (before) await queueExemplars(repoRoot, extractExemplarPairs(before, after, entry.surface, current.target, "accepted_compare"));
+            }
+          }
         });
         if (ingested) reviewNotes.push(note);
       } catch (error) {
@@ -1294,7 +1340,6 @@ export function registerProserPiExtension(
       }
     }
 
-    humanReviewContext = reviewNotes.join("\n\n");
     if (coachEnabled) {
       const recentTurns = extractRecentTurns(ctx);
       const runCoachSafely = async <T>(fn: () => Promise<T>, label: string): Promise<T | undefined> => {
@@ -1356,65 +1401,43 @@ export function registerProserPiExtension(
             skipped: res.skipped,
             classification: res.classification,
             whisper: res.whisper ?? null,
-            mutations: res.mutations,
-            promoted: res.promoted ?? [],
           });
         }
         if (res?.whisper) whispers.push(res.whisper);
-        reportPromotions(res?.promoted);
       }
 
-      const editedDoc =
-        (focusedResolved
-          ? docs.find((d) => d.slug === focusedResolved.slug && d.manualEditSinceLastWrite)
-          : undefined) ?? docs.find((d) => d.manualEditSinceLastWrite);
-      if (editedDoc) {
-        const diff = await captureManualIdeDiff(repoRoot, editedDoc.slug, editedDoc.path).catch(() => "");
-        if (diff) {
-          const diffKey = `${repoRoot}:${editedDoc.slug}`;
-          const diffHash = sha256(diff);
-          if (observedDiffHashes.get(diffKey) !== diffHash) {
-            observedDiffHashes.set(diffKey, diffHash);
-            const editedPlanPath = path.resolve(repoRoot, editedDoc.planPath);
-            const [brief, latestRunContext] = await Promise.all([
-              readTextIfExists(editedPlanPath).then((t) => t ?? undefined),
-              loadLatestRunContext(repoRoot, editedDoc.path, ctx),
-            ]);
-            const res = await runCoachSafely(
-              () =>
-                observeManualIdeDiff({
-                  repoRoot,
-                  unifiedDiff: diff,
-                  brief,
-                  recentTurns,
-                  latestRunContext,
-                  surface: editedDoc.surface,
-                  docPath: editedDoc.path,
-                  config,
-                  llm: getLlm(ctx),
-                  ctx,
-                }),
-              "alignment coach (manual IDE diff)",
-            );
-            if (res) {
-              await appendCoachLog({
-                trigger: "manual_ide_diff",
-                doc: editedDoc.path,
-                surface: editedDoc.surface,
-                diffChars: diff.length,
-                skipped: res.skipped,
-                classification: res.classification,
-                whisper: res.whisper ?? null,
-                mutations: res.mutations,
-                promoted: res.promoted ?? [],
-              });
-            }
-            if (res?.whisper) whispers.push(res.whisper);
-            reportPromotions(res?.promoted);
-          }
-        }
+    }
+
+    for (const doc of docs.filter(doc => doc.manualEditSinceLastWrite)) {
+      try {
+        await withDocLock(repoRoot, doc.slug, async () => {
+          const target = await resolveRepoPath(repoRoot, doc.path);
+          const safe = path.join(repoRoot, target);
+          const before = await readTextIfExists(getWriterSnapshotPath(repoRoot, doc.slug));
+          const after = await readTextIfExists(safe);
+          if (after === null || before === after) return;
+          const diff = await captureManualIdeDiff(repoRoot, doc.slug, target);
+          if (!diff || await readTextIfExists(safe) !== after) return;
+          if (before !== null) await queueExemplars(repoRoot, extractExemplarPairs(before, after, doc.surface, target, "human_edit"));
+          const scan = await runStaticScan(repoRoot, target, resolveStaticScanOptions(config), after);
+          await saveDocumentBaseline(repoRoot, doc.slug, target, after, scan);
+        });
+      } catch (error) {
+        notifyWarningOnce(ctx, "exemplar:" + String(error), "Could not capture manual edits: " + String(error));
       }
     }
+
+    const pending = await readPendingExemplars(repoRoot).catch(() => []);
+    if (pending.length) whispers.push([
+      "Offer to save a relevant human revision or comparison pick with capture_exemplar at a natural pause.",
+      ...pending.slice(-5).map(entry => "- " + entry.id + " (" + (entry.doc ?? entry.surface) + ") " +
+        JSON.stringify(entry.before.slice(0, 80)) + " -> " + JSON.stringify(entry.after.slice(0, 80))),
+    ].join("\n"));
+    const activeDoc = focusedResolved ?? (lastActiveDoc ? resolveDocEntry(config, lastActiveDoc) : undefined);
+    const docText = activeDoc ? await resolveRepoPath(repoRoot, activeDoc.entry.target)
+      .then(target => readTextIfExists(path.join(repoRoot, target))).catch(() => null) : null;
+    const exemplarContext = await retrieveExemplars(repoRoot, activeDoc?.entry.surface ?? "guide",
+      [currentUserTurn, activeDoc?.entry.target, docText?.slice(0, 24_000)].join("\n"), config.exemplars?.maxRetrieved).catch(() => "");
 
     const [hasConfig, hasProduct] = await Promise.all([
       fileExists(getRepoConfigPath(repoRoot)),
@@ -1426,7 +1449,7 @@ export function registerProserPiExtension(
       workspace: [
         `workspaceRoot: ${repoRoot}`,
         ...(repoRoot !== path.resolve(ctx.cwd) ? [
-          `Native Pi tools run from ${ctx.cwd}. Pass absolute paths under ${repoRoot} to read and navigation tools, and run shell commands from that directory.`,
+          `Native Pi tools run from ${ctx.cwd}. Pass absolute paths under ${repoRoot} to native file tools, and run shell commands from that directory.`,
         ] : []),
       ].join("\n"),
       focusedDoc: `focusedDoc: ${focusedResolved?.entry.target ?? "none (workspace-wide)"}`,
@@ -1467,25 +1490,15 @@ export function registerProserPiExtension(
     }
     lastRecalibrationSuggestion = recalibrationSuggestion;
 
-    const promotedTargets = new Set<RepoGuidePromotionTarget>(
-      [...promotedRules.values()].map((entry) => entry.target ?? "taste"),
-    );
-    const [savedProduct, savedTaste] = await Promise.all([
-      promotedTargets.has("product") ? resolveProductGuide(repoRoot, config) : Promise.resolve(guides.product),
-      promotedTargets.has("taste") ? resolveTasteGuide(repoRoot, config) : Promise.resolve(guides.taste),
-    ]);
     const guideSnapshot = {
-      "PRODUCT.md": savedProduct, "TASTE.md": savedTaste,
+      "PRODUCT.md": guides.product, "TASTE.md": guides.taste,
       "PLANS.md": guides.plan, "EDITORIAL.md": guides.editorial,
     };
     const notices = workspaceNotices.get(repoRoot) ?? new Set<string>();
     workspaceNotices.delete(repoRoot);
     if (previousGuides) {
       for (const [file, content] of Object.entries(guideSnapshot)) {
-        const promotedToThisGuide =
-          (file === "TASTE.md" && promotedTargets.has("taste")) ||
-          (file === "PRODUCT.md" && promotedTargets.has("product"));
-        if (content !== previousGuides[file] && !promotedToThisGuide) {
+        if (content !== previousGuides[file]) {
           notices.add(`Editorial guide changed: ${file}. Check the current guide before relying on the session snapshot.`);
         }
       }
@@ -1493,28 +1506,15 @@ export function registerProserPiExtension(
     previousGuides = guideSnapshot;
     previousWorkspaceContext = workspaceContext;
     contextLines.push(...notices);
-    if (promotedRules.size) {
-      const byFile = new Map<string, ShadowRubricEntry[]>();
-      for (const entry of promotedRules.values()) {
-        const file = `.proser/${getRepoGuideRelativeFile(entry.target ?? "taste", entry.surfaces?.[0])}`;
-        const list = byFile.get(file) ?? [];
-        list.push(entry);
-        byFile.set(file, list);
-      }
-      for (const [file, entries] of byFile.entries()) {
-        whispers.push(`Saved to ${file}:\n` + entries
-          .map(({ title, rule }) => `- ${title}: ${rule}`).join("\n"));
-      }
-    }
-
     return {
       systemPrompt,
-      ...(contextLines.length > 0 || whispers.length > 0 || reviewNotes.length > 0
+      ...(contextLines.length > 0 || whispers.length > 0 || reviewNotes.length > 0 || exemplarContext
         ? {
             message: {
               customType: "editorial_alignment",
               content: [
                 ...(contextLines.length ? [`## Workspace & focus context\n${contextLines.join("\n")}`] : []),
+                ...(exemplarContext ? ["## Author-approved before/after exemplars\n" + exemplarContext] : []),
                 ...(reviewNotes.length ? [`## Human draft review\n${reviewNotes.join("\n\n")}`] : []),
                 ...(whispers.length ? [`## Alignment note\n${whispers.join("\n\n")}`] : []),
               ].join("\n\n"),
@@ -2041,7 +2041,7 @@ export function registerProserPiExtension(
     name: "coding_agent",
     label: "Coding Agent",
     description:
-      "Delegate engineering tasks (code changes, builds, tests, snippet verification, git/PR work, or other repo tasks) to a regular coding agent with full repository tools and skills. Keep documentation prose drafting in draft_doc.",
+      "Delegate engineering tasks (code changes, builds, tests, snippet verification, git/PR work, or other repo tasks) to a regular coding agent with full repository tools and skills. Use native edit and write for documentation prose.",
     parameters: {
       type: "object",
       properties: {
@@ -2087,10 +2087,10 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "draft_doc",
-    label: "Draft Document",
+    name: "draft_alternatives",
+    label: "Draft Alternatives",
     description:
-      "Generate multiple distinct draft options from the agreed editorial direction, score and rank them on a 1-5 rubric against a cold reader, apply Candidate 1, and return the top ranked options (truncated if long) so you can inspect alternatives or switch with select_draft.",
+      "Generate multiple distinct draft options from the agreed editorial direction, score and rank them on a 1-5 rubric against a cold reader, and save the ranked options for inspection or explicit selection.",
     parameters: {
       type: "object",
       properties: {
@@ -2168,34 +2168,7 @@ export function registerProserPiExtension(
         const block = typeof params.block === "string" ? params.block : undefined;
         const angles = Array.isArray(params.angles) ? params.angles.map(String) : [];
         const peerDocs = Array.isArray(params.peer_docs) ? params.peer_docs.map(String) : undefined;
-        const background = typeof params.background === "string" ? params.background : undefined;
         const llm = getLlm(ctx);
-
-        const coachEnabled =
-          alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
-        const preWriteDiff = coachEnabled
-          ? await captureManualIdeDiff(repoRoot, slug, entry.target).catch(() => "")
-          : "";
-        if (preWriteDiff) {
-          const diffKey = `${repoRoot}:${slug}`;
-          const diffHash = sha256(preWriteDiff);
-          if (observedDiffHashes.get(diffKey) !== diffHash) {
-            observedDiffHashes.set(diffKey, diffHash);
-            trackBackgroundObservation(
-              observeManualIdeDiff({
-                repoRoot,
-                unifiedDiff: preWriteDiff,
-                surface: entry.surface,
-                docPath: entry.target,
-                config,
-                llm,
-                ctx,
-              }),
-              "alignment coach (pre-write manual IDE diff)",
-              ctx,
-            );
-          }
-        }
 
         const absolutePath = path.resolve(repoRoot, entry.target);
         if (await isShadowRubricPath(repoRoot, absolutePath)) {
@@ -2203,6 +2176,15 @@ export function registerProserPiExtension(
         }
         const beforeOnDisk = await readTextIfExists(absolutePath);
         const before = beforeOnDisk ?? "";
+        const parsedDocument = section ? parseMarkdownSections(before) : undefined;
+        const localContext = section && isLeadSection(section) ? parsedDocument?.preamble
+          : parsedDocument?.sections.find(part => part.normalizedHeading === normalizeHeading(section ?? ""))?.content
+          ?? before.slice(0, 24_000);
+        const exemplarContext = await retrieveExemplars(repoRoot, entry.surface,
+          [direction, section, span, block, localContext, currentUserTurn, entry.target].filter(Boolean).join("\n"), config.exemplars?.maxRetrieved);
+        const background = [typeof params.background === "string" ? params.background : "",
+          exemplarContext ? "Author-approved before/after exemplars:\n" + exemplarContext : ""].filter(Boolean).join("\n") || undefined;
+
         if (block !== undefined) {
           try {
             if (section || span !== undefined) throw new Error("Provide either section, span, or block.");
@@ -2273,6 +2255,7 @@ export function registerProserPiExtension(
                   repoRoot,
                   docConfig: entry,
                   direction,
+                  background,
                   targetSection: section, targetSpan: span, targetBlock: block,
                   mode: "faithful",
                 });
@@ -2335,6 +2318,7 @@ export function registerProserPiExtension(
                 repoRoot,
                 docConfig: entry,
                 direction,
+                background,
                 targetSection: section, targetSpan: span, targetBlock: block,
                 mode: "default",
               });
@@ -2417,7 +2401,7 @@ export function registerProserPiExtension(
               content: [
                 {
                   type: "text",
-                  text: `${workspace}\nWriter needs more information before updating ${absolutePath}:\n${JSON.stringify(collectedGaps, null, 2)}`,
+                  text: `${workspace}\nWriter needs more information to draft alternatives for ${absolutePath}:\n${JSON.stringify(collectedGaps, null, 2)}`,
                 },
               ],
               details: { status: "needs_info", absolutePath, gaps: collectedGaps },
@@ -2670,12 +2654,12 @@ export function registerProserPiExtension(
         let preRepairMarkdown: string | undefined;
         let repairAppliedFindings: EditorialCritiqueFinding[] = [];
         const faithfulIdx = directDriven ? ranked.findIndex((cand) => cand.isProposedFaithful) : -1;
-        const appliedIndex = faithfulIdx >= 0 ? faithfulIdx : 0;
-        const appliedRank = appliedIndex + 1;
-        const appliedCand = ranked[appliedIndex]!;
+        const recommendedIndex = faithfulIdx >= 0 ? faithfulIdx : 0;
+        const recommendedRank = recommendedIndex + 1;
+        const recommendedDraft = ranked[recommendedIndex]!;
 
-        const passageNorm = section || span || block ? appliedCand.passage.replace(/\s+/g, " ") : undefined;
-        const actionableFindings = appliedCand.isProposedFaithful
+        const passageNorm = section || span || block ? recommendedDraft.passage.replace(/\s+/g, " ") : undefined;
+        const actionableFindings = recommendedDraft.isProposedFaithful
           ? []
           : repairFindings
               .filter(({ quote }) => !(section || span || block) || (quote && passageNorm?.includes(quote.replace(/\s+/g, " "))))
@@ -2691,8 +2675,8 @@ export function registerProserPiExtension(
             allowResearchTools,
             exec: options?.execOverride,
             lifecycle: effectiveLifecycle,
-            targetSection: section, targetSpan: span ? appliedCand.passage : undefined, targetBlock: block,
-            draftBase: appliedCand.after,
+            targetSection: section, targetSpan: span ? recommendedDraft.passage : undefined, targetBlock: block,
+            draftBase: recommendedDraft.after,
             dryRun: true,
             background,
             steerPrompt: actionableFindings
@@ -2700,9 +2684,9 @@ export function registerProserPiExtension(
               .join("\n\n"),
           });
           if (repaired.status === "ok") {
-            preRepairMarkdown = appliedCand.after;
-            appliedCand.after = repaired.after;
-            appliedCand.passage = repaired.passage ?? repaired.after;
+            preRepairMarkdown = recommendedDraft.after;
+            recommendedDraft.after = repaired.after;
+            recommendedDraft.passage = repaired.passage ?? repaired.after;
             repairApplied = true;
             repairAppliedFindings = actionableFindings;
           }
@@ -2713,31 +2697,11 @@ export function registerProserPiExtension(
           throw new Error(`Document changed while drafting: ${absolutePath}`);
         }
 
-        const nextTurnCount = (state?.writerTurnCount ?? 0) + 1;
-        await publishWriterDraft({
-          repoRoot,
-          docSlug: slug,
-          docConfig: entry,
-          markdown: appliedCand.after,
-          turnCount: nextTurnCount,
-          consecutiveTonalRevisions: 0,
-          planContent,
-        });
-
-        const { postLint, postScan, warning: postLintWarning } = await postPublishScan(repoRoot, entry, config, llm, appliedCand.after);
-        await saveScanSnapshot(repoRoot, slug, postScan);
-        const latestState = await loadState(repoRoot);
-        if (latestState.docs[slug]) {
-          latestState.docs[slug].lastReviewFlags = Array.from(
-            new Set(postScan.lintIssues.map((i) => `lint:${i.kind}`)),
-          );
-          await saveState(repoRoot, latestState);
-        }
+        const { postLint, postScan, warning: postLintWarning } = await postPublishScan(repoRoot, entry, config, llm, recommendedDraft.after);
 
         // Persist blind ranked candidate files + provenance-complete review.json
-        let runDirRel: string | undefined;
-        const savedFiles: string[] = [];
-        try {
+        let runDirRel: string;
+        {
           const runsParent = path.join(await ensureProserStateDir(repoRoot), "runs", slugifyDoc(entry.target));
           await mkdir(runsParent, { recursive: true });
           const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -2747,7 +2711,6 @@ export function registerProserPiExtension(
 
           ranked.forEach((cand, idx) => {
             const filename = `candidate-${idx + 1}.md`;
-            savedFiles.push(filename);
             writes.push(writeFileAtomic(path.join(runAbs, filename), cand.after));
           });
           if (repairApplied && preRepairMarkdown !== undefined) {
@@ -2762,12 +2725,12 @@ export function registerProserPiExtension(
             block: block ?? null,
             explore,
             directDriven,
-            appliedCandidate: appliedRank,
+            recommendedCandidate: recommendedRank,
             collapsed,
             candidateCount: candidates.length,
             ranked: ranked.map((cand, idx) => ({
               rank: idx + 1,
-              applied: idx === appliedIndex,
+              recommended: idx === recommendedIndex,
               proposedFaithful: Boolean(cand.isProposedFaithful),
               file: `candidate-${idx + 1}.md`,
               source: cand.source,
@@ -2802,12 +2765,8 @@ export function registerProserPiExtension(
               lintIssues: postScan.lintIssues,
             },
           };
-          writes.push(
-            writeFileAtomic(path.join(runAbs, "review.json"), `${JSON.stringify(reviewPayload, null, 2)}\n`),
-          );
           await Promise.all(writes);
-        } catch {
-          runDirRel = undefined;
+          await writeFileAtomic(path.join(runAbs, "review.json"), `${JSON.stringify(reviewPayload, null, 2)}\n`);
         }
 
         // Format blind inline previews for the top N (up to 3) ranked candidates
@@ -2834,13 +2793,7 @@ export function registerProserPiExtension(
           ? `${COMPARE_HEADER_COPY.title}${runDirRel ? ` ${runDirRel}` : ""}`
           : undefined;
 
-        const headerLines: string[] = [
-          appliedCand.isProposedFaithful && appliedRank > 1
-            ? `${workspace} Updated ${absolutePath} (applied Candidate ${appliedRank} of ${ranked.length} matching requested wording; blind Candidate 1 scored higher: ${(ranked[0]!.average ?? 0).toFixed(1)}/5 vs ${(appliedCand.average ?? 0).toFixed(1)}/5 - inspect alternatives below and consider switching with select_draft or offering Candidate 1 to the author).`
-            : appliedCand.isProposedFaithful
-              ? `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length} matching requested wording; ranked #1${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`
-              : `${workspace} Updated ${absolutePath} (applied Candidate 1 of ${ranked.length}${eliminated.length > 0 ? `, ${eliminated.length} weaker option(s) dropped` : ""}).`,
-        ];
+        const headerLines = [`${workspace} Generated ${ranked.length} candidate(s) for ${absolutePath}. Choose wording with native edit/write or explicitly apply a candidate with select_draft.`];
         if (compareCommand) headerLines.push(`Offer the author a blind comparison alongside the angle tradeoffs. Run \`${compareCommand}\`.`);
         if (ranked.length >= 2 && pairwiseRationale) {
           headerLines.push(
@@ -2853,14 +2806,14 @@ export function registerProserPiExtension(
             `Summary: ${ranked[0]!.summary}`,
           );
         }
-        if (appliedCand.isProposedFaithful && appliedCand.findings?.length) {
+        if (recommendedDraft.isProposedFaithful && recommendedDraft.findings?.length) {
           headerLines.push(
-            `Review notes on requested wording: ${appliedCand.findings.slice(0, 2).map((f) => f.detail).join("; ")}`,
+            `Review notes on requested wording: ${recommendedDraft.findings.slice(0, 2).map((f) => f.detail).join("; ")}`,
           );
         }
         if (repairApplied) {
           headerLines.push(
-            `Repairs applied to Candidate ${appliedRank}: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
+            `Repairs applied to Candidate ${recommendedRank}: ${repairAppliedFindings.length} (${repairAppliedFindings.map((f) => f.detail).join("; ")})`,
           );
         }
         const appliedFindingsSet = new Set(repairAppliedFindings);
@@ -2871,10 +2824,10 @@ export function registerProserPiExtension(
             .filter((q): q is string => Boolean(q)),
         );
         const droppedQuoteKeys = new Set((postLint?.dropped ?? []).map(d => normalizeForQuoteMatch(d.quote)));
-        const reviewerWarnings = (appliedCand.lintWarnings ?? []).filter((warning) => {
+        const reviewerWarnings = (recommendedDraft.lintWarnings ?? []).filter((warning) => {
           const quoteKey = warning.quote.trim().replace(/\s+/g, " ").toLowerCase();
           if (unresolvedQuoteKeys.has(quoteKey) || droppedQuoteKeys.has(normalizeForQuoteMatch(warning.quote))) return false;
-          return isQuoteGroundedInDoc(warning.quote, appliedCand.after);
+          return isQuoteGroundedInDoc(warning.quote, recommendedDraft.after);
         });
         const survivingLintWarnings = mergeLintWarnings(postLint?.findings, reviewerWarnings, Infinity) ?? [];
         if (postLint?.warnings.length) headerLines.push(...postLint.warnings);
@@ -2890,13 +2843,13 @@ export function registerProserPiExtension(
           );
           const errorSummary = generationErrors.map((e) => `${e.label}: ${e.error}`).join("; ");
           ctx.ui?.notify?.(
-            `draft_doc: ${generationErrors.length} candidate(s) failed${fallbackNote}: ${errorSummary}`,
+            `draft_alternatives: ${generationErrors.length} candidate(s) failed${fallbackNote}: ${errorSummary}`,
             "warning",
           );
         }
         if (unresolvedDefects.length > 0) {
           headerLines.push(
-            "Remaining review notes on applied draft:",
+            "Remaining review notes on recommended draft:",
             ...unresolvedDefects.slice(0, 3).map((f) => {
               const parts = [
                 f.section ? `[${f.section}]` : "",
@@ -2945,8 +2898,8 @@ export function registerProserPiExtension(
         for (let i = 0; i < Math.min(MAX_INLINE_CANDIDATES, ranked.length); i++) {
           shownIndexes.push(i);
         }
-        if (!shownIndexes.includes(appliedIndex)) {
-          shownIndexes.push(appliedIndex);
+        if (!shownIndexes.includes(recommendedIndex)) {
+          shownIndexes.push(recommendedIndex);
         }
         const candidateBlocks = shownIndexes.map((idx) => {
           const cand = ranked[idx]!;
@@ -2955,7 +2908,7 @@ export function registerProserPiExtension(
           const previewSource = section || span || block ? formatNumberedExcerpt(cand.after, before) : formatNumberedMarkdown(cand.after);
           const scoreLabel = cand.average !== undefined ? `${cand.average.toFixed(1)}/5` : "unscored";
           const tags = [
-            ...(idx === appliedIndex ? ["[applied]"] : []),
+            ...(idx === recommendedIndex ? ["[recommended]"] : []),
             ...(cand.isProposedFaithful ? ["[requested wording]"] : []),
           ].join(" ");
           return [
@@ -2981,12 +2934,12 @@ export function registerProserPiExtension(
             target: entry.target,
             absolutePath,
             directDriven,
-            appliedCandidate: appliedRank,
+            recommendedCandidate: recommendedRank,
             candidates: shownIndexes.map((idx) => {
               const cand = ranked[idx]!;
               return {
                 rank: idx + 1,
-                applied: idx === appliedIndex,
+                recommended: idx === recommendedIndex,
                 proposedFaithful: Boolean(cand.isProposedFaithful),
                 angle: cand.angle,
                 average: cand.average ?? null,
@@ -3000,8 +2953,7 @@ export function registerProserPiExtension(
             remainingDefects: unresolvedDefects,
             generationErrors,
             ...(survivingLintWarnings.length > 0 ? { lintWarnings: survivingLintWarnings } : {}),
-            turnCount: nextTurnCount,
-            ...(postLint ? { postLint } : {}),
+              ...(postLint ? { postLint } : {}),
             lintIssues: postScan.lintIssues,
             gaps: collectedGaps,
             ...(runDirRel ? { runDir: runDirRel } : {}),
@@ -3012,222 +2964,10 @@ export function registerProserPiExtension(
   });
 
   pi.registerTool({
-    name: "patch_doc",
-    label: "Patch Document",
-    description: "Apply localized block or exact-span edits atomically. Use explore_ref for selected wording; use draft_doc for open-ended drafting.",
-    parameters: {
-      type: "object",
-      properties: {
-        doc: { type: "string", description: "Repo-relative Markdown path or configured slug. Defaults to the focused document." },
-        reason: { type: "string", description: "Editorial reason recorded with patch provenance." },
-        provider: { type: "string" },
-        model: { type: "string" },
-        reasoning: { type: "string", enum: ["none", "low", "medium", "high"] },
-        ops: { type: "array", minItems: 1, description: "Atomic operations using original document coordinates.", items: { type: "object", properties: {
-          op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move", "replace_span"], description: "Block operation or exact-span replacement." },
-          target: { type: "string", description: "Original numbered block ID or range, such as 2.1..2.2." },
-          span: { type: "string", description: "Exact text for replace_span. Must occur exactly once in the original document." },
-          before: { type: "string", description: "Original destination block ID for move before." },
-          after: { type: "string", description: "Original destination block ID for move after. Supply exactly one destination." },
-          with_text: { type: "string", description: "Replacement or insertion text. With explore_ref, applies this seam-adjusted text while retaining option provenance." },
-          explore_ref: { type: "string", description: "Persisted wording option in explore:<id>:<rank> format. Supplies exact option text unless with_text is given." },
-        }, required: ["op"] } },
-      },
-      required: ["ops"],
-    },
-    async execute(_id, params, signal, _upd, ctx) {
-      try {
-        const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
-        if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
-        const { repoRoot, slug, entry } = target;
-        lastActiveDoc = entry.target;
-        const config = applyPerCallRoleOverride(target.config, ["critic", "lintScanner", "lintModerator"], params, ctx);
-        const relative = path.relative(path.resolve(repoRoot), path.resolve(repoRoot, entry.target)).split(path.sep).join("/");
-        const realRelative = await resolveRepoPath(repoRoot, entry.target);
-        for (const candidate of [relative, realRelative]) {
-          if (!/\.mdx?$/i.test(candidate) || candidate.startsWith(".proser/") || isForbiddenDocPath(candidate)) {
-            throw new Error("Unsafe patch document path: " + entry.target);
-          }
-        }
-        return await withDocLock(repoRoot, slug, async () => {
-          const ops = params.ops as PatchOperation[];
-          if (!Array.isArray(ops) || !ops.length) throw new Error("Provide non-empty patch operations.");
-          const before = await readTextIfExists(path.resolve(repoRoot, entry.target));
-          if (before === null) throw new Error("Document does not exist.");
-          const resolved = await Promise.all(ops.map(async op => {
-            if (!["replace", "delete", "insert_before", "insert_after", "move", "replace_span"].includes(op.op)) throw new Error("Unknown patch operation.");
-            if (op.op !== "replace_span" && typeof op.target !== "string") throw new Error("A block operation requires a target.");
-            if (["delete", "move"].includes(op.op) && (op.explore_ref !== undefined || op.with_text !== undefined)) throw new Error("Delete and move cannot introduce text.");
-            if (Object.hasOwn(op, "with")) throw new Error("Use explore_ref or with_text for patch content.");
-            const explored = op.explore_ref ? await resolveExploreRef(repoRoot, entry.target, op.explore_ref) : undefined;
-            return { ...op, with_text: op.with_text ?? explored };
-          }));
-          const blockOps = resolved.filter(op => op.op !== "replace_span");
-          const spans = resolved.filter(op => op.op === "replace_span");
-          const ranges: { start: number; end: number }[] = [];
-          for (const op of spans) {
-            const start = before.indexOf(op.span);
-            if (!op.span || start < 0 || before.indexOf(op.span, start + 1) >= 0 || op.with_text === undefined) throw new Error("A replacement span must match uniquely and supply text.");
-            const end = start + op.span.length;
-            if (ranges.some(range => start < range.end && end > range.start)) throw new Error("Overlapping spans.");
-            for (const block of blockOps) {
-              const range = extractBlockContext(before, block.target);
-              if (start < range.end && end > range.start) throw new Error("Overlapping block and span operations.");
-            }
-            ranges.push({ start, end });
-          }
-          let markdown = blockOps.length ? assembleBlockTree({ sources: { current: before }, base: "current", ops: blockOps }) : before;
-          const replacements = spans.map(op => {
-            const start = markdown.indexOf(op.span);
-            if (start < 0 || markdown.indexOf(op.span, start + 1) >= 0) throw new Error("Span changed during block assembly.");
-            return { start, end: start + op.span.length, text: op.with_text! };
-          }).sort((a, b) => b.start - a.start);
-          for (const replacement of replacements) {
-            markdown = markdown.slice(0, replacement.start) + replacement.text + markdown.slice(replacement.end);
-          }
-          signal?.throwIfAborted();
-          if (await readTextIfExists(path.resolve(repoRoot, entry.target)) !== before) throw new Error("Document changed during patch preparation.");
-          const state = (await loadState(repoRoot)).docs[slug];
-          await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
-            turnCount: state?.writerTurnCount ?? 1, consecutiveTonalRevisions: 0,
-            planContent: entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null });
-          const llm = getLlm(ctx);
-          const { postLint, postScan, warning } = await postPublishScan(repoRoot, entry, config, llm, markdown);
-          const persistenceWarnings: string[] = [];
-          try {
-            await saveScanSnapshot(repoRoot, slug, postScan);
-          } catch (error) { persistenceWarnings.push("Scan snapshot: " + String(error)); }
-          try {
-            const latest = await loadState(repoRoot);
-            if (latest.docs[slug]) {
-              latest.docs[slug].lastReviewFlags = [...new Set(postScan.lintIssues.map(i => `lint:${i.kind}`))];
-              await saveState(repoRoot, latest);
-            }
-          } catch (error) { persistenceWarnings.push("Review flags: " + String(error)); }
-          let seamReview: { findings: string[]; warning?: string } = { findings: [] };
-          try {
-            const role = resolveRoleConfig(config, "critic");
-            const guides = await resolveLayeredGuides(repoRoot, config, entry.surface);
-            const response = await llm.complete({ role: "critic", ...role,
-              systemPrompt: "Review only newly introduced seam/transition glitches, repetition across neighboring passages, and terminology or factual regressions. Return JSON {findings: string[]}. Empty findings when clean. " + [guides.product, guides.taste, guides.surface, guides.review].filter(Boolean).join("\n\n"),
-              messages: [{ role: "user", content: createPatch(entry.target, before, markdown) + "\nPatched document:\n" + markdown }],
-            });
-            if (response.stopReason === "error") throw new Error("Critic failed.");
-            const parsed = JSON.parse(response.text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
-            if (!Array.isArray(parsed.findings) || !parsed.findings.every((f: unknown) => typeof f === "string")) throw new Error("Invalid seam review.");
-            seamReview = { findings: parsed.findings };
-          } catch (error) { seamReview.warning = "Seam review unavailable: " + String(error); }
-          const provenance = { trigger: "doc_patch", doc: entry.target, timestamp: new Date().toISOString(), ops, exploreRefs: ops.flatMap(op => op.explore_ref ? [op.explore_ref] : []), reason: params.reason, postLint, seamReview };
-          try {
-            await appendFile(path.join(await ensureProserStateDir(repoRoot), "coach-log.jsonl"), JSON.stringify(provenance) + "\n");
-          } catch (error) { persistenceWarnings.push("Coach log: " + String(error)); }
-          return { content: [{ type: "text", text: [`Patched ${entry.target} (${ops.length} operations). Static scan found ${postScan.lintIssues.length} lint issues.`, ...formatPostLint(postLint, warning), ...seamReview.findings.map(f => "Seam review: " + f), ...(seamReview.warning ? [seamReview.warning] : []), ...persistenceWarnings].join("\n") }], details: { ...provenance, published: true, postScan, persistenceWarnings, lintWarnings: postLint?.findings ?? [] } };
-        });
-      } catch (error) {
-        return { content: [{ type: "text", text: String(error) }], details: { error: "patch_failed" } };
-      }
-    },
-  });
-
-  pi.registerTool({
-    name: "assemble_draft",
-    label: "Assemble Draft",
-    description: "Combine numbered Markdown blocks from current text and ranked candidates. Use pick for an ordered sequence or base and ops to patch original block coordinates.",
-    parameters: {
-      type: "object",
-      properties: {
-        doc: { type: "string" },
-        run_dir: { type: "string" },
-        base: { type: "string" },
-        pick: { type: "array", items: { anyOf: [
-          { type: "string" }, { type: "object", properties: { from: { type: "string" }, block: { type: "string" }, text: { type: "string" }, explore_ref: { type: "string" } } },
-        ] }, description: "Ordered source:block references or inline text bridges." },
-        ops: { type: "array", items: { type: "object", properties: {
-          op: { type: "string", enum: ["replace", "delete", "insert_before", "insert_after", "move"] },
-          target: { type: "string" }, with: { type: "string" }, with_text: { type: "string" }, explore_ref: { type: "string" },
-          before: { type: "string" }, after: { type: "string" },
-        }, required: ["op", "target"] } },
-        include_frontmatter: { type: "boolean" },
-        reason: { type: "string" },
-      },
-      required: ["run_dir"],
-    },
-    async execute(_id, params, signal, _upd, ctx) {
-      const target = await resolveTargetDoc(ctx, typeof params.doc === "string" ? params.doc : undefined);
-      if (!target.ok) return { content: [{ type: "text", text: target.message }], details: { error: "missing_doc" } };
-      const { repoRoot, slug, entry, config } = target;
-      lastActiveDoc = entry.target;
-      try {
-        return await withDocLock(repoRoot, slug, async () => {
-          const runsRoot = path.resolve(getProserStateDir(repoRoot), "runs");
-          const runAbs = path.resolve(repoRoot, String(params.run_dir));
-          const rel = path.relative(runsRoot, runAbs);
-          const realRun = await realpath(runAbs);
-          if (rel.split(path.sep).length !== 2 || rel.startsWith("..") || path.isAbsolute(rel) ||
-              realRun !== path.join(await realpath(repoRoot), path.relative(path.resolve(repoRoot), runAbs))) throw new Error("Invalid run directory.");
-          const reviewPath = await realpath(path.join(realRun, "review.json"));
-          if (!reviewPath.startsWith(realRun + path.sep)) throw new Error("Invalid review file.");
-          const review = JSON.parse(await readTextIfExists(reviewPath) ?? "{}");
-          if (review.target !== entry.target) throw new Error("Run belongs to another document.");
-          const sources: Record<string, string> = { current: await readTextIfExists(path.resolve(repoRoot, entry.target)) ?? "" };
-          for (const file of await readdir(realRun)) {
-            const match = /^candidate-(\d+)\.md$/.exec(file);
-            if (!match) continue;
-            const candidate = await realpath(path.join(realRun, file));
-            if (!candidate.startsWith(realRun + path.sep)) throw new Error("Invalid candidate path.");
-            const text = await readTextIfExists(candidate);
-            if (text !== null) sources[match[1]] = sources[`candidate-${match[1]}`] = text;
-          }
-          const operations = {
-            base: typeof params.base === "string" ? params.base : undefined,
-            pick: Array.isArray(params.pick) ? params.pick : undefined,
-            ops: Array.isArray(params.ops) ? params.ops : undefined,
-            include_frontmatter: typeof params.include_frontmatter === "boolean" ? params.include_frontmatter : undefined,
-          };
-          for (const op of operations.ops ?? []) {
-            if (op.explore_ref) {
-              const explored = await resolveExploreRef(repoRoot, entry.target, op.explore_ref);
-              op.with_text ??= explored;
-            }
-          }
-          for (const pick of operations.pick ?? []) {
-            if (typeof pick === "object" && pick.explore_ref) {
-              const explored = await resolveExploreRef(repoRoot, entry.target, pick.explore_ref);
-              pick.text ??= explored;
-            }
-          }
-          const markdown = assembleBlockTree({ sources, ...operations });
-          signal?.throwIfAborted();
-          const state = (await loadState(repoRoot)).docs[slug];
-          await publishWriterDraft({ repoRoot, docSlug: slug, docConfig: entry, markdown,
-            turnCount: state?.writerTurnCount ?? 1, consecutiveTonalRevisions: 0,
-            planContent: entry.plan ? await readTextIfExists(path.resolve(repoRoot, entry.plan)) : null });
-          const { postLint, postScan, lintWarnings, warning } = await postPublishScan(repoRoot, entry, config, getLlm(ctx), markdown);
-          await saveScanSnapshot(repoRoot, slug, postScan);
-          const latest = await loadState(repoRoot);
-          if (latest.docs[slug]) {
-            latest.docs[slug].lastReviewFlags = [...new Set(postScan.lintIssues.map(i => `lint:${i.kind}`))];
-            await saveState(repoRoot, latest);
-          }
-          const provenance = { ...operations, reason: params.reason ?? null, timestamp: new Date().toISOString() };
-          review.assembledOverride = provenance;
-          review.postLint = postLint;
-          review.postScan = { lintIssues: postScan.lintIssues };
-          await writeFileAtomic(reviewPath, JSON.stringify(review, null, 2) + "\n");
-          await appendFile(path.join(await ensureProserStateDir(repoRoot), "coach-log.jsonl"), JSON.stringify({ trigger: "draft_assembly", doc: entry.target, runDir: path.relative(repoRoot, runAbs), ...provenance }) + "\n");
-          return { content: [{ type: "text", text: [`Assembled ${entry.target}. Static scan found ${postScan.lintIssues.length} lint issues.`, ...formatPostLint(postLint, warning)].join("\n") }], details: { postScan, postLint, lintWarnings, assembledOverride: provenance } };
-        });
-      } catch (error) {
-        return { content: [{ type: "text", text: String(error) }], details: { error: "assembly_failed" } };
-      }
-    },
-  });
-
-  pi.registerTool({
     name: "select_draft",
     label: "Select Draft Candidate",
     description:
-      "Apply another ranked candidate from a previous draft_doc run (for example Candidate 2 or 3) to the target document.",
+      "Apply another ranked candidate from a previous draft_alternatives run (for example Candidate 2 or 3) to the target document.",
     parameters: {
       type: "object",
       properties: {
@@ -3237,7 +2977,7 @@ export function registerProserPiExtension(
         },
         run_dir: {
           type: "string",
-          description: "Repo-relative run directory returned by draft_doc (e.g. .proser/state/runs/readme/...).",
+          description: "Repo-relative run directory returned by draft_alternatives (e.g. .proser/state/runs/readme/...).",
         },
         candidate: {
           type: "integer",
@@ -3304,13 +3044,16 @@ export function registerProserPiExtension(
       }
 
       return withDocLock(repoRoot, slug, async () => {
-        const state = (await loadState(repoRoot)).docs[slug];
+        const canonicalTarget = await resolveRepoPath(repoRoot, entry.target);
+        const workspaceState = await loadState(repoRoot);
+        const baselineSlug = documentBaselineSlug(slug, canonicalTarget, workspaceState.docs);
+        const state = workspaceState.docs[baselineSlug];
         const planContent = entry.plan
           ? await readTextIfExists(path.resolve(repoRoot, entry.plan))
           : null;
         await publishWriterDraft({
           repoRoot,
-          docSlug: slug,
+          docSlug: baselineSlug,
           docConfig: entry,
           markdown,
           turnCount: state?.writerTurnCount ?? 1,
@@ -3319,14 +3062,7 @@ export function registerProserPiExtension(
         });
 
         const { postLint, postScan, lintWarnings, warning } = await postPublishScan(repoRoot, entry, config, getLlm(ctx), markdown);
-        await saveScanSnapshot(repoRoot, slug, postScan);
-        const latestState = await loadState(repoRoot);
-        if (latestState.docs[slug]) {
-          latestState.docs[slug].lastReviewFlags = Array.from(
-            new Set(postScan.lintIssues.map((i) => `lint:${i.kind}`)),
-          );
-          await saveState(repoRoot, latestState);
-        }
+        await saveDocumentBaseline(repoRoot, baselineSlug, canonicalTarget, markdown, postScan);
 
         // Record override in review.json + coach-log.jsonl
         const reviewPath = path.join(runAbs, "review.json");
@@ -3366,28 +3102,6 @@ export function registerProserPiExtension(
           );
         } catch {
           // Best-effort log
-        }
-
-        const coachEnabled =
-          alignmentCoachEnabledOverride ?? (config.alignmentCoach?.enabled !== false);
-        if (coachEnabled && reason) {
-          const latestRunContext = await loadLatestRunContext(repoRoot, entry.target, ctx);
-          trackBackgroundObservation(
-            observeUserCritique({
-              repoRoot,
-              userMessage: `Preferred Candidate ${candidateNum} over the previously applied draft: ${reason}`,
-              priorDraftExcerpt: markdown,
-              brief: planContent ?? undefined,
-              latestRunContext,
-              surface: entry.surface,
-              docPath: entry.target,
-              config,
-              llm: getLlm(ctx),
-              ctx,
-            }),
-            "alignment coach (candidate selection)",
-            ctx,
-          );
         }
 
         const workspace = await describeWorkspace(repoRoot);
@@ -3661,310 +3375,56 @@ export function registerProserPiExtension(
     },
   });
 
-  const manageTaste: PiToolDefinitionLike = {
-    name: "manage_taste",
-    label: "Manage Learned Taste",
-    description:
-      "List candidate editorial preferences, preview a generalized wording for promotion, commit an author-approved rule into repo .proser/TASTE.md, .proser/surfaces/<surface>.md, .proser/WRITER.md, .proser/REVIEW.md, .proser/PRODUCT.md, global ~/.proser/TASTE.md, or an exemplar guide, or dismiss a rejected preference.",
+  pi.registerTool({
+    name: "capture_exemplar",
+    label: "Capture Exemplar",
+    description: "Save a human edit or explicitly accepted rewrite after the author approves the exact Before and After passages. Pass a pending ID to capture a manual edit or comparison pick.",
     parameters: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["list", "preview_promote", "promote", "dismiss"],
-          description: "List candidates, preview a generalized promotion wording, commit an approved preference, or dismiss a rejected one.",
-        },
-        id: {
-          type: "string",
-          description: "Preference ID (required for preview_promote, promote, and dismiss).",
-        },
-        target: {
-          type: "string",
-          enum: ["taste", "surface", "writer", "review", "product", "global_taste", "exemplar"],
-          description: "Destination guide: taste (.proser/TASTE.md for universal voice/style), surface (.proser/surfaces/<surface>.md for document-type craft), writer (.proser/WRITER.md for drafting-only prose craft and rhythm), review (.proser/REVIEW.md for reviewer-only lints, LLM tics, and suppressions), product (.proser/PRODUCT.md for positioning and scope), global_taste (~/.proser/TASTE.md), or exemplar (.proser/exemplars/<surface>.md). Defaults to the preference's recorded target or taste.",
-        },
-        surface: {
-          type: "string",
-          description: "Optional document surface when target is surface or exemplar (defaults to the preference's recorded surface or focused doc's surface).",
-        },
-        generalize: {
-          type: "boolean",
-          description: "Distill and replace project-specific nouns/examples with neutral engineering stand-ins (automatic for global_taste unless override_rule is provided).",
-        },
-        override_title: {
-          type: "string",
-          description: "Optional author-approved title to commit instead of the draft hypothesis title.",
-        },
-        override_rule: {
-          type: "string",
-          description: "Optional author-approved Markdown rule text to commit instead of the raw hypothesis.",
-        },
-        force: {
-          type: "boolean",
-          description: "Allow promoting an author-approved preference even if evidenceCount < 2.",
-        },
+        id: { type: "string" }, title: { type: "string" }, surface: { type: "string" },
+        source: { type: "string", enum: ["human_edit", "accepted_compare", "accepted_rewrite"] },
+        doc: { type: "string" }, before: { type: "string" }, after: { type: "string" },
+        note: { type: "string" }, tags: { type: "array", items: { type: "string" } },
+        scope: { type: "string", enum: ["repo", "global"] },
       },
-      required: ["action"],
     },
     async execute(_id, params, _sig, _upd, ctx) {
-      const { repoRoot, config } = await resolveWorkspace(ctx);
-      const action = String(params.action ?? "list").toLowerCase();
-
-      if (action === "list") {
-        const entries = await loadShadowRubric(repoRoot);
-        const ranked = listShadowRubricEntries(entries);
-        if (ranked.length === 0) {
-          return {
-            content: [{ type: "text", text: "No candidate editorial preferences recorded yet." }],
-            details: { entries: [] },
-          };
-        }
-        const lines = ranked.map(({ entry, readyForPromotion }) => {
-          const badge = readyForPromotion ? " [ready to propose]" : "";
-          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
-            ? `surface:${entry.surfaces[0]}`
-            : entry.target;
-          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
-          const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
-          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount})${targetBadge}${badge}: ${entry.title} - ${entry.rule}${notes}`;
-        });
-        return {
-          content: [{ type: "text", text: `Candidate preferences (${ranked.length}):\n${lines.join("\n")}` }],
-          details: { entries: ranked },
-        };
+      const { repoRoot } = await resolveWorkspace(ctx);
+      const text = (message: string) => ({ content: [{ type: "text" as const, text: message }] });
+      const entries = await readPendingExemplars(repoRoot);
+      const pending = entries.find(entry => entry.id === params.id);
+      if (!pending && params.source !== "accepted_rewrite") {
+        return text(entries.length ? entries.map(entry => entry.id + " " + entry.title + "\nBefore: " + entry.before + "\nAfter: " + entry.after).join("\n\n")
+          : "No pending exemplars. Provide an explicitly accepted rewrite or save a human edit after it is detected.");
       }
-
-      const id = typeof params.id === "string" ? params.id.trim() : "";
-      if (!id) {
-        return {
-          content: [{ type: "text", text: `action="${action}" requires a preference id.` }],
-          details: { error: "missing_id" },
-        };
-      }
-
-      if (action === "dismiss") {
-        return withShadowRubricUpdate(repoRoot, async (entries, save) => {
-          const { entries: next, removed } = dismissShadowEntry(entries, id);
-          if (!removed) {
-            return {
-              content: [{ type: "text", text: `Preference not found: ${id}` }],
-              details: { error: "not_found", id },
-            };
-          }
-          await save(next);
-          return {
-            content: [{ type: "text", text: `Dismissed preference "${removed.id}" (${removed.title}).` }],
-            details: { status: "dismissed", id: removed.id, title: removed.title },
-          };
-        });
-      }
-
-      const checkPromotion = (targetEntry: ShadowRubricEntry | undefined): PiToolResult | ShadowRubricEntry => {
-        if (!targetEntry) {
-          return {
-            content: [{ type: "text", text: `Preference not found: ${id}` }],
-            details: { error: "not_found", id },
-          };
-        }
-        if (targetEntry.status === "promoted") {
-          return {
-            content: [{ type: "text", text: `Preference "${id}" is already committed.` }],
-            details: { status: "already_promoted", id },
-          };
-        }
-        if (action === "promote" && targetEntry.evidenceCount < 2 && params.force !== true) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Preference "${id}" only has ${targetEntry.evidenceCount} evidence (needs >= 2, or pass force: true after explicit author approval).`,
-              },
-            ],
-            details: { error: "insufficient_evidence", id, evidenceCount: targetEntry.evidenceCount },
-          };
-        }
-        return targetEntry;
-      };
-
-      const promote = async (): Promise<PiToolResult> => {
-        const entries = await loadShadowRubric(repoRoot);
-        const targetEntry = checkPromotion(entries.find((entry) => entry.id === id));
-        if ("content" in targetEntry) return targetEntry;
-
-        const explicitTarget = typeof params.target === "string" ? params.target.trim().toLowerCase() : "";
-        const promoteTarget = explicitTarget || targetEntry.target || "taste";
-        const overrideTitle = typeof params.override_title === "string" && params.override_title.trim()
-          ? params.override_title.trim()
-          : undefined;
-        const overrideRule = typeof params.override_rule === "string" && params.override_rule.trim()
-          ? params.override_rule.trim()
-          : undefined;
-        const shouldGeneralize =
-          !overrideRule &&
-          (params.generalize === true || promoteTarget === "global_taste" || action === "preview_promote");
-
-        let finalTitle = overrideTitle ?? targetEntry.title;
-        let finalRule = overrideRule ?? targetEntry.rule;
-        if (shouldGeneralize) {
-          const distilled = await generalizeRuleForPromotion({
-            entry: targetEntry,
-            config,
-            llm: getLlm(ctx),
-          });
-          finalTitle = overrideTitle ?? distilled.title;
-          finalRule = distilled.rule;
-        }
-
-        if (action === "preview_promote") {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Proposed generalized wording for "${targetEntry.id}" (target=${promoteTarget}, not yet committed):\n- **${finalTitle}:** ${finalRule}`,
-              },
-            ],
-            details: {
-              status: "preview",
-              id: targetEntry.id,
-              target: promoteTarget,
-              title: finalTitle,
-              rule: finalRule,
-            },
-          };
-        }
-
-        const promoteAsExemplar = promoteTarget === "exemplar";
-        const promoteAsSurface = promoteTarget === "surface";
-        const focusedSurface = focusedDoc ? resolveDocEntry(config, focusedDoc).entry.surface : undefined;
-        const explicitSurface = typeof params.surface === "string" ? params.surface.trim().toLowerCase() : "";
-        const resolveSurface = (entry: ShadowRubricEntry) =>
-          (explicitSurface || entry.surfaces?.[0] || focusedSurface || "guide").trim();
-        const surface = resolveSurface(targetEntry);
-
-        if ((promoteAsExemplar || promoteAsSurface) && !SAFE_EXEMPLAR_SURFACE.test(surface)) {
-          return {
-            content: [{ type: "text", text: `Invalid ${promoteAsSurface ? "surface guide" : "exemplar surface"} name: "${surface}".` }],
-            details: { error: "invalid_surface", surface },
-          };
-        }
-
-        const entry = { title: finalTitle, rule: finalRule, ...(promoteAsSurface ? { surface } : {}) };
-        const integration = promoteTarget === "taste" || promoteTarget === "surface"
-          ? await integrateOrientationPreference({ repoRoot, config, llm: getLlm(ctx), target: promoteTarget, entry })
-          : undefined;
-
-        return withShadowRubricUpdate(repoRoot, async (entries, save) => {
-          const current = checkPromotion(entries.find((entry) => entry.id === id));
-          if ("content" in current) return current;
-          if (current.title !== targetEntry.title || current.rule !== targetEntry.rule ||
-            (!explicitTarget && (current.target ?? "taste") !== promoteTarget) ||
-            ((promoteAsSurface || promoteAsExemplar) && resolveSurface(current) !== surface)) {
-            return {
-              content: [{ type: "text", text: `Preference "${id}" changed during promotion. Retry with the current wording.` }],
-              details: { error: "preference_changed", id },
-            };
-          }
-
-          if (promoteTarget === "global_taste") {
-            const globalPath = path.join(getWritableGlobalProserDir(), "TASTE.md");
-            return withFileLock(`${globalPath}.lock`, "TASTE.md", async () => {
-              const existing = await readTextIfExists(globalPath);
-              const block = formatTasteRule(finalTitle, finalRule);
-              const nextContent = appendGuideBlock(existing, "# Taste", block);
-              const lint = lintPlan(
-                nextContent.replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, "## $1"),
-                { forbidEmDash: resolveStaticScanOptions(config).forbidEmDash },
-              );
-              if (!lint.valid) {
-                const reason = lint.errors.map((issue) => issue.message).join("\n");
-                return {
-                  content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${reason}` }],
-                  details: { error: "hygiene_blocked", reason },
-                };
-              }
-              await writeFileAtomic(globalPath, `${nextContent.trimEnd()}\n`);
-              const { entries: nextEntries } = markShadowEntryPromoted(entries, id);
-              await save(nextEntries);
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Committed generalized "${targetEntry.id}" (${finalTitle}) to ${globalPath}.`,
-                  },
-                ],
-                details: { status: "promoted", id: targetEntry.id, path: globalPath, title: finalTitle, rule: finalRule },
-              };
-            }, 5_000);
-          }
-
-          let writeResult;
-          const repoGuideTarget: RepoGuidePromotionTarget | null =
-            promoteTarget === "surface" ||
-            promoteTarget === "writer" ||
-            promoteTarget === "review" ||
-            promoteTarget === "product" ||
-            promoteTarget === "taste"
-              ? promoteTarget
-              : null;
-          if (promoteAsExemplar) {
-            const relativeFile = `exemplars/${surface}.md`;
-            const existing = await readTextIfExists(path.join(repoRoot, ".proser", relativeFile));
-            const snippet = `## ${finalTitle}\n\n${finalRule}`;
-            const content = appendGuideBlock(existing, `# ${surface} voice exemplars`, snippet, "\n\n");
-            writeResult = await validateAndWriteProserGuide({ repoRoot, config, relativeFile, content });
-          } else {
-            const target = repoGuideTarget ?? "taste";
-            writeResult = await writeRepoGuideRule(repoRoot, config, target, entry, undefined, integration);
-          }
-          if (!writeResult.ok) {
-            return {
-              content: [{ type: "text", text: `Promotion blocked by guide hygiene guard: ${writeResult.error}` }],
-              details: { error: "hygiene_blocked", reason: writeResult.error },
-            };
-          }
-
-          const withTarget = repoGuideTarget
-            ? entries.map((item) =>
-                item.id === id
-                  ? {
-                      ...item,
-                      target: repoGuideTarget,
-                      ...(promoteAsSurface
-                        ? { surfaces: item.surfaces?.length ? item.surfaces : [surface] }
-                        : {}),
-                    }
-                  : item)
-            : entries;
-          const { entries: nextEntries } = markShadowEntryPromoted(withTarget, id);
-          await save(nextEntries);
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Committed "${targetEntry.id}" (${finalTitle}) to ${writeResult.absolutePath}.`,
-              },
-            ],
-            details: { status: "promoted", id: targetEntry.id, target: promoteTarget, path: writeResult.absolutePath, title: finalTitle, rule: finalRule },
-          };
-        });
-      };
-      if (action === "preview_promote" || action === "promote") {
-        return promote().catch((error: unknown): PiToolResult => {
-          const reason = error instanceof Error ? error.message : String(error);
-          return {
-            content: [{ type: "text", text: `Could not promote preference "${id}". ${reason}` }],
-            details: { error: "promotion_failed", id, reason },
-          };
-        });
-      }
-
-      return {
-        content: [{ type: "text", text: `Unsupported action: ${action}` }],
-        details: { error: "invalid_action", action },
-      };
+      const entry = { ...(!pending ? params : pending), ...(typeof params.note === "string" ? { note: params.note } : {}) } as unknown as Exemplar;
+      const scope = params.scope === "global" ? "global" : "repo";
+      const approved = ctx.ui?.confirm
+        ? await ctx.ui.confirm("Save exemplar?", ["Destination: " + scope + " / " + entry.surface, "Before: " + entry.before, "After: " + entry.after, entry.note ?? ""].join("\n"))
+        : approvesExemplar(currentUserTurn, entry, scope, Boolean(pending), entries.length);
+      if (!approved) return text("Saving requires explicit author approval.");
+      try { return text("Saved exemplar to " + await captureExemplar(repoRoot, entry, scope) + "."); }
+      catch (error) { return text(String(error)); }
     },
-  };
-  pi.registerTool(manageTaste);
+  });
+
+  pi.registerCommand("proser-exemplar", {
+    description: "List pending exemplars or save one with /proser-exemplar <id> [global].",
+    async handler(args, ctx) {
+      const { repoRoot } = await resolveWorkspace(ctx);
+      const [id, scope] = args.trim().split(/\s+/);
+      try {
+        const entries = await readPendingExemplars(repoRoot);
+        const entry = entries.find(candidate => candidate.id === id);
+        if (entry && (!scope || scope === "global")) {
+          ctx.ui?.notify?.("Saved exemplar to " + await captureExemplar(repoRoot, entry, scope === "global" ? "global" : "repo") + ".", "info");
+        } else {
+          ctx.ui?.notify?.(entries.map(candidate => candidate.id + " " + candidate.title + "\nBefore: " + candidate.before + "\nAfter: " + candidate.after).join("\n\n") || "No pending exemplars.", "info");
+        }
+      } catch (error) { ctx.ui?.notify?.(String(error), "warning"); }
+    },
+  });
 
   pi.registerTool({
     name: "lint_doc",
@@ -4173,25 +3633,25 @@ export function registerProserPiExtension(
   });
 
   pi.registerCommand("proser-write", {
-    description: "Ask the Editorial agent to dispatch Proser's Writer now (optional note)",
+    description: "Apply the agreed edits with native authoring (optional direction).",
     handler(args) {
       const note = args.trim();
       pi.sendUserMessage?.(
         note
-          ? `We're aligned. Dispatch the Writer now with this direction: ${note}`
-          : "We're aligned. Dispatch the Writer now to apply the agreed changes.",
+          ? `Apply the agreed edits with native edit or write. Direction: ${note}`
+          : "Apply the agreed changes with native edit or write.",
       );
     },
   });
 
   pi.registerCommand("proser-fresh", {
-    description: "Ask the Editorial agent to rotate to a fresh Writer session now (optional note)",
+    description: "Generate fresh draft alternatives (optional direction).",
     handler(args) {
       const note = args.trim();
       pi.sendUserMessage?.(
         note
-          ? `Rotate to a fresh Writer session now (fresh_doc) with this direction: ${note}`
-          : "Rotate to a fresh Writer session now (fresh_doc) and rewrite cleanly.",
+          ? `Generate fresh draft alternatives with this direction: ${note}`
+          : "Generate fresh draft alternatives for the document we are discussing.",
       );
     },
   });
@@ -4277,65 +3737,6 @@ export function registerProserPiExtension(
     },
   });
 
-  pi.registerCommand("proser-taste", {
-    description:
-      "Inspect, promote, or dismiss learned editorial preferences (/proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>])",
-    async handler(args, ctx) {
-      const { repoRoot } = await resolveWorkspace(ctx);
-      const tokens = args.trim().split(/\s+/).filter(Boolean);
-      const action = (tokens[0] ?? "list").toLowerCase();
-
-      if (action === "list") {
-        const entries = await loadShadowRubric(repoRoot);
-        const ranked = listShadowRubricEntries(entries);
-        if (ranked.length === 0) {
-          ctx.ui?.notify?.("No learned editorial preferences yet.", "info");
-          return;
-        }
-        const lines = ranked.map(({ entry, readyForPromotion }) => {
-          const pct = Math.round(entry.confidence * 100);
-          const badge = readyForPromotion ? " [ready to promote]" : "";
-          const targetLabel = entry.target === "surface" && entry.surfaces?.[0]
-            ? `surface:${entry.surfaces[0]}`
-            : entry.target;
-          const targetBadge = targetLabel ? ` [target=${targetLabel}]` : "";
-          const notes = entry.notes?.length ? ` [notes: ${entry.notes.join("; ")}]` : "";
-          return `- ${entry.id} (${entry.status}, evidence=${entry.evidenceCount}, conf=${pct}%)${targetBadge}${badge}: ${entry.title} -> ${entry.rule}${notes}`;
-        });
-        ctx.ui?.notify?.(`Learned editorial preferences (${ranked.length}):\n${lines.join("\n")}`, "info");
-        return;
-      }
-
-      if (action === "promote" || action === "dismiss") {
-        const args = tokens.slice(1);
-        const [id, rawMode, surface] = args.filter((token) => token !== "--force");
-        const mode = rawMode?.replace(/^--/, "").toLowerCase();
-        const target =
-          mode === "exemplar" ||
-          mode === "surface" ||
-          mode === "writer" ||
-          mode === "review" ||
-          mode === "product" ||
-          mode === "taste" ||
-          mode === "global_taste"
-            ? mode
-            : undefined;
-        const result = await manageTaste.execute("proser-taste", {
-          action,
-          id,
-          ...(target ? { target } : {}),
-          surface,
-          force: args.includes("--force"),
-        }, ctx.signal, undefined, ctx);
-        const message = result.content[0]?.text;
-        if (message) ctx.ui?.notify?.(message, result.details?.error ? "warning" : "info");
-        return;
-      }
-
-      ctx.ui?.notify?.("Usage: /proser-taste [list|promote <id> [taste|surface|writer|review|product|exemplar] [surface]|dismiss <id>]", "warning");
-    },
-  });
-
   pi.registerCommand("proser-doctor", {
     description: "Check editorial guides. Use --deterministic or --no-llm to skip the editorial audit.",
     async handler(args, ctx) {
@@ -4375,8 +3776,4 @@ export function registerProserPiExtension(
       );
     },
   });
-}
-
-export default function proserPiExtension(pi: PiExtensionApiLike): void {
-  registerProserPiExtension(pi);
 }

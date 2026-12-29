@@ -64,6 +64,7 @@ export async function runForkDrafter(params: ForkTransport & {
   docConfig: DocConfig;
   targetSection?: string;
   direction: string;
+  background?: string;
   targetSpan?: string;
   targetBlock?: string;
   mode?: ForkDraftMode;
@@ -95,6 +96,7 @@ export async function runForkDrafter(params: ForkTransport & {
   const content = [
     `Editorial handoff for Writer pass: treat the conversation above as settled background and execute the editorial direction below for ${target} of ${params.docConfig.target} (${params.docConfig.surface} surface). Output only the finished Markdown document with no meta-commentary or tool calls.`,
     modeGuidance,
+    ...(params.background ? ["## Draft context\n" + params.background] : []),
     ...(spanContext ? ["Frozen preceding context:", spanContext.before, "Target passage:", spanContext.target, "Frozen following context:", spanContext.after, "Output only the replacement passage."] : []),
     ...(sectionContext ? ["Frozen preceding context:", sectionContext.before, "Current document:", current, "Frozen following context:", sectionContext.after, "Output only the replacement section."] : []),
     ...(guides.surface ? [`## Document type (${params.docConfig.surface})\n${guides.surface}`] : []),

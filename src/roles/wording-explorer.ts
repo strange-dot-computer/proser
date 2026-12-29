@@ -1,3 +1,4 @@
+import { retrieveExemplars } from "../workspace/exemplars.js";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -415,6 +416,9 @@ export async function exploreWording(params: ExploreWordingParams): Promise<Expl
   }));
 
   const sharedContextBlocks: string[] = [`Goal: ${goal}`];
+  const examples = await retrieveExemplars(params.repoRoot, resolvedSurface,
+    [goal, sectionParam, docExcerpt, params.context].join("\n"), params.config.exemplars?.maxRetrieved);
+  if (examples) sharedContextBlocks.push("Author-approved before/after exemplars:\n" + examples);
   if (resolvedTarget) {
     sharedContextBlocks.push(`Anchored document: ${resolvedTarget}${sectionParam ? ` (section: ${sectionParam})` : ""}`);
   }
